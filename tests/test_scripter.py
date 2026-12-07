@@ -1,7 +1,7 @@
 import pytest
 import zmq
 from unittest.mock import Mock, MagicMock, patch
-from pystxmcontrol.controller.scripter import scripter
+from pystxmcontrol.controller.scripter import scripter, ScanRejected
 
 
 class TestScripterInit:
@@ -75,11 +75,11 @@ class TestScripterMethods:
         s = scripter()
         s.MOTORS = {"SampleX": {}, "SampleY": {}}
 
-        result = s.move_motor(axis="InvalidMotor", pos=10.5)
+        # A typo must stop the script, not let it carry on at the wrong position.
+        with pytest.raises(ValueError, match="Unknown motor 'InvalidMotor'"):
+            s.move_motor(axis="InvalidMotor", pos=10.5)
 
-        # Should return early without sending message
         mock_socket.send_pyobj.assert_not_called()
-        assert result is None
 
     @patch('pystxmcontrol.controller.scripter.zmq.Context')
     def test_get_config_success(self, mock_context):
@@ -270,6 +270,150 @@ class TestScripterScanMethods:
 
         mock_socket.recv_pyobj.return_value = {"status": False}
 
-        result = s.stxm_scan()
+        with pytest.raises(ScanRejected):
+            s.stxm_scan()
 
-        assert result is False
+
+def _scripter_with(mock_context, replies=None):
+    """A scripter on a mocked socket; *replies* feeds recv_pyobj in order."""
+    sock = MagicMock()
+    mock_context.return_value.socket.return_value = sock
+    if replies is not None:
+        sock.recv_pyobj.side_effect = replies
+    return scripter(), sock
+
+
+def _sent(sock):
+    return [c[0][0] for c in sock.send_pyobj.call_args_list]
+
+
+CONFIG = [{"SampleX": {}, "SampleY": {}, "CoarseR": {}},
+          {"Image": {"driver": "linear_image", "mode": "continuousLine"},
+           "Ptychography Image": {"driver": "ptychography_grid", "mode": "ptychographyGrid"}},
+          {"SampleX": 0.0}, {"default": {}}, {"server": {}}]
+
+
+class TestScripterConnection:
+
+    @patch.dict('os.environ', {"PYSTXM_HOST": "10.0.0.5", "PYSTXM_PORT": "7777"})
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_host_and_port_default_from_the_environment(self, mock_context):
+        _s, sock = _scripter_with(mock_context)
+        sock.connect.assert_called_once_with("tcp://10.0.0.5:7777")
+
+    @patch.dict('os.environ', {"PYSTXM_HOST": "10.0.0.5", "PYSTXM_PORT": "7777"})
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_explicit_host_and_port_beat_the_environment(self, mock_context):
+        sock = MagicMock()
+        mock_context.return_value.socket.return_value = sock
+        scripter("192.168.1.1", 8888)
+        sock.connect.assert_called_once_with("tcp://192.168.1.1:8888")
+
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_timeout_rebuilds_the_socket(self, mock_context):
+        s, sock = _scripter_with(mock_context, [zmq.Again()])
+        with pytest.raises(TimeoutError):
+            s.get_status()
+        sock.close.assert_called_once()
+        assert mock_context.return_value.socket.call_count == 2
+
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_config_is_fetched_on_first_use(self, mock_context):
+        s, sock = _scripter_with(mock_context, [{"status": True, "data": CONFIG},
+                                                {"status": True, "data": "moved"}])
+        s.move_motor("CoarseR", 10)
+        assert [m["command"] for m in _sent(sock)] == ["get_config", "moveMotor"]
+
+
+class TestScripterErrors:
+
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_failed_move_raises(self, mock_context):
+        s, _sock = _scripter_with(mock_context, [{"status": False, "data": "limit"}])
+        s.MOTORS = CONFIG[0]
+        with pytest.raises(RuntimeError, match="limit"):
+            s.move_motor("SampleX", 1e6)
+
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_update_scan_rejects_unknown_fields(self, mock_context):
+        s, _sock = _scripter_with(mock_context)
+        before = dict(s.scan)
+        with pytest.raises(ValueError, match="x_centre"):
+            s.update_scan(x_centre=5)
+        assert s.scan == before
+
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_update_scan_rejects_invalid_values(self, mock_context):
+        s, _sock = _scripter_with(mock_context)
+        with pytest.raises(ValueError):
+            s.update_scan(dwell=-1)
+        assert s.scan["dwell"] == 0.2
+
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_unknown_scan_type_is_not_submitted(self, mock_context):
+        s, sock = _scripter_with(mock_context)
+        s.SCANS = CONFIG[1]
+        s.update_scan(scan_type="image")
+        with pytest.raises(ValueError, match="Unknown scan type 'image'"):
+            s.stxm_scan()
+        sock.send_pyobj.assert_not_called()
+
+
+class TestScripterScanControl:
+
+    @patch('pystxmcontrol.controller.scripter.sleep')
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_interrupt_while_waiting_cancels_the_scan(self, mock_context, mock_sleep):
+        s, sock = _scripter_with(mock_context, [{"status": True, "data": "f.nxs"},
+                                                {"status": True}])  # cancel reply
+        s.SCANS = CONFIG[1]
+        mock_sleep.side_effect = KeyboardInterrupt
+        with pytest.raises(KeyboardInterrupt):
+            s.stxm_scan()
+        assert _sent(sock)[-1] == {"command": "cancel"}
+
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_cancel_pause_and_status(self, mock_context):
+        s, sock = _scripter_with(mock_context, [{"status": True}, {"status": True},
+                                                {"status": False, "mode": "scanning"}])
+        assert s.cancel() is True
+        assert s.toggle_pause() is True
+        assert s.is_scanning() is True
+        assert [m["command"] for m in _sent(sock)] == ["cancel", "pause", "getStatus"]
+
+    @patch('pystxmcontrol.controller.scripter.sleep')
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_ptychography_scan_uses_the_configured_driver(self, mock_context, _sleep):
+        s, sock = _scripter_with(mock_context, [{"status": True, "data": "p.nxs"},
+                                                {"status": True}])
+        s.SCANS = CONFIG[1]
+        assert s.ptychography_scan() == "p.nxs"
+        sent = _sent(sock)[0]
+        assert sent["command"] == "scan"
+        assert sent["scan"]["driver"] == "ptychography_grid"
+        assert sent["scan"]["mode"] == "ptychographyGrid"
+        assert s.scan["scan_type"] == "Image"   # the working definition is untouched
+
+    @patch('pystxmcontrol.controller.scripter.sleep')
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_multi_region_scan(self, mock_context, _sleep):
+        s, sock = _scripter_with(mock_context, [{"status": True, "data": "m.nxs"},
+                                                {"status": True}])
+        s.SCANS = CONFIG[1]
+        assert s.multi_region_stxm_scan([(0, 2, 0, 1), (10, 14, 5, 7)],
+                                        pixel_size=0.1) == "m.nxs"
+        sent = _sent(sock)[0]
+        assert sent["command"] == "scan"        # was the nonexistent "doScan"
+        r1, r2 = sent["scan"]["scan_regions"]["Region1"], sent["scan"]["scan_regions"]["Region2"]
+        assert (r1["xCenter"], r1["xPoints"], r1["yPoints"]) == (1.0, 20, 10)
+        assert (r2["xCenter"], r2["yCenter"], r2["xPoints"]) == (12.0, 6.0, 40)
+        # GUI convention: pixel centres inset half a step from the field edge.
+        assert r1["xStart"] == pytest.approx(0.05)
+
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_multi_region_rejects_inverted_regions(self, mock_context):
+        s, sock = _scripter_with(mock_context)
+        s.SCANS = CONFIG[1]
+        with pytest.raises(ValueError, match="Region 1"):
+            s.multi_region_stxm_scan([(2, 0, 0, 1)])
+        sock.send_pyobj.assert_not_called()

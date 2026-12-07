@@ -105,9 +105,9 @@ class ScripterClient:
         self.main_config = config
 
     def send_message(self, message: dict) -> dict:
-        sock = self._scripter.sock
-        sock.send_pyobj(message)
-        return sock.recv_pyobj()
+        # scripter.send rebuilds the REQ socket after a timeout, so one missed reply
+        # doesn't leave every later call failing.
+        return self._scripter.send(message)
 
     def get_status(self) -> dict:
         return self.send_message({"command": "getStatus"})

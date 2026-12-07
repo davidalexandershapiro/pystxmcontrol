@@ -281,6 +281,10 @@ class _ConfiguredScripter:
         self.get_config_calls += 1
         return self.CONFIG_TUPLE
 
+    def send(self, message):
+        self.sock.send_pyobj(message)
+        return self.sock.recv_pyobj()
+
 
 class _ReplyingSock:
     """Answers whatever command it was last sent, recording everything."""
@@ -886,6 +890,10 @@ class _FakeScripter:
     def get_config(self):
         self.get_config_calls += 1
         return self._config_tuple()
+
+    def send(self, message):
+        self.sock.send_pyobj(message)
+        return self.sock.recv_pyobj()
 
 
 class TestOneToolRegistry:
