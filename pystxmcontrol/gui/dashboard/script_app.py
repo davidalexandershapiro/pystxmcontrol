@@ -1,0 +1,1145 @@
+"""Scripts App — write, load and run ``scripter`` scripts from the dashboard.
+
+The tab is three columns: a **Scripts** drawer (the folder named by ``gui.scripts_dir``
+in main.json, plus read-only examples), the **editor** over an **output** pane, and a
+**Functions** drawer whose entries (every ``scripter`` method, ready-made snippets, one
+move per motor) insert code at the cursor.  Both drawers can be hidden.
+
+A script runs in its own Python process under ``controller.script_runner``, pointed at
+the dashboard's server through ``PYSTXM_HOST``/``PYSTXM_PORT``.  That keeps a crashing
+or hung script away from the GUI, streams its output live, and makes Stop reliable:
+
+* **Stop** sends SIGINT.  The scripter cancels the scan it is waiting on and the
+  script ends with KeyboardInterrupt.  The button then becomes **Abort**.
+* **Abort** kills the process and sends ``cancel`` to the server itself, since a
+  killed script can't.
+
+Editing and running need Staff mode (:meth:`ScriptApp.set_staff`); in User mode scripts
+can be opened and read, and a running script can still be stopped.
+
+The rules (where scripts live, what the drawer offers, how a run is launched and how
+its exit is described) are in the Qt-free ``script_library``.
+"""
+
+import os
+import re
+import signal
+import sys
+import threading
+import time
+
+from PySide6.QtCore import (Qt, QRect, QSize, QTimer, QProcess, QProcessEnvironment,
+                            QFileSystemWatcher, Signal)
+from PySide6.QtGui import (QColor, QFont, QPainter, QSyntaxHighlighter, QTextCharFormat,
+                           QTextCursor, QTextFormat, QKeySequence, QShortcut)
+from PySide6.QtWidgets import (
+    QWidget, QFrame, QLabel, QPushButton, QLineEdit, QPlainTextEdit, QTextEdit,
+    QListWidget, QListWidgetItem, QTreeWidget, QTreeWidgetItem, QSplitter,
+    QVBoxLayout, QHBoxLayout, QFileDialog, QMessageBox, QInputDialog,
+)
+
+from pystxmcontrol.gui.dashboard import script_library as lib
+from pystxmcontrol.gui.dashboard import widgets as dw
+from pystxmcontrol.gui.dashboard import staff_auth as auth
+from pystxmcontrol.gui.dashboard.scan_files import runtime_main_config
+from pystxmcontrol.gui.dashboard.theme import C, build_stylesheet, mono_font
+
+_ICONS_DIR = os.path.join(os.path.dirname(__file__), "..", "icons")
+
+_EXTRA_QSS = f"""
+    QPlainTextEdit#scriptEditor, QPlainTextEdit#scriptOutput, QPlainTextEdit#funcDoc {{
+        background: {C['plot_ground']}; color: {C['text']}; border: none;
+        selection-background-color: {C['accent_fill']};
+    }}
+    QListWidget, QTreeWidget {{
+        background: {C['panel']}; color: {C['text_2']}; border: none;
+        outline: none; font-size: 12px;
+    }}
+    QListWidget::item, QTreeWidget::item {{ padding: 4px 6px; }}
+    QListWidget::item:selected, QTreeWidget::item:selected {{
+        background: {C['active_hi']}; color: #ffffff;
+    }}
+    QListWidget::item:hover, QTreeWidget::item:hover {{ background: #161b21; }}
+    QSplitter::handle {{ background: {C['canvas']}; }}
+    QPushButton#beginScan:disabled, QPushButton#cancelScan:disabled {{
+        background: {C['panel_footer']}; border: 1px solid {C['border']};
+        color: {C['text_faint']};
+    }}
+    QLabel#scriptBanner {{
+        background: {C['panel_footer']}; color: {C['warn']};
+        border: 1px solid {C['border']}; border-radius: 5px; padding: 7px 12px;
+    }}
+"""
+
+# Status pill colours per run state.
+_STATE_STYLE = {
+    "idle":     (C["text_muted"], "Idle"),
+    "running":  (C["accent"], "Running"),
+    "stopping": (C["warn"], "Stopping…"),
+    "finished": (C["ok"], "Finished"),
+    "stopped":  (C["warn"], "Stopped"),
+    "aborted":  (C["alert_text"], "Aborted"),
+    "failed":   (C["alert_text"], "Failed"),
+}
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Editor
+# ════════════════════════════════════════════════════════════════════════════
+def _fmt(color, bold=False, italic=False):
+    f = QTextCharFormat()
+    f.setForeground(QColor(color))
+    if bold:
+        f.setFontWeight(QFont.Bold)
+    if italic:
+        f.setFontItalic(True)
+    return f
+
+
+class PythonHighlighter(QSyntaxHighlighter):
+    """Keywords, builtins, numbers, definitions, strings (triple-quoted ones across
+    lines) and comments, in the dashboard palette."""
+
+    KEYWORDS = ("and as assert async await break class continue def del elif else "
+                "except finally for from global if import in is lambda nonlocal not "
+                "or pass raise return try while with yield None True False").split()
+    BUILTINS = ("print range len list dict tuple set int float str bool abs min max "
+                "sum round enumerate zip sorted open isinstance").split()
+
+    _STRING_OR_COMMENT = re.compile(r'("""|\'\'\')|(#.*$)|("(?:[^"\\]|\\.)*"?)'
+                                    r"|('(?:[^'\\]|\\.)*'?)")
+
+    def __init__(self, document):
+        super().__init__(document)
+        self._rules = [
+            (re.compile(r"\b(?:%s)\b" % "|".join(self.KEYWORDS)), _fmt(C["accent"], bold=True)),
+            (re.compile(r"\b(?:%s)\b(?=\s*\()" % "|".join(self.BUILTINS)), _fmt("#b9a3ff")),
+            (re.compile(r"\b\d+(?:\.\d*)?(?:[eE][+-]?\d+)?\b"), _fmt(C["motion"])),
+            (re.compile(r"(?<=\bdef\s)\w+|(?<=\bclass\s)\w+"), _fmt(C["text"], bold=True)),
+            (re.compile(r"\bS\b(?=\.)"), _fmt(C["ok"])),
+        ]
+        self._string = _fmt("#e2c08d")
+        self._comment = _fmt(C["text_faint"], italic=True)
+
+    def highlightBlock(self, text):
+        for pattern, fmt in self._rules:
+            for m in pattern.finditer(text):
+                self.setFormat(m.start(), m.end() - m.start(), fmt)
+
+        self.setCurrentBlockState(0)
+        pos = 0
+        prev = self.previousBlockState()
+        if prev in (1, 2):                       # inside a triple-quoted string
+            delim = '"""' if prev == 1 else "'''"
+            end = text.find(delim)
+            if end < 0:
+                self.setFormat(0, len(text), self._string)
+                self.setCurrentBlockState(prev)
+                return
+            self.setFormat(0, end + 3, self._string)
+            pos = end + 3
+
+        while True:
+            m = self._STRING_OR_COMMENT.search(text, pos)
+            if m is None:
+                return
+            if m.group(1):                       # opening triple quote
+                delim = m.group(1)
+                end = text.find(delim, m.end())
+                if end < 0:
+                    self.setFormat(m.start(), len(text) - m.start(), self._string)
+                    self.setCurrentBlockState(1 if delim == '"""' else 2)
+                    return
+                self.setFormat(m.start(), end + 3 - m.start(), self._string)
+                pos = end + 3
+            elif m.group(2):                     # comment to end of line
+                self.setFormat(m.start(), len(text) - m.start(), self._comment)
+                return
+            else:
+                self.setFormat(m.start(), m.end() - m.start(), self._string)
+                pos = m.end()
+
+
+class _LineNumberArea(QWidget):
+    def __init__(self, editor):
+        super().__init__(editor)
+        self._editor = editor
+
+    def sizeHint(self):
+        return QSize(self._editor.line_number_width(), 0)
+
+    def paintEvent(self, event):
+        self._editor.paint_line_numbers(event)
+
+
+class CodeEditor(QPlainTextEdit):
+    """A plain-text Python editor: line numbers, current-line highlight, four-space
+    indentation (Tab/Shift-Tab indent and dedent a selection), auto-indent after
+    Enter, Backspace through indentation, and Ctrl+/ to toggle comments."""
+
+    INDENT = "    "
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("scriptEditor")
+        self.setFont(mono_font(11))
+        self.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.setTabStopDistance(self.fontMetrics().horizontalAdvance(" ") * 4)
+        self._area = _LineNumberArea(self)
+        self.blockCountChanged.connect(self._update_margin)
+        self.updateRequest.connect(self._update_area)
+        self.cursorPositionChanged.connect(self._highlight_current_line)
+        self.cursorPositionChanged.connect(self._area.update)
+        self._update_margin()
+        self._highlight_current_line()
+        self.highlighter = PythonHighlighter(self.document())
+        QShortcut(QKeySequence("Ctrl+/"), self, self.toggle_comment)
+
+    # line numbers
+    def line_number_width(self):
+        digits = max(3, len(str(max(1, self.blockCount()))))
+        return 14 + self.fontMetrics().horizontalAdvance("9") * digits
+
+    def _update_margin(self, _=0):
+        self.setViewportMargins(self.line_number_width(), 0, 0, 0)
+
+    def _update_area(self, rect, dy):
+        if dy:
+            self._area.scroll(0, dy)
+        else:
+            self._area.update(0, rect.y(), self._area.width(), rect.height())
+        if rect.contains(self.viewport().rect()):
+            self._update_margin()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        cr = self.contentsRect()
+        self._area.setGeometry(QRect(cr.left(), cr.top(), self.line_number_width(),
+                                     cr.height()))
+
+    def paint_line_numbers(self, event):
+        painter = QPainter(self._area)
+        painter.fillRect(event.rect(), QColor(C["panel_footer"]))
+        painter.setFont(self.font())
+        block = self.firstVisibleBlock()
+        number = block.blockNumber()
+        top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
+        bottom = top + round(self.blockBoundingRect(block).height())
+        current = self.textCursor().blockNumber()
+        height = self.fontMetrics().height()
+        while block.isValid() and top <= event.rect().bottom():
+            if block.isVisible() and bottom >= event.rect().top():
+                painter.setPen(QColor(C["text"] if number == current else C["text_faint"]))
+                painter.drawText(0, top, self._area.width() - 7, height,
+                                 Qt.AlignRight, str(number + 1))
+            block = block.next()
+            top = bottom
+            bottom = top + round(self.blockBoundingRect(block).height())
+            number += 1
+        painter.end()
+
+    def _highlight_current_line(self):
+        sel = QTextEdit.ExtraSelection()
+        sel.format.setBackground(QColor(C["panel"]))
+        sel.format.setProperty(QTextFormat.FullWidthSelection, True)
+        sel.cursor = self.textCursor()
+        sel.cursor.clearSelection()
+        self.setExtraSelections([sel])
+
+    def goto(self, line, column=1):
+        """Put the cursor at 1-based *line*, *column* and show it."""
+        block = self.document().findBlockByNumber(max(0, line - 1))
+        cursor = QTextCursor(block)
+        cursor.movePosition(QTextCursor.Right, n=max(0, min(column - 1, block.length() - 1)))
+        self.setTextCursor(cursor)
+        self.centerCursor()
+        self.setFocus()
+
+    # indentation
+    def _selected_blocks(self):
+        c = self.textCursor()
+        doc = self.document()
+        first = doc.findBlock(c.selectionStart())
+        last = doc.findBlock(c.selectionEnd())
+        if c.hasSelection() and last.position() == c.selectionEnd() and last != first:
+            last = last.previous()          # selection ends at the start of a line
+        blocks, b = [], first
+        while b.isValid():
+            blocks.append(b)
+            if b == last:
+                break
+            b = b.next()
+        return blocks
+
+    def _edit_blocks(self, edit):
+        c = self.textCursor()
+        c.beginEditBlock()
+        for block in self._selected_blocks():
+            edit(QTextCursor(block), block.text())
+        c.endEditBlock()
+
+    def indent_selection(self, direction):
+        def edit(cur, text):
+            if direction > 0:
+                cur.insertText(self.INDENT)
+            else:
+                n = len(text) - len(text.lstrip(" "))
+                for _ in range(min(n, len(self.INDENT))):
+                    cur.deleteChar()
+        self._edit_blocks(edit)
+
+    def toggle_comment(self):
+        if self.isReadOnly():
+            return
+        blocks = self._selected_blocks()
+        code = [b.text() for b in blocks if b.text().strip()]
+        uncomment = bool(code) and all(t.lstrip().startswith("#") for t in code)
+
+        def edit(cur, text):
+            if not text.strip():
+                return
+            n = len(text) - len(text.lstrip())
+            cur.movePosition(QTextCursor.Right, n=n)
+            if uncomment:
+                strip = 2 if text[n:].startswith("# ") else 1
+                for _ in range(strip):
+                    cur.deleteChar()
+            else:
+                cur.insertText("# ")
+        self._edit_blocks(edit)
+
+    def keyPressEvent(self, e):
+        if self.isReadOnly():
+            return super().keyPressEvent(e)
+        key, mods = e.key(), e.modifiers()
+        c = self.textCursor()
+        if key == Qt.Key_Tab and not mods & (Qt.ControlModifier | Qt.AltModifier):
+            if c.hasSelection() and c.block() != self.document().findBlock(c.selectionEnd()):
+                self.indent_selection(+1)
+            else:
+                c.insertText(" " * (4 - c.positionInBlock() % 4))
+            return
+        if key == Qt.Key_Backtab:
+            self.indent_selection(-1)
+            return
+        if key in (Qt.Key_Return, Qt.Key_Enter) and not mods & Qt.ShiftModifier:
+            before = c.block().text()[:c.positionInBlock()]
+            indent = before[:len(before) - len(before.lstrip())]
+            if before.rstrip().endswith(":"):
+                indent += self.INDENT
+            c.insertText("\n" + indent)
+            self.ensureCursorVisible()
+            return
+        if key == Qt.Key_Backspace and not c.hasSelection() and not mods:
+            before = c.block().text()[:c.positionInBlock()]
+            if before and not before.strip(" "):
+                n = len(before) % 4 or 4
+                c.beginEditBlock()
+                for _ in range(min(n, len(before))):
+                    c.deletePreviousChar()
+                c.endEditBlock()
+                return
+        super().keyPressEvent(e)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  The tab
+# ════════════════════════════════════════════════════════════════════════════
+class ScriptApp(QWidget):
+    """The Scripts tab.
+
+    :param controller: the dashboard's MainController, or None.  Used for the server
+        address and the motor list in the Functions drawer.
+    :param logbook_model: accepted for symmetry with the other apps (not used yet).
+    :param scan_definition_provider: callable returning the Acquisition tab's current
+        scan as a flat ScanModel dict (or None), for the "New STXM scan definition"
+        snippet.  Without one the snippet uses the defaults.
+    :param staff: start in Staff mode (editing and running allowed).
+    """
+
+    #: True when a script starts, False when it ends.
+    run_state_changed = Signal(bool)
+    #: The data file named by each "Scan finished:" line a script prints.
+    scan_file_finished = Signal(str)
+    #: ``(state, text)`` when a script ends; state as in script_library.describe_exit.
+    script_finished = Signal(str, str)
+
+    _cancel_result = Signal(str)     # from the Abort thread back to the GUI thread
+
+    def __init__(self, controller=None, logbook_model=None,
+                 scan_definition_provider=None, staff=False, parent=None):
+        super().__init__(parent)
+        self.controller = controller
+        self.logbook_model = logbook_model
+        self._scan_definition_provider = scan_definition_provider
+        self._staff = bool(staff)
+        self._standalone = parent is None
+
+        self._path = None                # file being edited; None = untitled
+        self._origin = None              # label for an untitled buffer (example copy)
+        self._process = None
+        self._run_path = None
+        self._run_started = None
+        self._endpoint = None
+        self._stop_requested = False
+        self._abort_requested = False
+        self._line_buf = {"out": "", "err": ""}
+        self._entries = {}
+
+        self.setStyleSheet(build_stylesheet() + _EXTRA_QSS)
+        self._cancel_result.connect(lambda msg: self._append(msg + "\n", "info"))
+        self._build_ui()
+
+        self._watcher = QFileSystemWatcher(self)
+        self._watcher.directoryChanged.connect(lambda _p: self.refresh_scripts())
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(1000)
+        self._elapsed_timer.timeout.connect(self._update_elapsed)
+
+        self.refresh_scripts()
+        self.refresh_functions()
+        self.new_script(confirm=False)
+        self.set_staff(self._staff)
+        self._set_state("idle")
+
+    # ── layout ──────────────────────────────────────────────────────────────
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 16)
+        root.setSpacing(10)
+
+        # toolbar
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.scripts_toggle = self._toggle_button("Scripts")
+        self.functions_toggle = self._toggle_button("Functions")
+        bar.addWidget(self.scripts_toggle)
+        bar.addWidget(self.functions_toggle)
+        bar.addSpacing(10)
+        self.file_label = dw.label("", font=mono_font(11), color=C["text"])
+        bar.addWidget(self.file_label)
+        bar.addStretch(1)
+        if self._standalone:
+            self.staff_btn = QPushButton("User mode")
+            self.staff_btn.setObjectName("modeToggle")
+            self.staff_btn.setCursor(Qt.PointingHandCursor)
+            self.staff_btn.clicked.connect(self._toggle_staff_standalone)
+            bar.addWidget(self.staff_btn)
+            bar.addSpacing(10)
+        self.state_label = QLabel()
+        self.state_label.setFont(mono_font(10))
+        bar.addWidget(self.state_label)
+        self.elapsed_label = dw.label("", font=mono_font(10), color=C["text_faint"])
+        self.elapsed_label.setMinimumWidth(48)
+        bar.addWidget(self.elapsed_label)
+        self.run_btn = QPushButton("▶  Run")
+        self.run_btn.setObjectName("beginScan")
+        self.run_btn.setToolTip("Save the script and run it (Ctrl+R)")
+        self.run_btn.clicked.connect(self.run_script)
+        self.stop_btn = QPushButton("■  Stop")
+        self.stop_btn.setObjectName("cancelScan")
+        self.stop_btn.clicked.connect(self.stop_script)
+        for b in (self.run_btn, self.stop_btn):
+            b.setCursor(Qt.PointingHandCursor)
+            b.setMinimumWidth(110)
+            bar.addWidget(b)
+        root.addLayout(bar)
+
+        self.banner = QLabel("Scripts are read-only in User mode. Switch to Staff mode "
+                             "to edit and run them.")
+        self.banner.setObjectName("scriptBanner")
+        root.addWidget(self.banner)
+
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(self._build_scripts_drawer())
+        center = QSplitter(Qt.Vertical)
+        center.setChildrenCollapsible(False)
+        center.addWidget(self._build_editor_card())
+        center.addWidget(self._build_output_card())
+        center.setSizes([640, 260])
+        self.splitter.addWidget(center)
+        self.splitter.addWidget(self._build_functions_drawer())
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([260, 900, 340])
+        root.addWidget(self.splitter, 1)
+
+        self.scripts_toggle.toggled.connect(self.scripts_card.setVisible)
+        self.functions_toggle.toggled.connect(self.functions_card.setVisible)
+
+        QShortcut(QKeySequence("Ctrl+S"), self, self.save_script)
+        QShortcut(QKeySequence("Ctrl+R"), self, self.run_script)
+
+    def _toggle_button(self, text):
+        b = QPushButton(text)
+        b.setProperty("role", "small")
+        b.setCheckable(True)
+        b.setChecked(True)
+        b.setCursor(Qt.PointingHandCursor)
+        return b
+
+    def _build_scripts_drawer(self):
+        card, body = dw.card("Scripts", note="")
+        self.scripts_card = card
+        card.setMinimumWidth(200)
+        refresh = QPushButton("↻")
+        refresh.setProperty("role", "small")
+        refresh.setToolTip("Refresh the list")
+        refresh.clicked.connect(self.refresh_scripts)
+        card.header_layout.addWidget(refresh)
+
+        self.scripts_list = QListWidget()
+        self.scripts_list.itemDoubleClicked.connect(self._open_list_item)
+        body.addWidget(self.scripts_list, 1)
+
+        self.folder_label = dw.label("", role="monoFaint")
+        self.folder_label.setWordWrap(True)
+        self.folder_label.setContentsMargins(12, 8, 12, 10)
+        self.folder_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        body.addWidget(self.folder_label)
+        return card
+
+    def _build_editor_card(self):
+        card, body = dw.card("Editor")
+        self.editor_card = card
+        self.file_buttons = {}
+        for name, slot in (("New", self.new_script), ("Open…", self.open_script_dialog),
+                           ("Save", self.save_script), ("Save As…", self.save_script_as)):
+            b = QPushButton(name)
+            b.setProperty("role", "small")
+            b.clicked.connect(lambda _=False, s=slot: s())
+            card.header_layout.addWidget(b)
+            self.file_buttons[name] = b
+        self.editor = CodeEditor()
+        self.editor.document().modificationChanged.connect(lambda _m: self._update_title())
+        body.addWidget(self.editor, 1)
+        return card
+
+    def _build_output_card(self):
+        card, body = dw.card("Output")
+        clear = QPushButton("Clear")
+        clear.setProperty("role", "small")
+        clear.clicked.connect(lambda: self.output.clear())
+        card.header_layout.addWidget(clear)
+        self.output = QPlainTextEdit()
+        self.output.setObjectName("scriptOutput")
+        self.output.setReadOnly(True)
+        self.output.setFont(mono_font(10))
+        self.output.setMaximumBlockCount(5000)
+        self.output.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        body.addWidget(self.output, 1)
+        self._out_formats = {
+            "out": _fmt(C["text_2"]),
+            "err": _fmt(C["alert_text"]),
+            "info": _fmt(C["text_faint"], italic=True),
+            "head": _fmt(C["accent"], bold=True),
+        }
+        return card
+
+    def _build_functions_drawer(self):
+        card, body = dw.card("Functions")
+        self.functions_card = card
+        card.setMinimumWidth(240)
+        refresh = QPushButton("↻")
+        refresh.setProperty("role", "small")
+        refresh.setToolTip("Refresh motors and the scan definition")
+        refresh.clicked.connect(self.refresh_functions)
+        card.header_layout.addWidget(refresh)
+
+        self.func_search = QLineEdit()
+        self.func_search.setPlaceholderText("Filter…")
+        self.func_search.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.func_search.textChanged.connect(self._filter_functions)
+        wrap = QHBoxLayout()
+        wrap.setContentsMargins(10, 8, 10, 6)
+        wrap.addWidget(self.func_search)
+        body.addLayout(wrap)
+
+        split = QSplitter(Qt.Vertical)
+        split.setChildrenCollapsible(False)
+        self.func_tree = QTreeWidget()
+        self.func_tree.setHeaderHidden(True)
+        self.func_tree.setIndentation(14)
+        self.func_tree.currentItemChanged.connect(self._show_function_doc)
+        self.func_tree.itemDoubleClicked.connect(lambda item, _c: self._insert_item(item))
+        split.addWidget(self.func_tree)
+
+        doc_box = QWidget()
+        dl = QVBoxLayout(doc_box)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(0)
+        self.func_doc = QPlainTextEdit()
+        self.func_doc.setObjectName("funcDoc")
+        self.func_doc.setReadOnly(True)
+        self.func_doc.setFont(mono_font(9.5))
+        dl.addWidget(self.func_doc, 1)
+        row = QHBoxLayout()
+        row.setContentsMargins(10, 8, 10, 10)
+        row.addStretch(1)
+        self.insert_btn = QPushButton("Insert at cursor")
+        self.insert_btn.setProperty("role", "small")
+        self.insert_btn.clicked.connect(lambda: self._insert_item(self.func_tree.currentItem()))
+        row.addWidget(self.insert_btn)
+        dl.addLayout(row)
+        split.addWidget(doc_box)
+        split.setSizes([420, 220])
+        body.addWidget(split, 1)
+        return card
+
+    # ── staff mode ──────────────────────────────────────────────────────────
+    def set_staff(self, staff):
+        """Allow (True) or forbid (False) editing and running scripts."""
+        self._staff = bool(staff)
+        self.editor.setReadOnly(not self._staff)
+        for name in ("New", "Save", "Save As…"):
+            self.file_buttons[name].setEnabled(self._staff)
+        self.insert_btn.setEnabled(self._staff)
+        self.banner.setVisible(not self._staff)
+        if self._standalone:
+            self.staff_btn.setText("Staff mode" if self._staff else "User mode")
+        self._update_buttons()
+
+    def _toggle_staff_standalone(self):
+        if self._staff:
+            self.set_staff(False)
+            return
+        cfg = auth.read_config()
+        if not auth.has_password(cfg):
+            QMessageBox.information(self, "Staff mode",
+                                    "No staff password is set. Set one from the "
+                                    "dashboard's mode button first.")
+            return
+        password, ok = QInputDialog.getText(self, "Staff Access", "Enter staff password:",
+                                            QLineEdit.Password)
+        if not ok:
+            return
+        if auth.verify_password(password, cfg):
+            self.set_staff(True)
+        else:
+            QMessageBox.warning(self, "Staff mode", "Incorrect password.")
+
+    # ── scripts drawer ──────────────────────────────────────────────────────
+    def scripts_folder(self):
+        """The configured scripts folder (``gui.scripts_dir``), or None."""
+        return lib.scripts_dir(runtime_main_config())
+
+    def refresh_scripts(self):
+        folder = self.scripts_folder()
+        if self._watcher.directories():
+            self._watcher.removePaths(self._watcher.directories())
+        if folder and os.path.isdir(folder):
+            self._watcher.addPath(folder)
+
+        self.scripts_list.clear()
+
+        def section(title):
+            item = QListWidgetItem(title.upper())
+            item.setFlags(Qt.NoItemFlags)
+            item.setFont(mono_font(8.5))
+            item.setForeground(QColor(C["text_faint"]))
+            self.scripts_list.addItem(item)
+
+        section("Folder")
+        scripts = lib.list_scripts(folder)
+        for path in scripts:
+            item = QListWidgetItem(os.path.basename(path))
+            item.setData(Qt.UserRole, ("script", path))
+            item.setToolTip(path)
+            self.scripts_list.addItem(item)
+        if not scripts:
+            item = QListWidgetItem("  (no scripts yet)")
+            item.setFlags(Qt.NoItemFlags)
+            item.setForeground(QColor(C["text_faint"]))
+            self.scripts_list.addItem(item)
+        section("Examples")
+        for path in lib.list_templates():
+            item = QListWidgetItem(os.path.basename(path))
+            item.setData(Qt.UserRole, ("template", path))
+            item.setToolTip("Opens an untitled copy")
+            self.scripts_list.addItem(item)
+
+        if folder is None:
+            self.scripts_card.note_label.setText("not set")
+            self.folder_label.setText('Set "scripts_dir" in the "gui" section of '
+                                      "main.json to keep scripts in one folder.")
+        else:
+            self.scripts_card.note_label.setText(os.path.basename(folder) or folder)
+            missing = "" if os.path.isdir(folder) else "\n(created on first save)"
+            self.folder_label.setText(folder + missing)
+
+    def _open_list_item(self, item):
+        data = item.data(Qt.UserRole) if item else None
+        if not data:
+            return
+        kind, path = data
+        if kind == "script":
+            self.open_script(path)
+        else:
+            self.open_template(path)
+
+    # ── files ───────────────────────────────────────────────────────────────
+    def has_unsaved_changes(self):
+        return self.editor.document().isModified()
+
+    def _confirm_discard(self):
+        """True if the current buffer may be replaced (saving it first if asked)."""
+        if not self.has_unsaved_changes():
+            return True
+        reply = QMessageBox.question(
+            self, "Unsaved changes", f"Save changes to {self._display_name()}?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
+        if reply == QMessageBox.Save:
+            return self.save_script()
+        return reply == QMessageBox.Discard
+
+    def _load_text(self, text, path=None, origin=None):
+        self.editor.setPlainText(text)
+        self.editor.document().setModified(False)
+        self._path, self._origin = path, origin
+        self._update_title()
+        self.editor.moveCursor(QTextCursor.Start)
+
+    def new_script(self, confirm=True):
+        if confirm and not self._confirm_discard():
+            return
+        self._load_text(lib.CONNECT_SNIPPET + "\n")
+        self.editor.moveCursor(QTextCursor.End)
+
+    def open_script(self, path):
+        """Open *path* in the editor (asking about unsaved changes first)."""
+        if not self._confirm_discard():
+            return False
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        except OSError as e:
+            QMessageBox.warning(self, "Open script", f"Could not open {path}:\n{e}")
+            return False
+        self._load_text(text, path=os.path.abspath(path))
+        return True
+
+    def open_template(self, path):
+        """Open an example as an untitled copy, so the original stays untouched."""
+        if not self._confirm_discard():
+            return False
+        with open(path, encoding="utf-8") as f:
+            self._load_text(f.read(), origin=f"{os.path.basename(path)} (example copy)")
+        return True
+
+    def open_script_dialog(self):
+        start = self.scripts_folder() or os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(self, "Open script", start,
+                                              "Python scripts (*.py);;All files (*)")
+        if path:
+            self.open_script(path)
+
+    def save_script(self):
+        """Save to the current file (Save As for an untitled buffer).  True on success."""
+        if not self._staff:
+            return False
+        if self._path is None:
+            return self.save_script_as()
+        return self._write(self._path)
+
+    def save_script_as(self):
+        if not self._staff:
+            return False
+        folder = self.scripts_folder()
+        start_dir = folder or os.path.expanduser("~")
+        if folder:
+            try:
+                os.makedirs(folder, exist_ok=True)
+            except OSError:
+                start_dir = os.path.expanduser("~")
+        name = os.path.basename(self._path) if self._path else "untitled.py"
+        if self._origin:
+            name = self._origin.split(" ", 1)[0]
+        path, _ = QFileDialog.getSaveFileName(self, "Save script",
+                                              os.path.join(start_dir, name),
+                                              "Python scripts (*.py)")
+        if not path:
+            return False
+        if not path.endswith(".py"):
+            path += ".py"
+        return self._write(path)
+
+    def _write(self, path):
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.editor.toPlainText())
+        except OSError as e:
+            QMessageBox.warning(self, "Save script", f"Could not save {path}:\n{e}")
+            return False
+        self._path, self._origin = os.path.abspath(path), None
+        self.editor.document().setModified(False)
+        self._update_title()
+        self.refresh_scripts()
+        return True
+
+    def _display_name(self):
+        if self._path:
+            return os.path.basename(self._path)
+        return self._origin or "untitled.py"
+
+    def _update_title(self):
+        mark = "  •" if self.has_unsaved_changes() else ""
+        self.file_label.setText(self._display_name() + mark)
+        self.file_label.setToolTip(self._path or "Not saved yet")
+
+    # ── functions drawer ────────────────────────────────────────────────────
+    def _scan_definition(self):
+        """``(flat scan dict or None, source label)`` for the scan-definition snippet."""
+        if self._scan_definition_provider is None:
+            return None, None
+        try:
+            definition = self._scan_definition_provider()
+        except Exception as e:
+            self._append(f"Could not read the Acquisition scan definition: {e}\n", "info")
+            return None, None
+        if not definition:
+            return None, None
+        return definition, f"from the Acquisition tab ({time.strftime('%H:%M')})"
+
+    def _motor_info(self):
+        client = getattr(self.controller, "client", None)
+        motors = getattr(client, "motorInfo", None) or {}
+        positions = getattr(client, "currentMotorPositions", None) or {}
+        return motors, positions
+
+    def _build_entries(self):
+        definition, source = self._scan_definition()
+        motors, positions = self._motor_info()
+        groups = [("Snippets", lib.convenience_snippets(definition, source)),
+                  ("Scripter", lib.scripter_functions(definition)),
+                  ("Motors", lib.motor_entries(motors, positions))]
+        return groups
+
+    def refresh_functions(self):
+        current = self.func_tree.currentItem()
+        current_key = current.data(0, Qt.UserRole) if current else None
+        self.func_tree.clear()
+        self._entries = {}
+        for group, entries in self._build_entries():
+            top = QTreeWidgetItem([group])
+            top.setFlags(Qt.ItemIsEnabled)
+            top.setFont(0, mono_font(9))
+            top.setForeground(0, QColor(C["text_muted"]))
+            self.func_tree.addTopLevelItem(top)
+            if not entries and group == "Motors":
+                child = QTreeWidgetItem(["(connect to the server to list motors)"])
+                child.setFlags(Qt.NoItemFlags)
+                child.setForeground(0, QColor(C["text_faint"]))
+                top.addChild(child)
+            for entry in entries:
+                self._entries[entry.key] = entry
+                child = QTreeWidgetItem([entry.title])
+                child.setData(0, Qt.UserRole, entry.key)
+                child.setToolTip(0, entry.signature)
+                if entry.group == "Scripter":
+                    child.setFont(0, mono_font(10))
+                top.addChild(child)
+                if entry.key == current_key:
+                    self.func_tree.setCurrentItem(child)
+            top.setExpanded(group != "Motors")
+        self._filter_functions(self.func_search.text())
+
+    def _filter_functions(self, text):
+        needle = text.strip().lower()
+        for i in range(self.func_tree.topLevelItemCount()):
+            top = self.func_tree.topLevelItem(i)
+            any_visible = False
+            for j in range(top.childCount()):
+                child = top.child(j)
+                entry = self._entries.get(child.data(0, Qt.UserRole))
+                hay = (entry.title + " " + entry.doc).lower() if entry else ""
+                visible = not needle or needle in hay
+                child.setHidden(not visible)
+                any_visible |= visible
+            top.setHidden(bool(needle) and not any_visible)
+            if needle and any_visible:
+                top.setExpanded(True)
+
+    def _show_function_doc(self, item, _prev=None):
+        entry = self._entries.get(item.data(0, Qt.UserRole)) if item else None
+        if entry is None:
+            self.func_doc.setPlainText("")
+            return
+        self.func_doc.setPlainText(f"{entry.signature}\n\n{lib.reflow_doc(entry.doc)}\n\n"
+                                   f"Inserts:\n{entry.snippet}")
+
+    def _insert_item(self, item):
+        key = item.data(0, Qt.UserRole) if item else None
+        if key and key in self._entries:
+            self.insert_entry(key)
+
+    def insert_entry(self, key):
+        """Insert the Functions-drawer entry *key* at the cursor (Staff mode only).
+
+        Snippets that depend on live state (the scan definition, motor positions) are
+        rebuilt at insertion time.  A cursor in the middle of a code line inserts on
+        a new line below it, at the same indentation.
+        """
+        if not self._staff:
+            return False
+        fresh = {e.key: e for _g, entries in self._build_entries() for e in entries}
+        entry = fresh.get(key) or self._entries.get(key)
+        if entry is None:
+            return False
+        cursor = self.editor.textCursor()
+        cursor.beginEditBlock()
+        cursor.clearSelection()
+        line = cursor.block().text()
+        before = line[:cursor.positionInBlock()]
+        indent = line[:len(line) - len(line.lstrip())]
+        if before.strip():
+            cursor.movePosition(QTextCursor.EndOfBlock)
+            cursor.insertText("\n" + indent)
+        else:
+            indent = before
+        after = cursor.block().text()[cursor.positionInBlock():]
+        text = lib.indent_snippet(entry.snippet, indent)
+        if after.strip():
+            text += "\n" + indent
+        cursor.insertText(text)
+        cursor.endEditBlock()
+        self.editor.setTextCursor(cursor)
+        self.editor.setFocus()
+        return True
+
+    # ── running ─────────────────────────────────────────────────────────────
+    def is_running(self):
+        return self._process is not None
+
+    def _server_address(self):
+        client = getattr(self.controller, "client", None)
+        host = getattr(client, "server_address", None)
+        port = getattr(client, "command_port", None)
+        if host and port:
+            if host in ("*", "0.0.0.0", "::"):
+                host = "127.0.0.1"
+            return host, int(port)
+        return lib.server_endpoint(runtime_main_config())
+
+    def run_script(self):
+        """Save the script, check its syntax and run it.  True if it started."""
+        if not self._staff or self.is_running():
+            return False
+        if (self._path is None or self.has_unsaved_changes()) and not self.save_script():
+            return False
+        error = lib.check_syntax(self.editor.toPlainText(), self._path)
+        if error:
+            line, col, msg = error
+            self._append(f"SyntaxError: {msg} (line {line}). Not run.\n", "err")
+            self.editor.goto(line, col)
+            return False
+
+        self._endpoint = self._server_address()
+        program, args = lib.runner_command(self._path)
+        env = QProcessEnvironment()
+        for k, v in lib.script_environment(os.environ, *self._endpoint).items():
+            env.insert(k, v)
+
+        p = QProcess(self)
+        p.setProcessEnvironment(env)
+        p.setWorkingDirectory(os.path.dirname(self._path))
+        p.readyReadStandardOutput.connect(lambda: self._read(p, "out"))
+        p.readyReadStandardError.connect(lambda: self._read(p, "err"))
+        p.finished.connect(self._on_finished)
+        p.errorOccurred.connect(self._on_process_error)
+        self._process = p
+        self._run_path = self._path
+        self._stop_requested = self._abort_requested = False
+        self._line_buf = {"out": "", "err": ""}
+        self._run_started = time.monotonic()
+
+        host, port = self._endpoint
+        self._append(f"▶ {os.path.basename(self._path)}  ·  {time.strftime('%H:%M:%S')}"
+                     f"  ·  server {host}:{port}\n", "head")
+        p.start(program, args)
+        self._set_state("running")
+        self._elapsed_timer.start()
+        self._update_elapsed()
+        self.run_state_changed.emit(True)
+        return True
+
+    def stop_script(self):
+        """Stop: SIGINT, so the script cancels its scan and exits.  Pressed again
+        while stopping, it aborts."""
+        if not self.is_running():
+            return
+        if self._stop_requested:
+            self.abort_script()
+            return
+        pid = self._process.processId()
+        if not pid:
+            self.abort_script()
+            return
+        self._stop_requested = True
+        try:
+            os.kill(pid, signal.SIGINT)
+        except OSError as e:
+            self._append(f"Could not signal the script ({e}); aborting.\n", "info")
+            self.abort_script()
+            return
+        self._append("Stop requested: interrupting the script…\n", "info")
+        self._set_state("stopping")
+
+    def abort_script(self):
+        """Kill the script and cancel whatever scan the server is running."""
+        if not self.is_running():
+            return
+        self._abort_requested = True
+        self._append("Aborting: killing the script and cancelling the scan…\n", "info")
+        self._process.kill()
+        self._cancel_on_server()
+
+    def _cancel_on_server(self):
+        host, port = self._endpoint or self._server_address()
+
+        def work():
+            try:
+                from pystxmcontrol.controller.scripter import scripter
+                s = scripter(host, port, timeout=5000)
+                try:
+                    cancelled = s.cancel()
+                finally:
+                    s.sock.close(linger=0)
+                msg = ("Cancelled the running scan on the server." if cancelled
+                       else "No scan was running on the server.")
+            except Exception as e:
+                msg = f"Could not cancel the scan on the server: {e}"
+            self._cancel_result.emit(msg)
+
+        threading.Thread(target=work, name="script-abort-cancel", daemon=True).start()
+
+    def _read(self, process, stream):
+        data = (process.readAllStandardOutput() if stream == "out"
+                else process.readAllStandardError())
+        text = bytes(data).decode("utf-8", errors="replace")
+        if not text:
+            return
+        self._append(text, stream)
+        buf = self._line_buf[stream] + text
+        *lines, self._line_buf[stream] = buf.split("\n")
+        for line in lines:
+            self._scan_line(line)
+
+    def _scan_line(self, line):
+        path = lib.scan_finished_file(line)
+        if path:
+            self.scan_file_finished.emit(path)
+
+    def _on_finished(self, exit_code, exit_status):
+        p = self._process
+        if p is None:
+            return
+        self._read(p, "out")
+        self._read(p, "err")
+        for stream in ("out", "err"):
+            if self._line_buf[stream]:
+                self._scan_line(self._line_buf[stream])
+                self._line_buf[stream] = ""
+        crashed = exit_status == QProcess.CrashExit
+        state, text = lib.describe_exit(exit_code, crashed, self._abort_requested)
+        self._finish(state, text)
+
+    def _on_process_error(self, error):
+        if error == QProcess.FailedToStart and self._process is not None:
+            self._append(f"Could not start Python: {self._process.errorString()}\n", "err")
+            self._finish("failed", "Failed to start")
+
+    def _finish(self, state, text):
+        p, self._process = self._process, None
+        if p is not None:
+            p.deleteLater()
+        self._elapsed_timer.stop()
+        elapsed = self._fmt_elapsed()
+        self._append(f"■ {text}  ·  {elapsed}\n\n", "head" if state == "finished" else "err"
+                     if state == "failed" else "info")
+        self._set_state(state)
+        self.run_state_changed.emit(False)
+        self.script_finished.emit(state, text)
+
+    # ── state, output ───────────────────────────────────────────────────────
+    def _set_state(self, state):
+        self._state = state
+        color, text = _STATE_STYLE[state]
+        self.state_label.setText(f"●  {text.upper()}")
+        self.state_label.setStyleSheet(
+            f"color:{color}; background:{C['well']}; border:1px solid {C['border']};"
+            "border-radius:5px; padding:5px 10px;")
+        self._update_buttons()
+
+    def _update_buttons(self):
+        running = self.is_running()
+        self.run_btn.setEnabled(self._staff and not running)
+        self.stop_btn.setEnabled(running)
+        self.stop_btn.setText("✕  Abort" if running and self._stop_requested else "■  Stop")
+        self.stop_btn.setToolTip("Kill the script and cancel the scan" if self._stop_requested
+                                 else "Interrupt the script; it cancels its scan and exits")
+
+    def _fmt_elapsed(self):
+        if self._run_started is None:
+            return ""
+        s = int(time.monotonic() - self._run_started)
+        return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}" if s >= 3600 else \
+            f"{s // 60:02d}:{s % 60:02d}"
+
+    def _update_elapsed(self):
+        self.elapsed_label.setText(self._fmt_elapsed())
+
+    def _append(self, text, kind="out"):
+        cursor = self.output.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        cursor.insertText(text, self._out_formats[kind])
+        sb = self.output.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def output_text(self):
+        return self.output.toPlainText()
+
+    # ── closing ─────────────────────────────────────────────────────────────
+    def can_close(self):
+        """Ask about a running script and unsaved changes.  True if closing may go on
+        (a running script is aborted)."""
+        if self.is_running():
+            reply = QMessageBox.question(
+                self, "Script running",
+                "A script is still running. Abort it (and cancel its scan) and close?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                return False
+            self.abort_script()
+            if self._process is not None:
+                self._process.waitForFinished(3000)
+        return self._confirm_discard()
+
+    def closeEvent(self, event):
+        if self._standalone and not self.can_close():
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Standalone launcher
+# ════════════════════════════════════════════════════════════════════════════
+def main():
+    from PySide6.QtWidgets import QApplication
+    from PySide6.QtGui import QIcon
+    app = QApplication(sys.argv)
+    icon = os.path.join(_ICONS_DIR, "pystxmcontrol_icon.png")
+    if os.path.isfile(icon):
+        app.setWindowIcon(QIcon(icon))
+    app.setApplicationName("STXM Control — Scripts")
+    w = ScriptApp()
+    w.setWindowTitle("STXM Scripts")
+    w.resize(1600, 1000)
+    w.show()
+    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
+        w.open_script(sys.argv[1])
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

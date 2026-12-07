@@ -1,0 +1,225 @@
+"""The Scripts tab widget, headless: staff gating, the drawers, and real script runs
+through QProcess (finish, syntax error, Stop, Abort)."""
+
+import os
+import signal
+import sys
+import time
+from types import SimpleNamespace
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6")
+
+from PySide6.QtCore import QCoreApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from pystxmcontrol.gui.dashboard import script_app as sa  # noqa: E402
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def folder(tmp_path, monkeypatch):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    cfg = {"gui": {"scripts_dir": str(scripts)},
+           "server": {"stxm_address": "127.0.0.1", "command_port": 1}}
+    monkeypatch.setattr(sa, "runtime_main_config", lambda: cfg)
+    # The launched script imports from this checkout, not an installed copy.
+    monkeypatch.setenv("PYTHONPATH", REPO + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    return scripts
+
+
+def _app(qapp, staff=True, **kw):
+    controller = SimpleNamespace(client=SimpleNamespace(
+        motorInfo={"SampleX": {}, "CoarseR": {}}, currentMotorPositions={"CoarseR": 12.0}))
+    return sa.ScriptApp(controller=controller, staff=staff, **kw)
+
+
+def _wait(predicate, timeout=20.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        QCoreApplication.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _open(app, folder, source, name="s.py"):
+    path = folder / name
+    path.write_text(source)
+    assert app.open_script(str(path))
+    return path
+
+
+def _finished(app):
+    result = []
+    app.script_finished.connect(lambda state, text: result.append(state))
+    return result
+
+
+class TestStaffGating:
+
+    def test_user_mode_is_read_only(self, qapp, folder):
+        app = _app(qapp, staff=False)
+        assert app.editor.isReadOnly()
+        assert not app.run_btn.isEnabled()
+        assert not app.banner.isHidden()
+        assert app.insert_entry("snippet.energy_loop") is False
+        assert app.run_script() is False
+
+    def test_staff_mode_allows_editing_and_running(self, qapp, folder):
+        app = _app(qapp, staff=False)
+        app.set_staff(True)
+        assert not app.editor.isReadOnly()
+        assert app.run_btn.isEnabled()
+        assert app.banner.isHidden()
+
+
+class TestDrawers:
+
+    def test_scripts_drawer_lists_folder_and_examples(self, qapp, folder):
+        (folder / "mine.py").write_text("print(1)\n")
+        app = _app(qapp)
+        texts = [app.scripts_list.item(i).text() for i in range(app.scripts_list.count())]
+        assert "mine.py" in texts
+        assert "image_scan.py" in texts
+        assert texts.index("mine.py") < texts.index("EXAMPLES")
+
+    def test_example_opens_as_an_untitled_copy(self, qapp, folder):
+        app = _app(qapp)
+        from pystxmcontrol.gui.dashboard import script_library as lib
+        template = lib.list_templates()[0]
+        assert app.open_template(template)
+        assert app._path is None
+        assert "example copy" in app.file_label.text()
+        assert not app.has_unsaved_changes()
+
+    def test_functions_drawer_has_motors_from_the_controller(self, qapp, folder):
+        app = _app(qapp)
+        assert app._entries["motor.CoarseR"].snippet == 'S.move_motor("CoarseR", 12.0)'
+        assert "scripter.stxm_scan" in app._entries
+
+    def test_insert_keeps_indentation(self, qapp, folder):
+        app = _app(qapp)
+        app.editor.setPlainText("for i in range(2):\n    ")
+        app.editor.moveCursor(sa.QTextCursor.End)
+        assert app.insert_entry("motor.CoarseR")
+        assert app.editor.toPlainText() == 'for i in range(2):\n    S.move_motor("CoarseR", 12.0)'
+
+    def test_insert_mid_line_goes_on_a_new_line(self, qapp, folder):
+        app = _app(qapp)
+        app.editor.setPlainText("    x = 1")
+        app.editor.moveCursor(sa.QTextCursor.End)
+        app.insert_entry("snippet.run_scan")
+        assert app.editor.toPlainText() == \
+            "    x = 1\n    file_name = S.stxm_scan()\n    print(file_name)"
+
+    def test_scan_definition_comes_from_the_provider_at_insert_time(self, qapp, folder):
+        current = {"x_range": 2.0}
+        app = _app(qapp, scan_definition_provider=lambda: dict(current))
+        app.editor.setPlainText("")
+        current["x_range"] = 7.5           # changed after the drawer was built
+        app.insert_entry("snippet.scan_definition")
+        text = app.editor.toPlainText()
+        assert "x_range=7.5" in text and "from the Acquisition tab" in text
+
+
+class TestRunning:
+
+    def test_a_script_runs_and_reports_its_scans(self, qapp, folder):
+        app = _app(qapp)
+        _open(app, folder, "import os\n"
+                           "print('host', os.environ['PYSTXM_HOST'], os.environ['PYSTXM_PORT'])\n"
+                           "print('Scan finished: /data/x_001.nxs (3 s)')\n")
+        files, done = [], _finished(app)
+        app.scan_file_finished.connect(files.append)
+        states = []
+        app.run_state_changed.connect(states.append)
+        assert app.run_script()
+        assert _wait(lambda: done)
+        assert done == ["finished"]
+        assert files == ["/data/x_001.nxs"]
+        assert states == [True, False]
+        assert "host 127.0.0.1 1" in app.output_text()
+        assert not app.is_running() and app.run_btn.isEnabled()
+
+    def test_a_failing_script_reports_failed(self, qapp, folder):
+        app = _app(qapp)
+        _open(app, folder, "raise RuntimeError('motor fault')\n")
+        done = _finished(app)
+        app.run_script()
+        assert _wait(lambda: done)
+        assert done == ["failed"]
+        assert "RuntimeError: motor fault" in app.output_text()
+
+    def test_a_syntax_error_is_not_run(self, qapp, folder):
+        app = _app(qapp)
+        _open(app, folder, "x = 1\nif x\n    pass\n")
+        assert app.run_script() is False
+        assert "SyntaxError" in app.output_text()
+        assert app.editor.textCursor().blockNumber() == 1
+        assert not app.is_running()
+
+    def test_run_saves_unsaved_edits_first(self, qapp, folder):
+        app = _app(qapp)
+        path = _open(app, folder, "print('old')\n")
+        cursor = app.editor.textCursor()
+        cursor.select(sa.QTextCursor.Document)
+        cursor.insertText("print('new')\n")       # an edit, as typing would make
+        assert app.has_unsaved_changes()
+        done = _finished(app)
+        app.run_script()
+        assert _wait(lambda: done)
+        assert path.read_text() == "print('new')\n"
+        assert "new" in app.output_text()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Stop uses SIGINT")
+    def test_stop_interrupts_the_script(self, qapp, folder):
+        app = _app(qapp)
+        _open(app, folder, "import time\nprint('ready', flush=True)\ntime.sleep(30)\n")
+        done = _finished(app)
+        # Launch the way a backgrounded dashboard would: with SIGINT ignored, which
+        # the child inherits.  Stop must still work.
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            app.run_script()
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        assert _wait(lambda: "ready" in app.output_text())
+        app.stop_script()
+        assert app.stop_btn.text().endswith("Abort")
+        assert _wait(lambda: done)
+        assert done == ["stopped"]
+        assert "KeyboardInterrupt" in app.output_text()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Stop uses SIGINT")
+    def test_second_stop_aborts_a_script_that_ignores_the_interrupt(self, qapp, folder):
+        app = _app(qapp)
+        cancels = []
+        app._cancel_on_server = lambda: cancels.append(True)
+        _open(app, folder, "import time\n"
+                           "print('ready', flush=True)\n"
+                           "while True:\n"
+                           "    try:\n"
+                           "        time.sleep(30)\n"
+                           "    except KeyboardInterrupt:\n"
+                           "        print('ignoring', flush=True)\n")
+        done = _finished(app)
+        app.run_script()
+        assert _wait(lambda: "ready" in app.output_text())
+        app.stop_script()
+        assert _wait(lambda: "ignoring" in app.output_text())
+        assert app.is_running()
+        app.stop_script()                  # now labelled Abort
+        assert _wait(lambda: done)
+        assert done == ["aborted"]
+        assert cancels == [True]

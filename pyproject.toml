@@ -39,7 +39,7 @@ dependencies = [
     "pyepics",
     "pyserial",
     "pyzmq",
-    "PySide6==6.8.2.1",
+    "PySide6",
     "matplotlib",
     "h5py",
     "pyqtgraph",
@@ -85,6 +85,7 @@ stxmcontrol = "pystxmcontrol.gui.dashboard.main:main"
 stxmserver = "pystxmcontrol.controller.server:main"
 stxmanalysis = "pystxmcontrol.gui.dashboard.analysis_app:main"
 stxmbrowser = "pystxmcontrol.gui.dashboard.browser_app:main"
+stxmscripts = "pystxmcontrol.gui.dashboard.script_app:main"
 pystxmcontrol-mcp = "pystxmcontrol.mcp:main"
 
 [tool.setuptools.packages.find]
@@ -94,6 +95,7 @@ include = ["pystxmcontrol*"]
 [tool.setuptools.package-data]
 "pystxmcontrol.utils" = ["data/*.csv"]
 "pystxmcontrol.gui" = ["icons/*"]
+"pystxmcontrol.gui.dashboard" = ["script_templates/*.py"]
 "pystxmcontrol.mcp" = ["skills/*.md"]
 
 [tool.setuptools.data-files]

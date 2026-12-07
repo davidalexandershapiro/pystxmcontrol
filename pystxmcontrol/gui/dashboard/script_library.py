@@ -1,0 +1,376 @@
+"""The rules behind the Scripts tab, with no Qt import (unit-tested in tests/).
+
+* where scripts live: the folder named by ``gui.scripts_dir`` in main.json, plus the
+  example templates shipped in ``script_templates/``;
+* what the Functions drawer offers: every public ``scripter`` method, a handful of
+  convenience snippets, and one move per motor;
+* how a script is launched (``script_runner`` in a subprocess, pointed at the
+  dashboard's server through ``PYSTXM_HOST``/``PYSTXM_PORT``) and how its exit is
+  described;
+* reading the data files a script produced off its output.
+
+``script_app`` is the widget layer over these.
+"""
+
+import inspect
+import os
+import sys
+from dataclasses import dataclass
+
+from pystxmcontrol.controller import scripter as scripter_module
+from pystxmcontrol.controller.scan_model import ScanModel
+from pystxmcontrol.controller.script_runner import EXIT_INTERRUPTED
+
+TEMPLATES_DIR = os.path.join(os.path.dirname(__file__), "script_templates")
+RUNNER_MODULE = "pystxmcontrol.controller.script_runner"
+
+
+# ── where scripts live ──────────────────────────────────────────────────────
+def scripts_dir(cfg):
+    """The scripts folder named by ``gui.scripts_dir`` in main.json, or None if unset.
+
+    ``~`` and environment variables are expanded.  The folder need not exist yet; it
+    is created on the first save into it.
+    """
+    path = ((cfg or {}).get("gui") or {}).get("scripts_dir")
+    if not path or not str(path).strip():
+        return None
+    return os.path.abspath(os.path.expandvars(os.path.expanduser(str(path).strip())))
+
+
+def list_scripts(directory):
+    """The ``.py`` files directly in *directory*, sorted by name (case-insensitive).
+
+    Hidden files are skipped.  A missing or unreadable folder gives an empty list.
+    """
+    if not directory:
+        return []
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    paths = [os.path.join(directory, n) for n in names
+             if n.endswith(".py") and not n.startswith(".")]
+    return sorted((p for p in paths if os.path.isfile(p)),
+                  key=lambda p: os.path.basename(p).lower())
+
+
+def list_templates():
+    """The example scripts shipped with the package."""
+    return list_scripts(TEMPLATES_DIR)
+
+
+# ── launching ───────────────────────────────────────────────────────────────
+def server_endpoint(cfg):
+    """``(host, port)`` of the command server from main.json's ``server`` section.
+
+    Wildcard bind addresses map to loopback, as in the dashboard's own connection.
+    Falls back to the scripter's defaults when unset.
+    """
+    srv = (cfg or {}).get("server") or {}
+    host = srv.get("stxm_address") or scripter_module.DEFAULT_HOST
+    if host in ("*", "0.0.0.0", "::"):
+        host = "127.0.0.1"
+    try:
+        port = int(srv.get("command_port"))
+    except (TypeError, ValueError):
+        port = scripter_module.DEFAULT_PORT
+    return host, port
+
+
+def runner_command(script_path, python=None):
+    """``(program, args)`` that run *script_path* under ``script_runner``, unbuffered."""
+    return (python or sys.executable,
+            ["-u", "-m", RUNNER_MODULE, os.path.abspath(script_path)])
+
+
+def script_environment(base_env, host, port):
+    """*base_env* (a mapping) plus what a launched script needs: the server address
+    for ``scripter()`` and unbuffered output so lines reach the output pane live."""
+    env = dict(base_env)
+    env[scripter_module.HOST_ENV] = str(host)
+    env[scripter_module.PORT_ENV] = str(port)
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+def describe_exit(exit_code, crashed=False, abort_requested=False):
+    """``(state, text)`` for how a script ended.
+
+    *state* is one of "finished", "stopped", "aborted", "failed".  *crashed* is
+    True when the process died from a signal rather than exiting.
+    """
+    if abort_requested:
+        return "aborted", "Aborted (process killed)"
+    if crashed:
+        return "failed", "Crashed (killed by a signal)"
+    if exit_code == 0:
+        return "finished", "Finished"
+    if exit_code == EXIT_INTERRUPTED:
+        return "stopped", "Stopped"
+    return "failed", f"Failed (exit code {exit_code})"
+
+
+def check_syntax(source, filename="<script>"):
+    """None if *source* compiles, else ``(line, column, message)`` of the first error."""
+    try:
+        compile(source, filename, "exec")
+    except SyntaxError as e:
+        return (e.lineno or 1, e.offset or 1, e.msg or "invalid syntax")
+    except ValueError as e:          # e.g. source containing NUL bytes
+        return (1, 1, str(e))
+    return None
+
+
+def scan_finished_file(line):
+    """The data file named by a scripter "Scan finished:" output line, else None."""
+    prefix = scripter_module.SCAN_FINISHED
+    line = line.strip()
+    if not line.startswith(prefix):
+        return None
+    rest = line[len(prefix):].strip()
+    # "<file> (<n> s)"
+    if rest.endswith(")") and " (" in rest:
+        rest = rest.rsplit(" (", 1)[0]
+    return rest or None
+
+
+# ── the Functions drawer ────────────────────────────────────────────────────
+@dataclass
+class Entry:
+    """One item in the Functions drawer."""
+    key: str          # stable id, e.g. "scripter.move_motor", "snippet.energy_loop"
+    group: str        # "Scripter", "Snippets" or "Motors"
+    title: str        # list text
+    signature: str    # one-line description shown above the doc
+    doc: str          # help text
+    snippet: str      # code inserted at the cursor
+
+
+_PLACEHOLDER = {str: '""', float: "0.0", int: "0", bool: "True"}
+
+# Methods whose generated call would be unhelpful.
+_METHOD_SNIPPETS = {
+    "get_config": "MOTORS, SCANS, POSITIONS, DAQS, CONFIG = S.get_config()",
+    "get_status": "status = S.get_status()",
+    "is_scanning": "S.is_scanning()",
+    "get_motor_position": 'position = S.get_motor_position("SampleX")',
+    "read_daq": 'data = S.read_daq("default", 100)',
+    "stxm_scan": "file_name = S.stxm_scan()",
+    "ptychography_scan": "file_name = S.ptychography_scan()",
+    "multi_region_stxm_scan": ("file_name = S.multi_region_stxm_scan(\n"
+                               "    [(0.0, 5.0, 0.0, 5.0), (10.0, 15.0, 0.0, 5.0)],\n"
+                               "    pixel_size=0.05)"),
+    "multi_region_ptychography_scan": (
+        "file_name = S.multi_region_ptychography_scan(\n"
+        "    [(0.0, 5.0, 0.0, 5.0), (10.0, 15.0, 0.0, 5.0)],\n"
+        "    pixel_size=0.05)"),
+    "send": 'reply = S.send({"command": "getStatus"})',
+}
+
+
+def _call_snippet(name, func):
+    sig = inspect.signature(func)
+    args = []
+    for p in list(sig.parameters.values())[1:]:          # skip self
+        if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) or p.default is not p.empty:
+            continue
+        ann = p.annotation
+        if isinstance(ann, str):
+            ann = {"str": str, "float": float, "int": int, "bool": bool}.get(ann, ann)
+        args.append(_PLACEHOLDER.get(ann, "None"))
+    return f"S.{name}({', '.join(args)})"
+
+
+def scripter_functions(scan_definition=None):
+    """One Entry per public ``scripter`` method, in the order the class defines them.
+
+    ``update_scan`` inserts a full scan definition (see :func:`scan_definition_snippet`).
+    """
+    cls = scripter_module.scripter
+    out = []
+    for name, func in vars(cls).items():
+        if name.startswith("_") or not inspect.isfunction(func):
+            continue
+        sig = str(inspect.signature(func)).replace("(self, ", "(").replace("(self)", "()")
+        if name == "update_scan":
+            snippet = scan_definition_snippet(scan_definition)
+        else:
+            snippet = _METHOD_SNIPPETS.get(name) or _call_snippet(name, func)
+        out.append(Entry(key=f"scripter.{name}", group="Scripter", title=name,
+                         signature=f"S.{name}{sig}", doc=inspect.getdoc(func) or "",
+                         snippet=snippet))
+    return out
+
+
+# Order and grouping of the fields a scan-definition snippet spells out.
+_DEF_FIELDS = (
+    ("scan_type", "x_motor", "y_motor"),
+    ("x_center", "x_range", "x_points"),
+    ("y_center", "y_range", "y_points"),
+)
+_DEF_TAIL = (
+    ("dwell",),
+    ("daq_list",),
+    ("autofocus", "defocus"),
+    ("proposal", "experimenters"),
+    ("sample_description", "comment"),
+)
+
+
+def _fmt(value):
+    if isinstance(value, float):
+        value = round(value, 6)
+        return repr(value)
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{k!r}: {_fmt(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_fmt(v) for v in value) + "]"
+    return repr(value)
+
+
+def scan_definition_snippet(scan_definition=None, source=None):
+    """An ``S.update_scan(...)`` call spelling out a whole scan definition.
+
+    *scan_definition* is a flat ScanModel dict (e.g. the Acquisition tab's current
+    scan); None gives the ScanModel defaults.  *source* labels the comment line.
+    """
+    base = ScanModel().model_dump()
+    d = {**base, **(scan_definition or {})}
+    try:
+        d = ScanModel(**d).model_dump()
+    except Exception:
+        pass   # spell out what we were given; update_scan will report what is wrong
+
+    groups = [list(g) for g in _DEF_FIELDS]
+    if d.get("z_motor") or (d.get("z_points") or 1) > 1:
+        groups.append(["z_motor", "z_center", "z_range", "z_points"])
+    if d.get("energy_regions"):
+        regions = [{k: r[k] for k in ("start", "stop", "n_energies", "dwell")}
+                   for r in d["energy_regions"]]
+        energy_lines = ["    energy_regions=["]
+        energy_lines += [f"        {_fmt(r)}," for r in regions]
+        energy_lines.append("    ],")
+    elif d.get("energy_list"):
+        energy_lines = [f"    energy_list={_fmt(list(d['energy_list']))},"]
+    else:
+        groups.append(["energy_start", "energy_stop", "energy_points"])
+        energy_lines = []
+    tail = [list(g) for g in _DEF_TAIL]
+    if d.get("spiral"):
+        tail.append(["spiral"])
+
+    lines = [f"# Scan definition {source or '(defaults: edit the values)'}",
+             "S.update_scan("]
+    for g in groups:
+        lines.append("    " + " ".join(f"{k}={_fmt(d.get(k))}," for k in g))
+    lines += energy_lines
+    for g in tail:
+        lines.append("    " + " ".join(f"{k}={_fmt(d.get(k))}," for k in g))
+    lines.append(")")
+    return "\n".join(lines)
+
+
+CONNECT_SNIPPET = (
+    "from pystxmcontrol.controller.scripter import scripter\n"
+    "\n"
+    "S = scripter()   # connects to the server the dashboard uses\n"
+)
+
+
+def convenience_snippets(scan_definition=None, source=None):
+    """The ready-made snippets in the Functions drawer."""
+    def e(key, title, doc, snippet):
+        return Entry(key=f"snippet.{key}", group="Snippets", title=title,
+                     signature=title, doc=doc, snippet=snippet)
+
+    return [
+        e("connect", "Connect to the server",
+          "Import the scripter and connect. Every script starts with this.",
+          CONNECT_SNIPPET),
+        e("scan_definition", "New STXM scan definition",
+          "An S.update_scan(...) call spelling out every field of a scan. It is "
+          "filled in from the Acquisition tab's current scan when one is available, "
+          "otherwise from the defaults.",
+          scan_definition_snippet(scan_definition, source)),
+        e("run_scan", "Run the scan",
+          "Run the working scan definition, wait for it to finish, and print the "
+          "file name.",
+          "file_name = S.stxm_scan()\nprint(file_name)"),
+        e("energy_loop", "Energy loop",
+          "One single-energy image per energy in the list.",
+          "for energy in [700.0, 705.0, 710.0]:\n"
+          "    S.update_scan(energy_start=energy, energy_stop=energy, energy_points=1)\n"
+          "    S.stxm_scan()"),
+        e("rotation_series", "Rotation series (tomography)",
+          "One scan per rotation angle.",
+          "import numpy as np\n"
+          "\n"
+          "for angle in np.linspace(-60.0, 60.0, 13):\n"
+          '    S.move_motor("CoarseR", float(angle))\n'
+          "    S.stxm_scan()"),
+        e("polarization_pair", "Polarization pair (XMCD)",
+          "The same scan at both circular polarizations.",
+          "for polarization in (-1, 1):\n"
+          '    S.move_motor("POLARIZATION", polarization)\n'
+          "    S.stxm_scan()"),
+        e("repeat", "Repeat a scan",
+          "Run the working scan definition several times.",
+          "for i in range(5):\n"
+          "    print(f\"Repeat {i + 1} of 5\")\n"
+          "    S.stxm_scan()"),
+        e("read_detector", "Read a detector",
+          "Count on a detector for a dwell time (ms) and print the result.",
+          'counts = S.read_daq("default", 100)\nprint(counts)'),
+        e("wait", "Wait",
+          "Pause the script for a number of seconds.",
+          "import time\n\ntime.sleep(10)"),
+    ]
+
+
+def motor_entries(motors, positions=None):
+    """One "move" Entry per motor name in *motors* (a dict or iterable of names)."""
+    positions = positions or {}
+    out = []
+    for name in motors or ():
+        if name == "status":
+            continue
+        pos = positions.get(name)
+        try:
+            pos_text = _fmt(float(pos))
+        except (TypeError, ValueError):
+            pos_text = "0.0"
+        where = f"currently {pos_text}" if pos is not None else "position unknown"
+        out.append(Entry(key=f"motor.{name}", group="Motors", title=name,
+                         signature=f'S.move_motor("{name}", …)  ({where})',
+                         doc=f"Move {name}. The inserted target is its current position.",
+                         snippet=f'S.move_motor("{name}", {pos_text})'))
+    return out
+
+
+def reflow_doc(doc):
+    """*doc* with each prose paragraph joined onto one line, for a wrapping text pane.
+
+    Lines that start a list item (``*``, ``-``, ``:param``) or are indented are kept
+    as they are, so bullet lists and parameter lists survive.
+    """
+    out = []
+    for para in doc.split("\n\n"):
+        lines = para.split("\n")
+        joined = []
+        for ln in lines:
+            keep = ln.startswith((" ", "*", "-", ":")) or not joined
+            if keep:
+                joined.append(ln)
+            else:
+                joined[-1] = joined[-1].rstrip() + " " + ln.strip()
+        out.append("\n".join(joined))
+    return "\n\n".join(out)
+
+
+def indent_snippet(snippet, indent):
+    """*snippet* with every line after the first prefixed by *indent*, so it can be
+    inserted at a cursor sitting after *indent* on its line."""
+    lines = snippet.split("\n")
+    return "\n".join([lines[0]] + [(indent + ln) if ln.strip() else ln
+                                   for ln in lines[1:]])

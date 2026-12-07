@@ -38,6 +38,10 @@ from pystxmcontrol.controller.scan_conversion import build_server_scan, build_sc
 HOST_ENV, PORT_ENV = "PYSTXM_HOST", "PYSTXM_PORT"
 DEFAULT_HOST, DEFAULT_PORT = "127.0.0.1", 9999
 
+#: Prefixes of the lines the scan methods print.  A launcher can watch a script's output
+#: for SCAN_FINISHED to learn which data files it produced.
+SCAN_STARTED, SCAN_FINISHED = "Scan started:", "Scan finished:"
+
 
 class ScanRejected(RuntimeError):
     """The server refused to start a scan, normally because one is already running."""
@@ -289,7 +293,7 @@ class scripter:
                 raise ScanRejected(f"The server did not start the {scan_type} scan: "
                                    "it is already running a scan.")
             file_name = response["data"]
-            print(f"Scan started: {scan_type} -> {file_name}", flush=True)
+            print(f"{SCAN_STARTED} {scan_type} -> {file_name}", flush=True)
             t0 = time()
             while True:
                 sleep(1)
@@ -302,7 +306,7 @@ class scripter:
             except Exception as e:
                 print(f"Could not cancel the scan: {e}", flush=True)
             raise
-        print(f"Scan finished: {file_name} ({time() - t0:.0f} s)", flush=True)
+        print(f"{SCAN_FINISHED} {file_name} ({time() - t0:.0f} s)", flush=True)
         return file_name
 
     def stxm_scan(self) -> str:

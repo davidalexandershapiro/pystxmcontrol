@@ -19,12 +19,15 @@ The window itself is ``mainwindow.MainWindowDashboard``.  Around it:
 * ``detector_panel``        — the Live-detector card
 * ``favorites_bar``         — saved energy-region shortcuts
 * ``heartbeat``             — server reachability for the header LED
-* ``browser_app`` / ``analysis_app`` / ``agent_app`` — the other three top-level
-                              views, each also runnable standalone
+* ``browser_app`` / ``analysis_app`` / ``agent_app`` / ``script_app`` — the other
+                              top-level views, each also runnable standalone
+* ``script_library``        — the Scripts tab's rules: scripts folder, Functions
+                              drawer entries, launching and exit status (Qt-free);
+                              ``script_templates/`` holds its example scripts
 * ``motor_panel`` / ``beamline_panel`` — floating utility windows
 
 The modules with no Qt import — ``scan_definition``, ``scan_stats``,
-``motor_info``, ``staff_auth`` — are where the arithmetic and the rules live,
+``motor_info``, ``staff_auth``, ``script_library`` — are where the arithmetic and the rules live,
 and they are unit-tested directly in ``tests/``.
 
 Shared image assets stay in the parent package (``pystxmcontrol/gui/icons``),

@@ -2,7 +2,8 @@
     "gui": {
         "theme": "light",
         "icon": "als-logo.png",
-        "font_scale": 0.85
+        "font_scale": 0.85,
+        "scripts_dir": ""
     },
     "server": {
         "allowedSubnets": ["127.0.0"],

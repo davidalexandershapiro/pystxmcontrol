@@ -59,6 +59,10 @@ MONO_FAMILY = "DejaVu Sans Mono"
 
 def mono_font(size_pt=10, weight=QFont.Normal):
     f = QFont(MONO_FAMILY)
+    # Where DejaVu Sans Mono isn't installed (macOS), fall back to the system's
+    # monospace face rather than a proportional one.
+    f.setStyleHint(QFont.Monospace)
+    f.setFixedPitch(True)
     f.setPointSizeF(size_pt)
     f.setWeight(weight)
     return f
