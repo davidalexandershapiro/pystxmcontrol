@@ -246,6 +246,46 @@ class ScanDefinition:
         return self._line_scan_region(y_points=1)
 
 
+def flat_scan(scan_def, scan_type, scan_config=None, daq_list=None, **fields):
+    """The dashboard's scan as a flat ``ScanModel``-style dict, for a script.
+
+    The scripter's working definition is single-region, so the geometry is Region 1
+    of ``scan_def``.  One energy region becomes ``energy_start``/``stop``/``points``
+    and ``dwell``; several become ``energy_regions``, each keeping its own dwell.
+    The x/y motors come from the scan type's config.  *fields* (proposal, sample
+    description, flags…) are added as given; empty strings are dropped so the
+    scripter's own defaults stand.
+    """
+    sc = scan_config or {}
+    r = scan_def.region(0)
+    out = {
+        "scan_type": scan_type,
+        "x_motor": sc.get("x_motor", "SampleX"),
+        "y_motor": sc.get("y_motor", "SampleY"),
+        "x_center": float(r.get("xCenter", 0.0)),
+        "x_range": float(r.get("xRange", 0.0)),
+        "x_points": max(1, int(r.get("xPoints", 1))),
+        "y_center": float(r.get("yCenter", 0.0)),
+        "y_range": float(r.get("yRange", 0.0)),
+        "y_points": max(1, int(r.get("yPoints", 1))),
+    }
+    regs = scan_def.energy_regions or []
+    if len(regs) > 1:
+        out["energy_regions"] = [
+            {"start": float(e["start"]), "stop": float(e["stop"]),
+             "n_energies": max(1, int(e["n"])), "dwell": float(e["dwell"])}
+            for e in regs]
+        out["dwell"] = float(regs[0]["dwell"])
+    elif regs:
+        e = regs[0]
+        out.update(energy_start=float(e["start"]), energy_stop=float(e["stop"]),
+                   energy_points=max(1, int(e["n"])), dwell=float(e["dwell"]))
+    if daq_list:
+        out["daq_list"] = list(daq_list)
+    out.update({k: v for k, v in fields.items() if v is not None and v != ""})
+    return out
+
+
 def z_sweep(z_center, z_range, z_points):
     """The ZonePlateZ keys of a scan region, from a centre/range/points triple.
 

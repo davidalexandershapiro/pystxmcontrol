@@ -327,3 +327,41 @@ def test_a_scan_always_gets_at_least_one_detector():
     """Compiling with nothing recordable would otherwise ask the server for an
     empty detector list."""
     assert resolve_daq_list({}, {'daq_list': 'missing'}) == ['default']
+
+
+
+class TestFlatScan:
+    """flat_scan: the dashboard scan as a scripter definition."""
+
+    def _defn(self, energies):
+        from pystxmcontrol.gui.dashboard.scan_definition import ScanDefinition
+        return ScanDefinition(
+            scan_regions=[{"xCenter": 1.0, "yCenter": 2.0, "xRange": 3.0, "yRange": 4.0,
+                           "xPoints": 30, "yPoints": 40},
+                          {"xCenter": 9.0, "yCenter": 9.0, "xRange": 1.0, "yRange": 1.0,
+                           "xPoints": 10, "yPoints": 10}],
+            energy_regions=energies)
+
+    def test_single_energy_region_is_flat(self):
+        from pystxmcontrol.gui.dashboard.scan_definition import flat_scan
+        d = flat_scan(self._defn([{"start": 700.0, "stop": 710.0, "step": 1.0,
+                                   "dwell": 2.5, "n": 11}]),
+                      "Image", {"x_motor": "SampleX", "y_motor": "SampleY"},
+                      daq_list=["default"], proposal="P-1", comment="")
+        assert d["x_center"] == 1.0 and d["y_points"] == 40       # Region 1 only
+        assert (d["energy_start"], d["energy_stop"], d["energy_points"], d["dwell"]) == \
+            (700.0, 710.0, 11, 2.5)
+        assert "energy_regions" not in d
+        assert d["proposal"] == "P-1" and "comment" not in d       # empty dropped
+        assert d["daq_list"] == ["default"]
+
+    def test_several_energy_regions_keep_their_dwells(self):
+        from pystxmcontrol.controller.scan_model import ScanModel
+        from pystxmcontrol.gui.dashboard.scan_definition import flat_scan
+        d = flat_scan(self._defn([
+            {"start": 690.0, "stop": 700.0, "step": 2.0, "dwell": 1.0, "n": 6},
+            {"start": 700.5, "stop": 710.0, "step": 0.5, "dwell": 3.0, "n": 20}]),
+            "Image")
+        assert [r["dwell"] for r in d["energy_regions"]] == [1.0, 3.0]
+        assert [r["n_energies"] for r in d["energy_regions"]] == [6, 20]
+        assert ScanModel(**d).energy_points == 26

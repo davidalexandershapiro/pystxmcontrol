@@ -801,6 +801,19 @@ class ScriptApp(QWidget):
         return definition, f"from the Acquisition tab ({time.strftime('%H:%M')})"
 
     def _motor_info(self):
+        """``(motor definitions, positions)``: from the dashboard's motor model when
+        there is one (its positions are live), else from the server client."""
+        mm = None
+        try:
+            if self.controller is not None and hasattr(self.controller, "get_motor_model"):
+                mm = self.controller.get_motor_model()
+        except Exception:
+            mm = None
+        if mm is not None:
+            motors = mm.get("motor_info", {}) or {}
+            if motors:
+                positions = {n: mm.get_position(n) for n in motors}
+                return motors, {n: p for n, p in positions.items() if p is not None}
         client = getattr(self.controller, "client", None)
         motors = getattr(client, "motorInfo", None) or {}
         positions = getattr(client, "currentMotorPositions", None) or {}

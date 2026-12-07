@@ -37,7 +37,7 @@ from pystxmcontrol.gui.dashboard import motor_info as mi
 from pystxmcontrol.gui.dashboard import scan_stats
 from pystxmcontrol.gui.dashboard import staff_auth as auth
 from pystxmcontrol.gui.dashboard.scan_definition import (
-    ScanDefinition, energy_n, motor_scan_region, osa_focus_scan_region,
+    ScanDefinition, energy_n, flat_scan, motor_scan_region, osa_focus_scan_region,
     region_scan_dict,
     resolve_daq_list,
 )
@@ -73,6 +73,7 @@ class MainWindowDashboard(QMainWindow):
         # the rail exists (startup), so it is created here.
         self._cmd_log_entries = deque(maxlen=self._CMD_LOG_LINES)
         self._scanning = False
+        self._script_running = False    # a Scripts-tab script owns the instrument
         self._move_mode = True          # True = absolute Move, False = relative Jog
         self._motor_group_index = 0     # index into the data-driven motor groups
         self._expert = False              # start in User mode (Staff needs a password)
@@ -125,7 +126,7 @@ class MainWindowDashboard(QMainWindow):
 
         outer.addWidget(self._build_header())
 
-        # Four top-level views behind the header tab bar.  All stay mounted; only
+        # Five top-level views behind the header tab bar.  All stay mounted; only
         # the active one is shown (README §"Interactions": QStackedWidget, inactive
         # timers stopped).  Acquisition is built first so its live-data widgets and
         # signal wiring exist before the placeholder views reuse shared helpers.
@@ -134,6 +135,7 @@ class MainWindowDashboard(QMainWindow):
         self.view_stack.addWidget(self._build_browser_view())
         self.view_stack.addWidget(self._build_analysis_view())
         self.view_stack.addWidget(self._build_agent_view())
+        self.view_stack.addWidget(self._build_script_view())
         outer.addWidget(self.view_stack, 1)
         self.nav_grp.idClicked.connect(self._switch_view)
 
@@ -180,6 +182,12 @@ class MainWindowDashboard(QMainWindow):
         self.resize(2000, 1200)
 
     def closeEvent(self, event):
+        # A running script is a child process driving the instrument: ask before
+        # closing (aborting it), and give unsaved script edits a chance to be saved.
+        script_app = getattr(self, "script_app", None)
+        if script_app is not None and not script_app.can_close():
+            event.ignore()
+            return
         if self.server_heartbeat is not None:
             self.server_heartbeat.stop()
             self.server_heartbeat.wait(2000)
@@ -381,6 +389,10 @@ class MainWindowDashboard(QMainWindow):
         # last recorded scan and its metadata overlay.
         QTimer.singleShot(0, self._paint_startup_image)
 
+        if getattr(self, "script_app", None) is not None:
+            self.script_app.controller = controller
+            self.script_app.refresh_functions()
+
         self._log_activity("server appeared — live mode", level="ok")
         print("[dashboard] server appeared — switched to live mode")
         self.statusBar().showMessage("Connected to server — live mode", 5000)
@@ -499,7 +511,8 @@ class MainWindowDashboard(QMainWindow):
         nl.setSpacing(2)
         self.nav_grp = QButtonGroup(nav)
         self.nav_grp.setExclusive(True)
-        for i, name in enumerate(("Acquisition", "Browser", "Analysis", "Agent")):
+        for i, name in enumerate(("Acquisition", "Browser", "Analysis", "Agent",
+                                  "Scripts")):
             b = QPushButton(name)
             b.setProperty("role", "navtab")
             b.setCheckable(True)
@@ -639,6 +652,9 @@ class MainWindowDashboard(QMainWindow):
     def _switch_view(self, index):
         """Header tab → body view."""
         self.view_stack.setCurrentIndex(index)
+        if index == self._SCRIPTS_VIEW and getattr(self, "script_app", None) is not None:
+            # Motor positions in the Functions drawer are a snapshot; refresh on entry.
+            self.script_app.refresh_functions()
 
     # ── column 1: scan config + acquisition controls ────────────────────
     def _build_col1(self):
@@ -2143,6 +2159,66 @@ class MainWindowDashboard(QMainWindow):
             default_dir_provider=self._logbook_default_dir,
             parent=self)
         return self._agent_app
+
+    # ════════════════════════════════════════════════════════════════════
+    #  Scripts view — write and run scripter scripts
+    # ════════════════════════════════════════════════════════════════════
+    _SCRIPTS_VIEW = 4
+
+    def _build_script_view(self):
+        """The Scripts tab: the standalone ``ScriptApp`` editor/runner.  Editing and
+        running follow Staff mode; while a script runs, Begin/Preview scan and the
+        agent are locked so nothing races it.  See ``script_app``."""
+        from pystxmcontrol.gui.dashboard.script_app import ScriptApp
+        self.script_app = ScriptApp(
+            controller=self.controller,
+            logbook_model=getattr(self.controller, "logbook_model", None),
+            scan_definition_provider=self._script_scan_definition,
+            staff=self._expert,
+            parent=self)
+        self.script_app.run_state_changed.connect(self._on_script_run_state)
+        self.script_app.script_finished.connect(self._on_script_finished)
+        return self.script_app
+
+    def _script_scan_definition(self):
+        """The Acquisition scan as a flat definition for the Scripts tab's "New STXM
+        scan definition" snippet (Region 1 geometry; see ``flat_scan``)."""
+        # Flush the live field rows into the model, as compiling does.
+        if isinstance(self._active_region, int):
+            self.scan_def.update_active_region(self._read_spatial_fields())
+        self._sync_active_energy_region()
+        client = getattr(self.controller, "client", None)
+        scan_type = self.scan_type.currentText()
+        sc = (getattr(client, "scanConfig", None) or {}).get(scan_type, {})
+        daq = (resolve_daq_list(getattr(client, "daqConfig", {}), sc)
+               if client is not None else None)
+        proposal, experimenters = self._proposal_parts()
+        checks = getattr(self, "_scan_checks", {}) or {}
+        flags = {k: checks[k].isChecked() for k in ("autofocus", "defocus") if k in checks}
+        comment = getattr(self, "_comment_field", None)
+        sample = getattr(self, "_sample_field", None)
+        return flat_scan(self.scan_def, scan_type, sc, daq_list=daq,
+                         proposal=proposal, experimenters=experimenters,
+                         sample_description=sample.text() if sample else "",
+                         comment=comment.text() if comment else "", **flags)
+
+    def _on_script_run_state(self, running):
+        self._script_running = bool(running)
+        b = self.nav_grp.button(self._SCRIPTS_VIEW)
+        if b is not None:
+            b.setText("Scripts  ●" if running else "Scripts")
+        if getattr(self, "preview_btn", None):
+            self.preview_btn.setEnabled(not running and not self._scanning
+                                        and not self._takes_over_image())
+        self._update_begin_enabled()
+        if running:
+            self._log_activity("script started — acquisition controls locked",
+                               level="info")
+
+    def _on_script_finished(self, state, text):
+        level = {"finished": "ok", "failed": "error"}.get(state, "info")
+        self._log_activity(f"script {text.lower()}", level=level)
+        self.statusBar().showMessage(f"Script: {text}", 8000)
 
     def _logbook_default_dir(self):
         """Base directory for New/Open logbook dialogs — the server's data
@@ -3744,7 +3820,8 @@ class MainWindowDashboard(QMainWindow):
         # No previewing mid-scan; restore it when idle (unless Focus mode).
         if getattr(self, "preview_btn", None):
             self.preview_btn.setEnabled(
-                not self._scanning and not self._takes_over_image())
+                not self._scanning and not self._script_running
+                and not self._takes_over_image())
         # re-polish so the objectName-based style applies
         self.begin_btn.style().unpolish(self.begin_btn)
         self.begin_btn.style().polish(self.begin_btn)
@@ -3853,6 +3930,8 @@ class MainWindowDashboard(QMainWindow):
             self.cmd_log.setVisible(staff)
         for wdg in self._staff_widgets:
             wdg.setVisible(staff)
+        if getattr(self, "script_app", None) is not None:
+            self.script_app.set_staff(staff)
         if getattr(self, "_a1_field", None) is not None:
             self._a1_field.setEnabled(staff)
         # Refilter the motor panel: User mode hides display:false motors.
@@ -3921,17 +4000,21 @@ class MainWindowDashboard(QMainWindow):
         Staff mode does not.  While scanning the button is Cancel and stays
         enabled.  The agent Send button shares the same gate."""
         allowed = self._expert or self._proposal_selected()
+        # While a script runs it owns the instrument: a scan started here (or by
+        # the agent) between the script's scans would make its next one fail.
+        script = self._script_running
         # Agent console Send button follows the same Staff/proposal gate.
         agent_app = getattr(self, "_agent_app", None)
         if agent_app is not None and hasattr(agent_app, "set_gate_allowed"):
-            agent_app.set_gate_allowed(allowed)
+            agent_app.set_gate_allowed(allowed and not script)
         btn = getattr(self, "begin_btn", None)
         if btn is None:
             return
+        btn.setToolTip("A script is running — see the Scripts tab." if script else "")
         if self._scanning:
             btn.setEnabled(True)
             return
-        btn.setEnabled(allowed)
+        btn.setEnabled(allowed and not script)
 
     @staticmethod
     def _scan_is_focus(text):
@@ -4115,7 +4198,8 @@ class MainWindowDashboard(QMainWindow):
             self._add_region_btn.setEnabled(not takeover)
         # Preview (first region, single energy) is meaningless for these.
         if getattr(self, "preview_btn", None):
-            self.preview_btn.setEnabled(not takeover and not self._scanning)
+            self.preview_btn.setEnabled(not takeover and not self._scanning
+                                        and not self._script_running)
         # Streak-display cursor axes: Focus draws Z up the y-axis; Line Spectrum
         # draws energy along the x-axis (position-along-line stays the y-axis);
         # motor scans keep plain X/Y (their own motor coordinates).
