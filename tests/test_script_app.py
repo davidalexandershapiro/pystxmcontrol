@@ -219,7 +219,59 @@ class TestRunning:
         app.stop_script()
         assert _wait(lambda: "ignoring" in app.output_text())
         assert app.is_running()
+        app.stop_script(escalate=False)    # a repeat from Acquisition's Cancel: no-op
+        _wait(lambda: False, timeout=0.3)
+        assert app.is_running()
         app.stop_script()                  # now labelled Abort
         assert _wait(lambda: done)
         assert done == ["aborted"]
         assert cancels == [True]
+
+
+class TestScriptsTray:
+    """Regression: on macOS, re-adding the watched folder on every refresh fired
+    directoryChanged, which refreshed again — the list was rebuilt ~65 times a
+    second, so a click landed on an item that was deleted a moment later."""
+
+    def test_folder_events_do_not_rebuild_an_unchanged_list(self, qapp, folder):
+        # The real trigger (a busy folder, Finder metadata) isn't reproducible in a
+        # temp dir, so fire the watcher's signal directly, in a burst.
+        (folder / "mine.py").write_text("print(1)\n")
+        app = _app(qapp)
+        assert app._watcher.directories()
+        rebuilds = []
+        clear = app.scripts_list.clear
+        app.scripts_list.clear = lambda: (rebuilds.append(1), clear())
+        for _ in range(50):
+            app._watcher.directoryChanged.emit(str(folder))
+        _wait(lambda: False, timeout=0.6)
+        assert rebuilds == []
+
+    def test_double_click_opens_a_script(self, qapp, folder):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        (folder / "mine.py").write_text("print('from the tray')\n")
+        app = _app(qapp)
+        app.resize(1200, 700)
+        app.show()
+        _wait(lambda: False, timeout=0.5)
+        lst = app.scripts_list
+        item = next(lst.item(i) for i in range(lst.count()) if lst.item(i).text() == "mine.py")
+        pos = lst.visualItemRect(item).center()
+        # A real double-click is a click then a double-click event (Qt 6's
+        # mouseDClick alone does not emit itemDoubleClicked).
+        QTest.mouseClick(lst.viewport(), Qt.LeftButton, Qt.NoModifier, pos)
+        QTest.mouseDClick(lst.viewport(), Qt.LeftButton, Qt.NoModifier, pos)
+        assert app.editor.toPlainText() == "print('from the tray')\n"
+        assert app.file_label.text().startswith("mine.py")
+
+    def test_a_new_file_appears_and_the_selection_survives(self, qapp, folder):
+        (folder / "a.py").write_text("")
+        app = _app(qapp)
+        lst = app.scripts_list
+        lst.setCurrentItem(next(lst.item(i) for i in range(lst.count())
+                                if lst.item(i).text() == "a.py"))
+        (folder / "b.py").write_text("")
+        assert _wait(lambda: any(lst.item(i).text() == "b.py" for i in range(lst.count())),
+                     timeout=5.0)
+        assert lst.currentItem().text() == "a.py"

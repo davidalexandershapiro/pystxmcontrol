@@ -251,6 +251,11 @@ def build_stylesheet():
     }}
     QPushButton:hover {{ border: 1px solid {C['accent']}; color: #ffffff; }}
     QPushButton:pressed {{ background: {C['active_hi']}; }}
+    QPushButton:disabled {{
+        background: {C['panel_footer']};
+        border: 1px solid {C['border']};
+        color: {C['text_faint']};
+    }}
 
     QPushButton#beginScan {{
         background: {C['accent_fill']};
@@ -266,6 +271,13 @@ def build_stylesheet():
         border-radius: 6px; padding: 11px; font-size: 13px; font-weight: 600;
     }}
     QPushButton#cancelScan:hover {{ background: #3a1c1f; color: #ffb8b0; }}
+    /* The id rules above outrank QPushButton:disabled, so restate it for them. */
+    QPushButton#beginScan:disabled, QPushButton#cancelScan:disabled,
+    QPushButton#stopAll:disabled {{
+        background: {C['panel_footer']};
+        border: 1px solid {C['border']};
+        color: {C['text_faint']};
+    }}
     QPushButton#stopAll {{
         background: {C['alert_fill']};
         border: 1px solid {C['alert_brdr']};

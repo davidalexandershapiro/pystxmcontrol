@@ -61,10 +61,6 @@ _EXTRA_QSS = f"""
     }}
     QListWidget::item:hover, QTreeWidget::item:hover {{ background: #161b21; }}
     QSplitter::handle {{ background: {C['canvas']}; }}
-    QPushButton#beginScan:disabled, QPushButton#cancelScan:disabled {{
-        background: {C['panel_footer']}; border: 1px solid {C['border']};
-        color: {C['text_faint']};
-    }}
     QLabel#scriptBanner {{
         background: {C['panel_footer']}; color: {C['warn']};
         border: 1px solid {C['border']}; border-radius: 5px; padding: 7px 12px;
@@ -390,8 +386,16 @@ class ScriptApp(QWidget):
         self._cancel_result.connect(lambda msg: self._append(msg + "\n", "info"))
         self._build_ui()
 
+        # Watch the scripts folder, debounced: a save fires several events, and on
+        # macOS (re)adding a watched path fires one too, so refreshing straight
+        # from the signal can loop.
         self._watcher = QFileSystemWatcher(self)
-        self._watcher.directoryChanged.connect(lambda _p: self.refresh_scripts())
+        self._listed = None              # (folder, paths) the list currently shows
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(250)
+        self._refresh_timer.timeout.connect(self.refresh_scripts)
+        self._watcher.directoryChanged.connect(lambda _p: self._refresh_timer.start())
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(1000)
         self._elapsed_timer.timeout.connect(self._update_elapsed)
@@ -485,7 +489,7 @@ class ScriptApp(QWidget):
         refresh = QPushButton("↻")
         refresh.setProperty("role", "small")
         refresh.setToolTip("Refresh the list")
-        refresh.clicked.connect(self.refresh_scripts)
+        refresh.clicked.connect(lambda: self.refresh_scripts(force=True))
         card.header_layout.addWidget(refresh)
 
         self.scripts_list = QListWidget()
@@ -623,13 +627,30 @@ class ScriptApp(QWidget):
         """The configured scripts folder (``gui.scripts_dir``), or None."""
         return lib.scripts_dir(runtime_main_config())
 
-    def refresh_scripts(self):
-        folder = self.scripts_folder()
-        if self._watcher.directories():
-            self._watcher.removePaths(self._watcher.directories())
-        if folder and os.path.isdir(folder):
-            self._watcher.addPath(folder)
+    def _watch(self, folder):
+        """Watch *folder* (only), touching the watcher only when that changes."""
+        want = [folder] if folder and os.path.isdir(folder) else []
+        have = self._watcher.directories()
+        if [os.path.normpath(p) for p in have] == [os.path.normpath(p) for p in want]:
+            return
+        if have:
+            self._watcher.removePaths(have)
+        if want:
+            self._watcher.addPaths(want)
 
+    def refresh_scripts(self, force=False):
+        """Re-list the scripts folder and the examples.  The list is rebuilt only
+        when its contents changed, so a selection survives a no-op refresh."""
+        folder = self.scripts_folder()
+        self._watch(folder)
+        scripts = lib.list_scripts(folder)
+        listed = (folder, tuple(scripts), os.path.isdir(folder) if folder else False)
+        if listed == self._listed and not force:
+            return
+        self._listed = listed
+
+        current = self.scripts_list.currentItem()
+        current_data = current.data(Qt.UserRole) if current else None
         self.scripts_list.clear()
 
         def section(title):
@@ -640,7 +661,6 @@ class ScriptApp(QWidget):
             self.scripts_list.addItem(item)
 
         section("Folder")
-        scripts = lib.list_scripts(folder)
         for path in scripts:
             item = QListWidgetItem(os.path.basename(path))
             item.setData(Qt.UserRole, ("script", path))
@@ -666,6 +686,13 @@ class ScriptApp(QWidget):
             self.scripts_card.note_label.setText(os.path.basename(folder) or folder)
             missing = "" if os.path.isdir(folder) else "\n(created on first save)"
             self.folder_label.setText(folder + missing)
+
+        if current_data:
+            for i in range(self.scripts_list.count()):
+                item = self.scripts_list.item(i)
+                if item.data(Qt.UserRole) == current_data:
+                    self.scripts_list.setCurrentItem(item)
+                    break
 
     def _open_list_item(self, item):
         data = item.data(Qt.UserRole) if item else None
@@ -975,13 +1002,15 @@ class ScriptApp(QWidget):
         self.run_state_changed.emit(True)
         return True
 
-    def stop_script(self):
-        """Stop: SIGINT, so the script cancels its scan and exits.  Pressed again
-        while stopping, it aborts."""
+    def stop_script(self, escalate=True):
+        """Stop: SIGINT, so the script cancels its scan and exits.  Called again
+        while stopping it aborts, unless *escalate* is False (then a repeat is a
+        no-op — what the Acquisition tab's Cancel uses)."""
         if not self.is_running():
             return
         if self._stop_requested:
-            self.abort_script()
+            if escalate:
+                self.abort_script()
             return
         pid = self._process.processId()
         if not pid:

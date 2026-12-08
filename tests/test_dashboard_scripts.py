@@ -87,3 +87,48 @@ def test_close_is_refused_when_the_scripts_tab_says_so(dashboard, monkeypatch):
     event = QCloseEvent()
     dashboard.closeEvent(event)
     assert not event.isAccepted()
+
+
+def test_preview_follows_the_begin_gate(dashboard):
+    # User mode, no proposal: both locked.
+    dashboard._proposal_combo.setCurrentIndex(0)
+    dashboard._update_begin_enabled()
+    assert not dashboard._proposal_selected()
+    assert not dashboard.begin_btn.isEnabled()
+    assert not dashboard.preview_btn.isEnabled()
+    # A proposal (or Staff mode) unlocks both.
+    dashboard._proposal_combo.setCurrentText("TEST-0000")
+    dashboard._update_begin_enabled()
+    assert dashboard.begin_btn.isEnabled() and dashboard.preview_btn.isEnabled()
+    dashboard._proposal_combo.setCurrentIndex(0)
+    dashboard._expert = True
+    dashboard._apply_mode()
+    assert dashboard.begin_btn.isEnabled() and dashboard.preview_btn.isEnabled()
+
+
+def test_disabled_scan_buttons_are_styled(dashboard):
+    qss = dashboard.styleSheet()
+    assert "QPushButton:disabled" in qss
+    assert "QPushButton#beginScan:disabled" in qss
+
+
+def test_cancel_during_a_script_scan_stops_the_script(dashboard, monkeypatch):
+    calls = []
+    monkeypatch.setattr(dashboard.controller, "cancel_scan", lambda: calls.append("cancel"))
+    monkeypatch.setattr(dashboard.script_app, "stop_script",
+                        lambda escalate=True: calls.append(("stop", escalate)))
+    dashboard.controller.scanning = True
+    dashboard.script_app.run_state_changed.emit(True)
+    dashboard._toggle_scan()
+    assert calls == [("stop", False), "cancel"]
+    dashboard.script_app.run_state_changed.emit(False)
+
+
+def test_cancel_without_a_script_only_cancels(dashboard, monkeypatch):
+    calls = []
+    monkeypatch.setattr(dashboard.controller, "cancel_scan", lambda: calls.append("cancel"))
+    monkeypatch.setattr(dashboard.script_app, "stop_script",
+                        lambda escalate=True: calls.append("stop"))
+    dashboard.controller.scanning = True
+    dashboard._toggle_scan()
+    assert calls == ["cancel"]

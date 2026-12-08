@@ -2207,9 +2207,6 @@ class MainWindowDashboard(QMainWindow):
         b = self.nav_grp.button(self._SCRIPTS_VIEW)
         if b is not None:
             b.setText("Scripts  ●" if running else "Scripts")
-        if getattr(self, "preview_btn", None):
-            self.preview_btn.setEnabled(not running and not self._scanning
-                                        and not self._takes_over_image())
         self._update_begin_enabled()
         if running:
             self._log_activity("script started — acquisition controls locked",
@@ -2289,6 +2286,11 @@ class MainWindowDashboard(QMainWindow):
             self._set_scanning(not self._scanning)
             return
         if c.scanning:
+            if self._script_running and getattr(self, "script_app", None) is not None:
+                # The scan is a script's: stop the script as well, or it would just
+                # move on to its next step.  Interrupt first, so it is already
+                # stopping when it sees the scan end.
+                self.script_app.stop_script(escalate=False)
             c.cancel_scan()
             return
         # Clear the last error so _show_scan_error only surfaces one raised by
@@ -3818,10 +3820,7 @@ class MainWindowDashboard(QMainWindow):
             self.begin_btn.setText("Begin scan")
             self.begin_btn.setObjectName("beginScan")
         # No previewing mid-scan; restore it when idle (unless Focus mode).
-        if getattr(self, "preview_btn", None):
-            self.preview_btn.setEnabled(
-                not self._scanning and not self._script_running
-                and not self._takes_over_image())
+        self._update_preview_enabled()
         # re-polish so the objectName-based style applies
         self.begin_btn.style().unpolish(self.begin_btn)
         self.begin_btn.style().polish(self.begin_btn)
@@ -4003,6 +4002,7 @@ class MainWindowDashboard(QMainWindow):
         # While a script runs it owns the instrument: a scan started here (or by
         # the agent) between the script's scans would make its next one fail.
         script = self._script_running
+        self._update_preview_enabled()
         # Agent console Send button follows the same Staff/proposal gate.
         agent_app = getattr(self, "_agent_app", None)
         if agent_app is not None and hasattr(agent_app, "set_gate_allowed"):
@@ -4015,6 +4015,17 @@ class MainWindowDashboard(QMainWindow):
             btn.setEnabled(True)
             return
         btn.setEnabled(allowed and not script)
+
+    def _update_preview_enabled(self):
+        """Gate the Preview button: the Begin-scan rule (Staff mode, or a selected
+        proposal in User mode; no script running), and additionally idle and not in
+        a single-line / motor family, where a preview means nothing."""
+        btn = getattr(self, "preview_btn", None)
+        if btn is None:
+            return
+        allowed = self._expert or self._proposal_selected()
+        btn.setEnabled(allowed and not self._scanning and not self._script_running
+                       and not self._takes_over_image())
 
     @staticmethod
     def _scan_is_focus(text):
@@ -4197,9 +4208,7 @@ class MainWindowDashboard(QMainWindow):
         if getattr(self, "_add_region_btn", None):
             self._add_region_btn.setEnabled(not takeover)
         # Preview (first region, single energy) is meaningless for these.
-        if getattr(self, "preview_btn", None):
-            self.preview_btn.setEnabled(not takeover and not self._scanning
-                                        and not self._script_running)
+        self._update_preview_enabled()
         # Streak-display cursor axes: Focus draws Z up the y-axis; Line Spectrum
         # draws energy along the x-axis (position-along-line stays the y-axis);
         # motor scans keep plain X/Y (their own motor coordinates).
