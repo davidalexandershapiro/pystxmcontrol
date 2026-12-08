@@ -275,3 +275,90 @@ class TestScriptsTray:
         assert _wait(lambda: any(lst.item(i).text() == "b.py" for i in range(lst.count())),
                      timeout=5.0)
         assert lst.currentItem().text() == "a.py"
+
+
+class TestUserSnippets:
+
+    def _group(self, app, name):
+        for i in range(app.func_tree.topLevelItemCount()):
+            top = app.func_tree.topLevelItem(i)
+            if top.text(0) == name:
+                return [top.child(j).text(0) for j in range(top.childCount())]
+        raise AssertionError(name)
+
+    def test_my_snippets_comes_first_with_a_hint_when_empty(self, qapp, folder):
+        app = _app(qapp)
+        assert app.func_tree.topLevelItem(0).text(0) == "My snippets"
+        assert self._group(app, "My snippets") == ["(select code, then New snippet…)"]
+
+    def test_save_insert_edit_delete(self, qapp, folder):
+        app = _app(qapp)
+        path = app.save_snippet("Go home", 'S.move_motor("SampleX", 0.0)', "Park the stage.")
+        assert path == str(folder / "snippets" / "Go_home.py")
+        assert self._group(app, "My snippets") == ["Go home"]
+        assert app.edit_snippet_btn.isEnabled() and app.delete_snippet_btn.isEnabled()
+
+        app.editor.setPlainText("for i in range(2):\n    ")
+        app.editor.moveCursor(sa.QTextCursor.End)
+        app.insert_entry(f"user:{path}")
+        assert app.editor.toPlainText() == 'for i in range(2):\n    S.move_motor("SampleX", 0.0)'
+        app.editor.document().setModified(False)
+
+        assert app.edit_snippet()
+        assert app._path == path
+        cursor = app.editor.textCursor()
+        cursor.select(sa.QTextCursor.Document)
+        cursor.insertText('"""Park both."""\nS.move_motor("SampleY", 0.0)\n')
+        assert app.save_script()
+        assert app._entries[f"user:{path}"].snippet == 'S.move_motor("SampleY", 0.0)'
+
+        app.delete_snippet_file(path)
+        assert not os.path.exists(path)
+        assert self._group(app, "My snippets") == ["(select code, then New snippet…)"]
+
+    def test_existing_snippet_is_not_overwritten_silently(self, qapp, folder):
+        app = _app(qapp)
+        app.save_snippet("x", "a = 1")
+        with pytest.raises(FileExistsError):
+            app.save_snippet("x", "a = 2")
+        app.save_snippet("x", "a = 2", overwrite=True)
+        assert app._entries[f"user:{folder / 'snippets' / 'x.py'}"].snippet == "a = 2"
+
+    def test_bad_name_or_empty_code_is_refused(self, qapp, folder):
+        app = _app(qapp)
+        with pytest.raises(ValueError):
+            app.save_snippet("***", "a = 1")
+        with pytest.raises(ValueError):
+            app.save_snippet("ok", "   ")
+
+    def test_selection_is_whole_lines_dedented(self, qapp, folder):
+        app = _app(qapp)
+        app.editor.setPlainText("def f():\n    for i in x:\n        g(i)\n    done()\n")
+        cursor = app.editor.textCursor()
+        cursor.setPosition(len("def f():\n    for"))           # part-way into line 2
+        cursor.setPosition(len("def f():\n    for i in x:\n        g("),
+                           sa.QTextCursor.KeepAnchor)
+        app.editor.setTextCursor(cursor)
+        assert app.selected_code() == "for i in x:\n    g(i)"
+
+    def test_user_mode_cannot_manage_snippets(self, qapp, folder):
+        app = _app(qapp)
+        path = app.save_snippet("x", "a = 1")
+        app.set_staff(False)
+        app._select_entry(f"user:{path}")
+        assert not app.new_snippet_btn.isEnabled()
+        assert not app.edit_snippet_btn.isEnabled()
+        assert not app.delete_snippet_btn.isEnabled()
+        assert app.edit_snippet() is False and app.delete_snippet() is False
+
+    def test_a_file_added_outside_the_app_appears(self, qapp, folder):
+        app = _app(qapp)
+        app.save_snippet("first", "a = 1")              # creates and watches the folder
+        (folder / "snippets" / "from_outside.py").write_text("b = 2\n")
+        assert _wait(lambda: "from outside" in self._group(app, "My snippets"), timeout=5.0)
+
+    def test_no_scripts_folder_disables_new_snippet(self, qapp, monkeypatch):
+        monkeypatch.setattr(sa, "runtime_main_config", lambda: {})
+        app = _app(qapp)
+        assert not app.new_snippet_btn.isEnabled()
+        assert self._group(app, "My snippets") == ["(set gui.scripts_dir in main.json)"]

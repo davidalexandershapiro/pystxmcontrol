@@ -2,8 +2,14 @@
 
 The tab is three columns: a **Scripts** drawer (the folder named by ``gui.scripts_dir``
 in main.json, plus read-only examples), the **editor** over an **output** pane, and a
-**Functions** drawer whose entries (every ``scripter`` method, ready-made snippets, one
-move per motor) insert code at the cursor.  Both drawers can be hidden.
+**Functions** drawer whose entries (your own snippets, every ``scripter`` method,
+ready-made snippets, one move per motor) insert code at the cursor.  Both drawers can
+be hidden.
+
+Your own snippets are ``.py`` files in ``<scripts_dir>/snippets``: the file name is the
+title, a leading docstring (or ``#`` comment block) the description, the rest the code
+inserted.  Select code and press **New snippet…** to make one; **Edit** opens the file
+in the editor and **Delete** removes it.  Like editing scripts, these need Staff mode.
 
 A script runs in its own Python process under ``controller.script_runner``, pointed at
 the dashboard's server through ``PYSTXM_HOST``/``PYSTXM_PORT``.  That keeps a crashing
@@ -24,6 +30,7 @@ its exit is described) are in the Qt-free ``script_library``.
 import os
 import re
 import signal
+import textwrap
 import sys
 import threading
 import time
@@ -395,7 +402,12 @@ class ScriptApp(QWidget):
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(250)
         self._refresh_timer.timeout.connect(self.refresh_scripts)
-        self._watcher.directoryChanged.connect(lambda _p: self._refresh_timer.start())
+        self._snippet_sig = None         # folder_signature the drawer was built from
+        self._snippet_timer = QTimer(self)
+        self._snippet_timer.setSingleShot(True)
+        self._snippet_timer.setInterval(250)
+        self._snippet_timer.timeout.connect(self._refresh_snippets_if_changed)
+        self._watcher.directoryChanged.connect(self._on_directory_changed)
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(1000)
         self._elapsed_timer.timeout.connect(self._update_elapsed)
@@ -579,12 +591,27 @@ class ScriptApp(QWidget):
         dl.addWidget(self.func_doc, 1)
         row = QHBoxLayout()
         row.setContentsMargins(10, 8, 10, 10)
-        row.addStretch(1)
-        self.insert_btn = QPushButton("Insert at cursor")
-        self.insert_btn.setProperty("role", "small")
+        row.setSpacing(6)
+        self.new_snippet_btn = QPushButton("New snippet…")
+        self.new_snippet_btn.setToolTip("Save the selected lines as one of your snippets")
+        self.new_snippet_btn.clicked.connect(self.save_selection_as_snippet)
+        self.edit_snippet_btn = QPushButton("Edit")
+        self.edit_snippet_btn.setToolTip("Open this snippet's file in the editor")
+        self.edit_snippet_btn.clicked.connect(self.edit_snippet)
+        self.delete_snippet_btn = QPushButton("Delete")
+        self.delete_snippet_btn.setToolTip("Delete this snippet's file")
+        self.delete_snippet_btn.clicked.connect(self.delete_snippet)
+        self.insert_btn = QPushButton("Insert")
+        self.insert_btn.setToolTip("Insert at the cursor (or double-click the entry)")
         self.insert_btn.clicked.connect(lambda: self._insert_item(self.func_tree.currentItem()))
+        for b in (self.new_snippet_btn, self.edit_snippet_btn, self.delete_snippet_btn):
+            b.setProperty("role", "small")
+            row.addWidget(b)
+        row.addStretch(1)
+        self.insert_btn.setProperty("role", "small")
         row.addWidget(self.insert_btn)
         dl.addLayout(row)
+        self.func_tree.currentItemChanged.connect(lambda *_: self._update_snippet_buttons())
         split.addWidget(doc_box)
         split.setSizes([420, 220])
         body.addWidget(split, 1)
@@ -598,6 +625,7 @@ class ScriptApp(QWidget):
         for name in ("New", "Save", "Save As…"):
             self.file_buttons[name].setEnabled(self._staff)
         self.insert_btn.setEnabled(self._staff)
+        self._update_snippet_buttons()
         self.banner.setVisible(not self._staff)
         if self._standalone:
             self.staff_btn.setText("Staff mode" if self._staff else "User mode")
@@ -627,22 +655,40 @@ class ScriptApp(QWidget):
         """The configured scripts folder (``gui.scripts_dir``), or None."""
         return lib.scripts_dir(runtime_main_config())
 
-    def _watch(self, folder):
-        """Watch *folder* (only), touching the watcher only when that changes."""
-        want = [folder] if folder and os.path.isdir(folder) else []
-        have = self._watcher.directories()
-        if [os.path.normpath(p) for p in have] == [os.path.normpath(p) for p in want]:
+    def snippets_folder(self):
+        """The user's snippets folder (``<scripts_dir>/snippets``), or None."""
+        return lib.snippets_dir(runtime_main_config())
+
+    def _watch(self):
+        """Watch the scripts and snippets folders (those that exist), touching the
+        watcher only when that set changes."""
+        want = sorted(os.path.normpath(f) for f in (self.scripts_folder(),
+                                                    self.snippets_folder())
+                      if f and os.path.isdir(f))
+        have = sorted(os.path.normpath(p) for p in self._watcher.directories())
+        if have == want:
             return
-        if have:
-            self._watcher.removePaths(have)
+        if self._watcher.directories():
+            self._watcher.removePaths(self._watcher.directories())
         if want:
             self._watcher.addPaths(want)
+
+    def _on_directory_changed(self, path):
+        snippets = self.snippets_folder()
+        if snippets and os.path.normpath(path) == os.path.normpath(snippets):
+            self._snippet_timer.start()
+        else:
+            self._refresh_timer.start()
+
+    def _refresh_snippets_if_changed(self):
+        if lib.folder_signature(self.snippets_folder()) != self._snippet_sig:
+            self.refresh_functions()
 
     def refresh_scripts(self, force=False):
         """Re-list the scripts folder and the examples.  The list is rebuilt only
         when its contents changed, so a selection survives a no-op refresh."""
         folder = self.scripts_folder()
-        self._watch(folder)
+        self._watch()
         scripts = lib.list_scripts(folder)
         listed = (folder, tuple(scripts), os.path.isdir(folder) if folder else False)
         if listed == self._listed and not force:
@@ -801,6 +847,7 @@ class ScriptApp(QWidget):
         self.editor.document().setModified(False)
         self._update_title()
         self.refresh_scripts()
+        self._refresh_snippets_if_changed()      # saving an edited snippet
         return True
 
     def _display_name(self):
@@ -849,7 +896,8 @@ class ScriptApp(QWidget):
     def _build_entries(self):
         definition, source = self._scan_definition()
         motors, positions = self._motor_info()
-        groups = [("Snippets", lib.convenience_snippets(definition, source)),
+        groups = [(lib.USER_GROUP, lib.user_snippets(self.snippets_folder())),
+                  ("Snippets", lib.convenience_snippets(definition, source)),
                   ("Scripter", lib.scripter_functions(definition)),
                   ("Motors", lib.motor_entries(motors, positions))]
         return groups
@@ -859,14 +907,21 @@ class ScriptApp(QWidget):
         current_key = current.data(0, Qt.UserRole) if current else None
         self.func_tree.clear()
         self._entries = {}
+        self._snippet_sig = lib.folder_signature(self.snippets_folder())
         for group, entries in self._build_entries():
             top = QTreeWidgetItem([group])
             top.setFlags(Qt.ItemIsEnabled)
             top.setFont(0, mono_font(9))
             top.setForeground(0, QColor(C["text_muted"]))
             self.func_tree.addTopLevelItem(top)
+            placeholder = None
             if not entries and group == "Motors":
-                child = QTreeWidgetItem(["(connect to the server to list motors)"])
+                placeholder = "(connect to the server to list motors)"
+            elif not entries and group == lib.USER_GROUP:
+                placeholder = ("(select code, then New snippet…)" if self.snippets_folder()
+                               else "(set gui.scripts_dir in main.json)")
+            if placeholder:
+                child = QTreeWidgetItem([placeholder])
                 child.setFlags(Qt.NoItemFlags)
                 child.setForeground(0, QColor(C["text_faint"]))
                 top.addChild(child)
@@ -944,6 +999,122 @@ class ScriptApp(QWidget):
         cursor.endEditBlock()
         self.editor.setTextCursor(cursor)
         self.editor.setFocus()
+        return True
+
+    # ── your own snippets ───────────────────────────────────────────────────
+    def _current_user_snippet(self):
+        item = self.func_tree.currentItem()
+        entry = self._entries.get(item.data(0, Qt.UserRole)) if item else None
+        return entry if entry is not None and entry.path else None
+
+    def _update_snippet_buttons(self):
+        if not hasattr(self, "new_snippet_btn"):
+            return
+        own = self._current_user_snippet() is not None
+        self.new_snippet_btn.setEnabled(self._staff and self.snippets_folder() is not None)
+        self.edit_snippet_btn.setEnabled(self._staff and own)
+        self.delete_snippet_btn.setEnabled(self._staff and own)
+
+    def selected_code(self):
+        """The editor's selected lines, whole and dedented ('' with no selection).
+
+        Whole lines, so a selection starting part-way into an indented line still
+        keeps its block structure; dedented, so the snippet can be inserted at any
+        indentation."""
+        if not self.editor.textCursor().hasSelection():
+            return ""
+        text = "\n".join(b.text() for b in self.editor._selected_blocks())
+        return textwrap.dedent(text).strip("\n")
+
+    def save_snippet(self, title, code, description="", overwrite=False):
+        """Write *code* as the snippet *title* and return its path.
+
+        Raises ValueError for an unusable title or empty code, FileExistsError if
+        the snippet exists and *overwrite* is False, OSError if it can't be written.
+        """
+        folder = self.snippets_folder()
+        if folder is None:
+            raise ValueError('No scripts folder: set "scripts_dir" in the "gui" '
+                             "section of main.json.")
+        name = lib.snippet_filename(title)
+        if name is None:
+            raise ValueError("Give the snippet a name with at least one letter or digit.")
+        if not code.strip():
+            raise ValueError("The snippet has no code.")
+        path = os.path.join(folder, name)
+        if os.path.exists(path) and not overwrite:
+            raise FileExistsError(path)
+        os.makedirs(folder, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(lib.snippet_file_text(code, description))
+        self._watch()                     # the folder may have just been created
+        self.refresh_functions()
+        self._select_entry(f"user:{path}")
+        return path
+
+    def _select_entry(self, key):
+        for i in range(self.func_tree.topLevelItemCount()):
+            top = self.func_tree.topLevelItem(i)
+            for j in range(top.childCount()):
+                if top.child(j).data(0, Qt.UserRole) == key:
+                    self.func_tree.setCurrentItem(top.child(j))
+                    return
+
+    def save_selection_as_snippet(self):
+        """Ask for a name and description, and save the selected lines as a snippet."""
+        if not self._staff:
+            return False
+        code = self.selected_code()
+        if not code.strip():
+            QMessageBox.information(self, "New snippet",
+                                    "Select the lines to save as a snippet first.")
+            return False
+        title, ok = QInputDialog.getText(self, "New snippet", "Name:")
+        if not ok or not title.strip():
+            return False
+        description, ok = QInputDialog.getMultiLineText(
+            self, "New snippet", "Description (optional):")
+        if not ok:
+            return False
+        try:
+            self.save_snippet(title, code, description)
+        except FileExistsError:
+            if QMessageBox.question(
+                    self, "New snippet", f'A snippet called "{title}" already exists. '
+                    "Replace it?", QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No) != QMessageBox.Yes:
+                return False
+            self.save_snippet(title, code, description, overwrite=True)
+        except (ValueError, OSError) as e:
+            QMessageBox.warning(self, "New snippet", str(e))
+            return False
+        return True
+
+    def edit_snippet(self):
+        """Open the selected snippet's file in the editor."""
+        entry = self._current_user_snippet()
+        if entry is None or not self._staff:
+            return False
+        return self.open_script(entry.path)
+
+    def delete_snippet_file(self, path):
+        """Delete the snippet file *path* and refresh the drawer."""
+        os.remove(path)
+        self.refresh_functions()
+
+    def delete_snippet(self):
+        entry = self._current_user_snippet()
+        if entry is None or not self._staff:
+            return False
+        if QMessageBox.question(
+                self, "Delete snippet", f'Delete the snippet "{entry.title}"?\n\n{entry.path}',
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return False
+        try:
+            self.delete_snippet_file(entry.path)
+        except OSError as e:
+            QMessageBox.warning(self, "Delete snippet", f"Could not delete it:\n{e}")
+            return False
         return True
 
     # ── running ─────────────────────────────────────────────────────────────

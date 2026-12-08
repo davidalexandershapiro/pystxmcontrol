@@ -158,3 +158,53 @@ def test_reflow_doc_joins_prose_and_keeps_lists():
         "Move motor and return the reply.\n\n"
         "Fields:\n\n* scan_type: a scan\n  type from the config\n* dwell: ms\n\n"
         ":param host: server\n:param port: port")
+
+
+class TestUserSnippets:
+
+    @pytest.mark.parametrize("text, description, code", [
+        ('"""Tilt to zero."""\nS.move_motor("CoarseR", 0.0)\n',
+         "Tilt to zero.", 'S.move_motor("CoarseR", 0.0)'),
+        ('"""\n    Two\n    lines\n"""\n\nx = 1\n', "Two\nlines", "x = 1"),
+        ("# A comment\n# header\n\nfor i in range(2):\n    S.stxm_scan()\n\n",
+         "A comment header", "for i in range(2):\n    S.stxm_scan()"),
+        ("plain = 1\n", "", "plain = 1"),
+        ("    S.stxm_scan()\n", "", "    S.stxm_scan()"),   # a fragment: kept as is
+    ])
+    def test_parse(self, text, description, code):
+        assert lib.parse_snippet(text) == (description, code)
+
+    def test_file_text_round_trips(self):
+        code = "for e in (700.0, 710.0):\n    S.stxm_scan()"
+        text = lib.snippet_file_text(code + "\n\n", 'Says """hi"""')
+        assert lib.parse_snippet(text) == ("Says '''hi'''", code)
+        assert lib.parse_snippet(lib.snippet_file_text(code)) == ("", code)
+
+    @pytest.mark.parametrize("title, name", [
+        ("Rotate & scan!", "Rotate_scan.py"), ("energy-loop", "energy-loop.py"),
+        ("  my snippet  ", "my_snippet.py"), ("***", None), ("", None)])
+    def test_filename(self, title, name):
+        assert lib.snippet_filename(title) == name
+
+    def test_lists_the_folder(self, tmp_path):
+        (tmp_path / "go_home.py").write_text('"""Park the stage."""\nS.move_motor("SampleX", 0.0)\n')
+        (tmp_path / "notes.txt").write_text("x")
+        [e] = lib.user_snippets(str(tmp_path))
+        assert (e.title, e.group, e.snippet) == ("go home", lib.USER_GROUP,
+                                                 'S.move_motor("SampleX", 0.0)')
+        assert e.doc.startswith("Park the stage.") and e.path.endswith("go_home.py")
+        assert lib.user_snippets(None) == [] and lib.user_snippets(str(tmp_path / "x")) == []
+
+    def test_snippets_folder_is_under_the_scripts_folder(self):
+        assert lib.snippets_dir({"gui": {"scripts_dir": "/data/scripts"}}) == \
+            os.path.join("/data/scripts", "snippets")
+        assert lib.snippets_dir({}) is None
+
+    def test_folder_signature_changes_with_contents(self, tmp_path):
+        before = lib.folder_signature(str(tmp_path))
+        f = tmp_path / "a.py"
+        f.write_text("1")
+        added = lib.folder_signature(str(tmp_path))
+        assert added != before
+        os.utime(f, (1, 1))
+        assert lib.folder_signature(str(tmp_path)) != added

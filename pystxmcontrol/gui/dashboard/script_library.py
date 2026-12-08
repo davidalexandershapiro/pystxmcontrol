@@ -2,8 +2,9 @@
 
 * where scripts live: the folder named by ``gui.scripts_dir`` in main.json, plus the
   example templates shipped in ``script_templates/``;
-* what the Functions drawer offers: every public ``scripter`` method, a handful of
-  convenience snippets, and one move per motor;
+* what the Functions drawer offers: the user's own snippets (``.py`` files in
+  ``<scripts_dir>/snippets``), every public ``scripter`` method, a handful of
+  built-in snippets, and one move per motor;
 * how a script is launched (``script_runner`` in a subprocess, pointed at the
   dashboard's server through ``PYSTXM_HOST``/``PYSTXM_PORT``) and how its exit is
   described;
@@ -14,6 +15,7 @@
 
 import inspect
 import os
+import re
 import sys
 from dataclasses import dataclass
 
@@ -58,6 +60,110 @@ def list_scripts(directory):
 def list_templates():
     """The example scripts shipped with the package."""
     return list_scripts(TEMPLATES_DIR)
+
+
+# ── the user's own snippets ─────────────────────────────────────────────────
+SNIPPETS_SUBDIR = "snippets"
+USER_GROUP = "My snippets"
+
+
+def snippets_dir(cfg):
+    """``<scripts_dir>/snippets``, or None when no scripts folder is configured."""
+    folder = scripts_dir(cfg)
+    return os.path.join(folder, SNIPPETS_SUBDIR) if folder else None
+
+
+def parse_snippet(text):
+    """``(description, code)`` from a snippet file's text.
+
+    The description is a leading docstring, or else a leading block of ``#``
+    comment lines; it is not part of the inserted code.  Blank lines around the
+    code are dropped.  Snippet code need not be valid on its own (a loop body,
+    say), so this reads the text rather than parsing it as Python.
+    """
+    lines = text.replace("\r\n", "\n").split("\n")
+    i = 0
+    while i < len(lines) and not lines[i].strip():
+        i += 1
+    description = ""
+    head = lines[i].lstrip() if i < len(lines) else ""
+    delim = head[:3] if head[:3] in ('"""', "'''") else None
+    if delim:
+        rest = head[3:]
+        if delim in rest:                                   # one-line docstring
+            description = rest[:rest.index(delim)].strip()
+            i += 1
+        else:
+            body = [rest]
+            j = i + 1
+            while j < len(lines) and delim not in lines[j]:
+                body.append(lines[j])
+                j += 1
+            if j < len(lines):
+                body.append(lines[j][:lines[j].index(delim)])
+                description = inspect.cleandoc("\n".join(body))
+                i = j + 1
+            # an unterminated docstring is left in the code for the user to see
+    elif head.startswith("#"):
+        body = []
+        while i < len(lines) and lines[i].lstrip().startswith("#"):
+            body.append(lines[i].lstrip()[1:].strip())
+            i += 1
+        description = " ".join(b for b in body if b)
+    code = lines[i:]
+    while code and not code[0].strip():
+        code.pop(0)
+    while code and not code[-1].strip():
+        code.pop()
+    return description, "\n".join(code)
+
+
+def snippet_file_text(code, description=""):
+    """The text of a snippet file holding *code*, described by *description*."""
+    code = code.replace("\u2029", "\n").strip("\n")
+    description = (description or "").strip().replace('"""', "'''")
+    head = f'"""{description}"""\n' if description else ""
+    return head + code + "\n"
+
+
+def snippet_filename(title):
+    """A file name for a snippet called *title*: letters, digits, ``-`` and ``_``
+    kept, runs of anything else become one ``_``.  None for an unusable title."""
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", (title or "").strip()).strip("_-")
+    return f"{stem}.py" if stem else None
+
+
+def snippet_title(path):
+    """The drawer title for a snippet file: its name, ``_`` read as a space."""
+    return os.path.splitext(os.path.basename(path))[0].replace("_", " ")
+
+
+def user_snippets(directory):
+    """One Entry per ``.py`` file in *directory* (the user's snippets), by title."""
+    out = []
+    for path in list_scripts(directory):
+        try:
+            with open(path, encoding="utf-8") as f:
+                description, code = parse_snippet(f.read())
+        except (OSError, UnicodeDecodeError):
+            continue
+        out.append(Entry(key=f"user:{path}", group=USER_GROUP, title=snippet_title(path),
+                         signature=snippet_title(path),
+                         doc=(description or "(no description)") + f"\n\nFile: {path}",
+                         snippet=code, path=path))
+    return out
+
+
+def folder_signature(directory):
+    """``((path, mtime), ...)`` of the ``.py`` files in *directory*: changes when a
+    file is added, removed, renamed or rewritten."""
+    sig = []
+    for path in list_scripts(directory):
+        try:
+            sig.append((path, os.path.getmtime(path)))
+        except OSError:
+            pass
+    return tuple(sig)
 
 
 # ── launching ───────────────────────────────────────────────────────────────
@@ -145,6 +251,7 @@ class Entry:
     signature: str    # one-line description shown above the doc
     doc: str          # help text
     snippet: str      # code inserted at the cursor
+    path: str = None  # the snippet's file, for the user's own snippets
 
 
 _PLACEHOLDER = {str: '""', float: "0.0", int: "0", bool: "True"}
