@@ -193,7 +193,7 @@ class TestMcpServesTheSharedTools:
         'kwargs'; the registry's schema is used instead."""
         srv, asyncio = self._server()
         tool = next(t for t in asyncio.run(srv.mcp.list_tools()) if t.name == "update_scan")
-        props = tool.inputSchema["properties"]
+        props = tool.input_schema["properties"]
         assert "kwargs" not in props and len(props) > 20
         assert props["x_center"]["description"] == "µm"     # units survive
 
@@ -240,8 +240,7 @@ class TestMcpServesTheSharedTools:
 
 
 def _text(result):
-    content = result[0] if isinstance(result, tuple) else result
-    return content[0].text
+    return result.content[0].text
 
 
 class _NullMcp:
@@ -251,11 +250,9 @@ class _NullMcp:
         self._tools = {}
         self._tool_manager = self
 
-    def tool(self, name=None, description=None):
-        def deco(fn):
-            self._tools[name] = type("T", (), {"parameters": None})()
-            return fn
-        return deco
+    def add_tool(self, fn, name=None, description=None):
+        self._tools[name] = type("T", (), {"parameters": None})()
+        return self._tools[name]
 
     def get_tool(self, name):
         return self._tools[name]

@@ -23,7 +23,7 @@ import logging
 import os
 import sys
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from pystxmcontrol.controller.instrument_client import ScripterClient
 from pystxmcontrol.controller.remote_frames import RemoteFrameSource
@@ -33,7 +33,7 @@ from pystxmcontrol.controller.tool_registry import register_mcp
 
 log = logging.getLogger(__name__)
 
-mcp = FastMCP("pystxmcontrol-mcp")
+mcp = MCPServer("pystxmcontrol-mcp")
 
 READONLY = os.environ.get("PYSTXM_MCP_READONLY", "").strip().lower() in ("1", "true", "yes", "on")
 

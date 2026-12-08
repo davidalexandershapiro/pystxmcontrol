@@ -70,8 +70,7 @@ docs = [
 # The MCP server (pystxmcontrol.mcp). pystxm_core is a private git dependency
 # installed separately (see the pystxm-core install step), so it is not listed here.
 mcp = [
-    "fastmcp",
-    "mcp",
+    "mcp>=2,<3",
 ]
 
 [project.urls]

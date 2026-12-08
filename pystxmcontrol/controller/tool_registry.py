@@ -318,8 +318,8 @@ def register_mcp(mcp, get_toolset: typing.Callable[[], typing.Any],
             continue
         schema = parameters_schema(spec)
         summary, _ = parse_docstring(spec.fn.__doc__)
-        mcp.tool(name=spec.name,
-                 description=summary)(_mcp_callable(spec, get_toolset, schema))
-        mcp._tool_manager.get_tool(spec.name).parameters = schema
+        tool = mcp._tool_manager.add_tool(_mcp_callable(spec, get_toolset, schema),
+                                          name=spec.name, description=summary)
+        tool.parameters = schema
         registered.append(spec.name)
     return registered
