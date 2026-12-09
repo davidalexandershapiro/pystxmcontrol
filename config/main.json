@@ -8,11 +8,9 @@
     "server": {
         "allowedSubnets": ["127.0.0"],
         "stxm_address": "127.0.0.1",
-        "prefect_publish_address": "127.0.0.1",
         "name": "My STXM",
         "command_port": 9999,
         "stxm_data_port": 9998,
-        "ccd_data_port": 9997,
         "stxm_file_port": 9996,
         "publish_zmq": false,
         "data_dir": "/data",

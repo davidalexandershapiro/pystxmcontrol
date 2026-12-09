@@ -376,8 +376,6 @@ async def derived_ptychography_image(scan, dataHandler, controller, queue):
             # dataHandler.ptychodata.addDict(scanMeta, "metadata")  # stuff needed by the preprocessor
             # dataHandler.ptychodata.saveRegion(0)
             # dataHandler.ptychodata.close()
-            dataHandler.zmq_send_string(
-                {'event': 'ccd_data', 'data': {"identifier": os.path.basename(scan["file_name"])}})
             dataHandler.data.end_time = str(datetime.datetime.now())
             dataHandler.zmq_stop_event()
             print("Done!")

@@ -564,10 +564,6 @@ class dataHandler:
         """Send CCD frame data via ZMQ publisher"""
         self.zmq_publisher.publish_ccd_frame(info)
 
-    def zmq_send_string(self, info):
-        """Send STXM data as JSON string via ZMQ publisher"""
-        self.zmq_publisher.publish_stxm_string(info)
-
     # --- Data processors for sendScanData ---
     # Each processor populates scanInfo["data"] and scanInfo["image"] for its scan mode.
 

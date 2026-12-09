@@ -468,7 +468,6 @@ class controller:
                     )
                 except Exception:
                     pass
-                self.dataHandler.zmq_send_string({'event': 'stxm', 'data': {"identifier":os.path.basename(file_path)}})
                 #end scan loop here
 
             # Only the cancel command clears self.scanning before this point.

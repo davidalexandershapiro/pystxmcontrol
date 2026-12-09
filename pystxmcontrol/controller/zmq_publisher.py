@@ -10,7 +10,6 @@ Separated from dataHandler for clarity and testability.
 """
 
 import zmq
-import json
 import zmq.asyncio
 import atexit
 
@@ -43,7 +42,6 @@ class ZMQPublisher:
         # Socket references
         self.ccd_pub_socket = None
         self.stxm_pub_socket = None
-        self.prefect_pub_socket = None
 
         # Setup CCD publisher if CCD DAQ is present
         if daq_dict and "CCD" in daq_dict and self._publish_zmq:
@@ -58,15 +56,8 @@ class ZMQPublisher:
     def _setup_ccd_publisher(self, config):
 
         """Setup CCD frame publisher socket"""
-        #This goes to the prefect server for downstream analysis
-        host = config.get("prefect_publish_address", "localhost")
-        port = config.get("ccd_data_port", 9997)
-        self.prefect_pub_address = f'tcp://{host}:{port}'
-        self.prefect_pub_socket = self.context.socket(zmq.PUB)
-        self.prefect_pub_socket.set_hwm(2000)  # High water mark for buffering
-        self.prefect_pub_socket.bind(self.prefect_pub_address)
-        if self._logger:
-            self._logger.log(f"Prefect publisher bound to {self.prefect_pub_address}", level="info")
+        # The downstream pipeline manager's "CXI ready" (ccd_data) event is
+        # published by cosmic_spark, once the CXI file is closed.
 
         #This publishes to the combined frameserver/preprocessor (cosmic_spark) to indicate scan events.
         host = config.get("fccd_control_bind", "*")  # SUB connects, so we bind
@@ -124,23 +115,6 @@ class ZMQPublisher:
                 self._logger.log(f"Error publishing STXM data: {e}", level="error")
             else:
                 print(f"Error publishing STXM data: {e}")
-
-    def publish_stxm_string(self, data):
-        """
-        Publish STXM data as JSON string
-
-        :param data: Dictionary to be sent as JSON
-        """
-        if not self._publish_zmq or self.prefect_pub_socket is None:
-            return
-
-        try:
-            self.prefect_pub_socket.send_string(json.dumps(data))
-        except Exception as e:
-            if self._logger:
-                self._logger.log(f"Error publishing STXM string: {e}", level="error")
-            else:
-                print(f"Error publishing STXM string: {e}")
 
     def send_scan_start_event(self, scan, metadata=None):
         """
@@ -218,19 +192,6 @@ class ZMQPublisher:
                 self._logger.log(f"Error closing ccd_pub_socket: {e}", level="error")
             else:
                 print(f"Error closing ccd_pub_socket: {e}")
-
-        try:
-            if hasattr(self, 'prefect_pub_socket') and self.prefect_pub_socket is not None:
-                self.prefect_pub_socket.close(linger=0)
-                if self._logger:
-                    self._logger.log("Prefect publisher socket closed", level="info")
-                else:
-                    print("Prefect publisher socket closed")
-        except Exception as e:
-            if self._logger:
-                self._logger.log(f"Error closing prefect_pub_socket: {e}", level="error")
-            else:
-                print(f"Error closing prefect_pub_socket: {e}")
 
         try:
             if hasattr(self, 'context') and self.context is not None:
