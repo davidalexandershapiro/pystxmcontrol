@@ -1,7 +1,8 @@
 import pytest
 import zmq
 from unittest.mock import Mock, MagicMock, patch
-from pystxmcontrol.controller.scripter import scripter, ScanRejected
+from pystxmcontrol.controller.scripter import (scripter, ScanRejected, ScanFailed,
+                                               ScanCancelled)
 
 
 class TestScripterInit:
@@ -371,6 +372,44 @@ class TestScripterScanControl:
         with pytest.raises(KeyboardInterrupt):
             s.stxm_scan()
         assert _sent(sock)[-1] == {"command": "cancel"}
+
+    @patch('pystxmcontrol.controller.scripter.sleep')
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_a_scan_that_fails_on_the_server_raises(self, mock_context, _sleep):
+        s, _ = _scripter_with(mock_context, [
+            {"status": True, "data": "f.nxs"},
+            {"status": True, "mode": "idle",
+             "last_scan": {"status": "failed", "error": "ValueError: bad trajectory"}}])
+        s.SCANS = CONFIG[1]
+        with pytest.raises(ScanFailed, match="bad trajectory"):
+            s.stxm_scan()
+
+    @patch('pystxmcontrol.controller.scripter.sleep')
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_a_scan_cancelled_elsewhere_raises(self, mock_context, _sleep):
+        s, _ = _scripter_with(mock_context, [
+            {"status": True, "data": "f.nxs"},
+            {"status": True, "mode": "idle", "last_scan": {"status": "cancelled"}}])
+        s.SCANS = CONFIG[1]
+        with pytest.raises(ScanCancelled, match="f.nxs"):
+            s.stxm_scan()
+
+    @patch('pystxmcontrol.controller.scripter.sleep')
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_a_completed_scan_returns_its_file(self, mock_context, _sleep):
+        s, _ = _scripter_with(mock_context, [
+            {"status": True, "data": "f.nxs"},
+            {"status": True, "mode": "idle", "last_scan": {"status": "completed"}}])
+        s.SCANS = CONFIG[1]
+        assert s.stxm_scan() == "f.nxs"
+
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_a_refused_move_raises_with_the_servers_reason(self, mock_context):
+        s, _ = _scripter_with(mock_context, [
+            {"status": False, "data": "Position 999 exceeds upper limit of 50 for axis SampleX"}])
+        s.MOTORS = {"SampleX": {}}
+        with pytest.raises(RuntimeError, match="exceeds upper limit of 50"):
+            s.move_motor("SampleX", 999)
 
     @patch('pystxmcontrol.controller.scripter.zmq.Context')
     def test_cancel_pause_and_status(self, mock_context):

@@ -148,6 +148,10 @@ class stxmServer:
                 message["status"] = True
                 error_msg = None
                 try:
+                    # Most drivers only print when a move is out of limits; check
+                    # first so the client gets the refusal (manual moves only, scans
+                    # move through controller.moveMotor directly).
+                    self.controller.check_move_limits(message["axis"], message["pos"])
                     message["data"] = self.controller.moveMotor(message["axis"], message["pos"])
                 except Exception as e:
                     message['data'] = str(e)
@@ -320,6 +324,9 @@ class stxmServer:
                 else:
                     message["status"] = True
                     message["mode"] = "idle"
+                    # How the last scan ended, so a client waiting on it can tell a
+                    # failure from a finish: {"status", "error", "scan_type"}.
+                    message["last_scan"] = self.controller.scan_outcome.snapshot()
                 message["time"] = str(datetime.datetime.now())
                 self.command_sock.send_pyobj(message)
 

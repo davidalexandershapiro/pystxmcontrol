@@ -47,6 +47,14 @@ class ScanRejected(RuntimeError):
     """The server refused to start a scan, normally because one is already running."""
 
 
+class ScanFailed(RuntimeError):
+    """The scan started but ended with an error on the server."""
+
+
+class ScanCancelled(RuntimeError):
+    """The scan was cancelled from another client (the GUI, the agent) while it ran."""
+
+
 class scripter:
     def __init__(self, host: str = None, port: int = None, timeout: int = 30000):
         """Connect to the pystxmcontrol server.
@@ -284,7 +292,9 @@ class scripter:
         """Submit *scan*, wait for it to finish and return its file name.
 
         A KeyboardInterrupt (Ctrl-C, or SIGINT from a launcher's Stop) cancels the
-        scan on the server, then propagates so the script stops.
+        scan on the server, then propagates so the script stops.  Raises ScanFailed if
+        the scan ended with an error on the server, ScanCancelled if another client
+        cancelled it.
         """
         scan_type = scan["scan_type"]
         try:
@@ -297,7 +307,8 @@ class scripter:
             t0 = time()
             while True:
                 sleep(1)
-                if self.send({"command": "getStatus"})["status"]:
+                status = self.send({"command": "getStatus"})
+                if status["status"]:
                     break
         except KeyboardInterrupt:
             print("Interrupted: cancelling the scan on the server", flush=True)
@@ -306,6 +317,14 @@ class scripter:
             except Exception as e:
                 print(f"Could not cancel the scan: {e}", flush=True)
             raise
+        # Servers that predate last_scan send none: treat the scan as finished.
+        outcome = status.get("last_scan") or {}
+        if outcome.get("status") == "failed":
+            raise ScanFailed(f"The {scan_type} scan ({file_name}) failed on the server: "
+                             f"{outcome.get('error') or 'no reason given'}")
+        if outcome.get("status") == "cancelled":
+            raise ScanCancelled(f"The {scan_type} scan ({file_name}) was cancelled "
+                                "on the server.")
         print(f"{SCAN_FINISHED} {file_name} ({time() - t0:.0f} s)", flush=True)
         return file_name
 
@@ -314,7 +333,8 @@ class scripter:
 
         Runs any scan type in the server config: set ``scan_type`` and the matching
         motors with :meth:`update_scan` first.  The geometry is built exactly as the GUI
-        builds it.  Returns the data file name; raises ScanRejected if the server is busy.
+        builds it.  Returns the data file name; raises ScanRejected if the server is busy,
+        ScanFailed if the scan fails on the server.
         """
         return self._run_scan(self._server_scan())
 

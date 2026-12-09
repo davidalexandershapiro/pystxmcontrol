@@ -335,6 +335,24 @@ class ScanTools:
             return "Scan cancelled — the server is aborting the current acquisition."
         return "No scan is currently running on the instrument, so there was nothing to cancel."
 
+    @staticmethod
+    def _scan_ended_message(response) -> str:
+        """What to tell the agent when a scan it was watching has gone idle.
+
+        The server's getStatus reply carries last_scan, how the scan ended; a failed or
+        cancelled scan must not read as "Scan complete" (that prefix also resets the
+        task agent's step budget).  Servers without last_scan report a plain finish.
+        """
+        outcome = (response or {}).get("last_scan") or {}
+        if outcome.get("status") == "failed":
+            return ("Scan FAILED on the instrument: "
+                    f"{outcome.get('error') or 'no reason given'}. "
+                    "Report this to the user before starting another scan.")
+        if outcome.get("status") == "cancelled":
+            return "Scan was cancelled before it finished — instrument is now idle."
+        return ("Scan complete — instrument is now idle. "
+                "Call get_last_scan_stats() to analyse the result.")
+
     @tool()
     def get_scan_status(self) -> str:
         """Check whether a scan is currently running."""
@@ -347,8 +365,7 @@ class ScanTools:
             elif mode == 'idle':
                 if self._was_scanning:
                     self._was_scanning = False
-                    return ("Scan complete — instrument is now idle. "
-                            "Call get_last_scan_stats() to analyse the result.")
+                    return self._scan_ended_message(response)
                 return "Instrument is idle."
             else:
                 return f"Status: {mode}"
@@ -396,8 +413,7 @@ class ScanTools:
 
             if mode == 'idle':
                 self._was_scanning = False
-                return ("Scan complete — instrument is now idle. "
-                        "Call get_last_scan_stats() to analyse the result.")
+                return self._scan_ended_message(response)
 
             # Refresh timeout from the live time_remaining estimate if available
             tr = self._image_model.get('time_remaining')

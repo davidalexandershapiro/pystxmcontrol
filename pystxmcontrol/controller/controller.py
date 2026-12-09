@@ -9,6 +9,7 @@ from pystxmcontrol.controller.operation_logger import OperationLogger
 from pystxmcontrol.controller.intelligence import IntelligenceModule, EventRecorder
 from pystxmcontrol.controller.beamline_database import BeamlineDatabase
 from pystxmcontrol.controller.orbit_database import OrbitDatabase
+from pystxmcontrol.controller.move_outcomes import ScanOutcome, check_move_limits
 import asyncio
 import atexit
 import numpy as np
@@ -43,6 +44,8 @@ class controller:
         self.dataSocket = None
         self.scanDef = None
         self.scanning = False
+        # How the last scan ended, reported by getStatus (see move_outcomes).
+        self.scan_outcome = ScanOutcome()
         self.pause = False
         self._pause_start_time: float | None = None
         self.pause_timeout_seconds: float = 120
@@ -293,6 +296,11 @@ class controller:
                 )
             raise
 
+    def check_move_limits(self, axis, pos):
+        """Raise SoftwareLimitError if a manual move of *axis* to *pos* would be
+        refused for limits; the server calls this before a ``moveMotor`` command."""
+        check_move_limits(axis, pos, self.motors[axis]["motor"], self.motorConfig.get(axis))
+
     def changeMotorConfig(self, c):
         key = c["config"]
         if key == "offset":
@@ -463,14 +471,19 @@ class controller:
                 self.dataHandler.zmq_send_string({'event': 'stxm', 'data': {"identifier":os.path.basename(file_path)}})
                 #end scan loop here
 
-            scan_status = "completed"
+            # Only the cancel command clears self.scanning before this point.
+            scan_status = "completed" if self.scanning else "cancelled"
 
         except Exception as e:
             print(e)
             scan_status = "failed"
-            scan_error = str(e)
+            scan_error = f"{type(e).__name__}: {e}"
             raise
         finally:
+            # "started" here means something other than an Exception (e.g. SystemExit)
+            # ended the scan.
+            self.scan_outcome.finish(
+                "failed" if scan_status == "started" else scan_status, scan_error)
             # Log scan end
             scan_duration = time.time() - scan_start_time
             file_path = getattr(self.dataHandler.data, 'file_name', None) if hasattr(self, 'dataHandler') else None
@@ -511,6 +524,7 @@ class controller:
         def run_scan():
             asyncio.run(self.scan_helper(scan))
         if not self.scanThread.is_alive():
+            self.scan_outcome.begin(scan.get("scan_type"))
             self.scanThread = threading.Thread(target=run_scan, args=())
             self.scanThread.start()
 

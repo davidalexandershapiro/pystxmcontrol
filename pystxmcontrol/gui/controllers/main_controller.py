@@ -38,6 +38,21 @@ class TaskAgentThread(QThread):
         self.finished_text.emit(result)
 
 
+def command_failure_text(response):
+    """The server's reason for a refused command, as a line for the user, or None.
+
+    The server puts the reason in ``data`` as a string (moveMotor's limit errors, for
+    one); replies whose ``data`` is anything else carry no reason to show.
+    """
+    data = (response or {}).get("data")
+    if not isinstance(data, str) or not data.strip():
+        return None
+    command = response.get("command") or "Command"
+    if command == "moveMotor" and response.get("axis"):
+        return f"Move of {response['axis']} failed: {data.strip()}"
+    return f"{command} failed: {data.strip()}"
+
+
 class ControlThread(QThread):
     """Thread for handling client communication."""
 
@@ -297,9 +312,17 @@ class MainController(QObject):
             print(f"Warning: Could not connect all monitors: {e}")
             
     def _handle_client_response(self, response):
-        """Handle responses from client commands."""
+        """Handle responses from client commands.
+
+        A refusal that carries the server's reason (a move out of limits, say) is
+        reported as an error with that reason; other False replies (cancel with no
+        scan running) keep the plain status-bar note.
+        """
         if response["status"]:
-            pass
+            return
+        reason = command_failure_text(response)
+        if reason:
+            self.error_occurred.emit(reason)
         else:
             self.status_updated.emit(f"Command response: {response.get('status', 'Unknown')}")
         
