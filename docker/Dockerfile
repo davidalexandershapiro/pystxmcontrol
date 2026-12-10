@@ -69,10 +69,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # ---- MCP runtime deps ONLY (verified set — none of the repo's GUI/hardware stack) ----
-# NOTE: pin mcp to 1.x — the 2.0 release removed mcp.server.fastmcp, which server.py imports.
+# NOTE: mcp 2.x — server.py imports mcp.server.mcpserver (2.0 renamed FastMCP to
+# MCPServer). Keep this range in step with the "mcp" extra in pyproject.toml.
 # scipy: the rotation imaging/orbit helpers import it; get_scripting_guide documents them
 # and check_script checks calls into them.
-RUN pip install --no-cache-dir "mcp==1.26.0" pyzmq pydantic numpy scipy matplotlib h5py
+RUN pip install --no-cache-dir "mcp>=2,<3" pyzmq pydantic numpy scipy matplotlib h5py
 
 # ---- pystxm_core: currently a PRIVATE repo. A BuildKit secret carries a GitHub
 #      token into the build WITHOUT baking it into any image layer. Once the repo
@@ -111,7 +112,8 @@ RUN groupadd -g 801 cosmic \
 USER stxm
 WORKDIR /work
 
-# Launch claude in the scripts folder with the READ-ONLY MCP profile.
+# Launch claude in the scripts folder.  mcp.json runs the FULL MCP server (see the run
+# examples above); pass -e PYSTXM_MCP_READONLY=1 to docker run for the read-only toolset.
 # --strict-mcp-config ignores any .mcp.json a user drops into /work, so the tool
 # surface can't be widened from inside the container.
 #
