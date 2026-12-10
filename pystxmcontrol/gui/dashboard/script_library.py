@@ -4,7 +4,8 @@
   example templates shipped in ``script_templates/``;
 * what the Functions drawer offers: the user's own snippets (``.py`` files in
   ``<scripts_dir>/snippets``), every public ``scripter`` method, a handful of
-  built-in snippets, and one move per motor;
+  built-in snippets, the rotation imaging and orbit helpers, and one move per
+  motor;
 * how a script is launched (``script_runner`` in a subprocess, pointed at the
   dashboard's server through ``PYSTXM_HOST``/``PYSTXM_PORT``) and how its exit is
   described;
@@ -433,6 +434,115 @@ def convenience_snippets(scan_definition=None, source=None):
           "Pause the script for a number of seconds.",
           "import time\n\ntime.sleep(10)"),
     ]
+
+
+def module_functions(module, alias, group, results=None):
+    """One Entry per public function defined in *module*, in definition order.
+
+    The first entry imports the module as *alias*; each function's entry inserts
+    ``<result> = <alias>.<name>(<required args>)`` with the required parameters
+    spelled by name, so the call reads as a template.  *results* maps a function
+    name to the left-hand side of that assignment (default ``result``), e.g.
+    ``"dy, dx"`` for a function returning a pair.  Functions imported into
+    *module* from elsewhere are skipped.
+    """
+    results = results or {}
+    path = module.__name__
+    parent, _, leaf = path.rpartition(".")
+    import_line = (f"from {parent} import {leaf}" if leaf == alias and parent
+                   else f"import {path} as {alias}")
+    out = [Entry(key=f"{alias}.import", group=group, title="import",
+                 signature=import_line,
+                 doc=inspect.getdoc(module) or f"Import {path}.",
+                 snippet=import_line)]
+    for name, func in vars(module).items():
+        if (name.startswith("_") or not inspect.isfunction(func)
+                or func.__module__ != path):
+            continue
+        out.append(_call_entry(alias, name, func, group, results.get(name, "result"),
+                               inspect.getdoc(func) or "", title=name))
+    return out
+
+
+def method_entries(cls, instance, group, results=None):
+    """One Entry per public method of *cls*, called on a variable named *instance*.
+
+    Like :func:`module_functions`: ``<result> = <instance>.<name>(<required args>)``
+    with ``self`` dropped.  A method without a docstring is described by the class's.
+    """
+    results = results or {}
+    out = []
+    for name, func in vars(cls).items():
+        if name.startswith("_") or not inspect.isfunction(func):
+            continue
+        doc = inspect.getdoc(func) or (f"{cls.__name__}.{name}: "
+                                       + (inspect.getdoc(cls) or ""))
+        out.append(_call_entry(instance, name, func, group,
+                               results.get(name, "result"), doc, skip_self=True))
+    return out
+
+
+def _call_entry(owner, name, func, group, lhs, doc, title=None, skip_self=False):
+    """An Entry inserting ``lhs = owner.name(<required args by name>)``, listed as
+    *title* (default ``owner.name``)."""
+    sig = inspect.signature(func)
+    params = list(sig.parameters.values())
+    if skip_self and params:
+        params = params[1:]
+        sig = sig.replace(parameters=params)
+    args = [p.name for p in params
+            if p.default is p.empty and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]
+    return Entry(key=f"{owner}.{name}", group=group, title=title or f"{owner}.{name}",
+                 signature=f"{owner}.{name}{sig}", doc=doc,
+                 snippet=f"{lhs} = {owner}.{name}({', '.join(args)})")
+
+
+# What each rotation-imaging function's inserted call assigns to.
+_IMAGING_RESULTS = {
+    "first_frame": "image",
+    "despike": "image",
+    "i0_mask": "mask",
+    "od_image": "od",
+    "amplitude_image": "image",
+    "crop_spiral_image": "image",
+    "cc_confidence": "confidence",
+    "cc_shift": "dy, dx, confidence",
+    "threshold_from_gaussian": "threshold, mu, sigma",
+    "center_mask": "mask",
+    "bounding_box_shift": "dy, dx",
+    "centroid_shift": "dy, dx",
+}
+IMAGING_GROUP = "Rotation imaging"
+
+
+def rotation_imaging_functions():
+    """The Functions-drawer entries for ``pystxmcontrol.utils.rotation.imaging``."""
+    from pystxmcontrol.utils.rotation import imaging
+    return module_functions(imaging, "imaging", IMAGING_GROUP, _IMAGING_RESULTS)
+
+
+# What each rotation-orbit function's inserted call assigns to.
+_ORBIT_RESULTS = {
+    "basis": "sec, tan",
+    "predict": "Y, X, Z",
+    "fit_global": "GY, params",
+    "auto_small_terms": "use_small_terms",
+    "fit_from_anchors": "fit",
+}
+# ... and each OrbitFit method's, called on the ``fit`` fit_from_anchors returns.
+_ORBIT_FIT_RESULTS = {
+    "predict": "Y, X, Z",
+    "predict_sigma": "sigma_y, sigma_z",
+    "summary": "summary",
+}
+ORBIT_GROUP = "Rotation orbit"
+
+
+def rotation_orbit_functions():
+    """The Functions-drawer entries for ``pystxmcontrol.utils.rotation.orbit``."""
+    from pystxmcontrol.utils.rotation import orbit
+    return (module_functions(orbit, "orbit", ORBIT_GROUP, _ORBIT_RESULTS)
+            + method_entries(orbit.OrbitFit, "fit", ORBIT_GROUP, _ORBIT_FIT_RESULTS))
 
 
 def motor_entries(motors, positions=None):

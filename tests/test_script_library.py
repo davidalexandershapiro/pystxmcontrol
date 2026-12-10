@@ -145,6 +145,50 @@ class TestFunctionsDrawer:
         assert entries[0].snippet == 'S.move_motor("SampleX", 1.25)'
         assert entries[1].snippet == 'S.move_motor("Energy", 0.0)'
 
+    def test_rotation_imaging_offers_every_public_function(self):
+        import inspect
+        from pystxmcontrol.utils.rotation import imaging
+        public = [n for n, f in vars(imaging).items()
+                  if not n.startswith("_") and inspect.isfunction(f)
+                  and f.__module__ == imaging.__name__]
+        entries = lib.rotation_imaging_functions()
+        assert [e.title for e in entries] == ["import"] + public
+        assert entries[0].snippet == "from pystxmcontrol.utils.rotation import imaging"
+        for e in entries:
+            ast.parse(e.snippet)
+            assert e.doc, e.key
+            assert e.group == lib.IMAGING_GROUP
+
+    def test_rotation_imaging_calls_name_required_arguments(self):
+        by_title = {e.title: e for e in lib.rotation_imaging_functions()}
+        assert by_title["cc_shift"].snippet == \
+            "dy, dx, confidence = imaging.cc_shift(ref, mov)"
+        assert by_title["center_mask"].snippet == \
+            "mask = imaging.center_mask(image, threshold)"
+
+    def test_rotation_orbit_offers_every_public_function(self):
+        import inspect
+        from pystxmcontrol.utils.rotation import orbit
+        public = [n for n, f in vars(orbit).items()
+                  if not n.startswith("_") and inspect.isfunction(f)
+                  and f.__module__ == orbit.__name__]
+        entries = lib.rotation_orbit_functions()
+        assert [e.title for e in entries] == (["import"] + public + [
+            "fit.predict", "fit.predict_sigma", "fit.summary"])
+        assert len({e.key for e in entries}) == len(entries)
+        assert "asdict" not in public   # imported from dataclasses, not orbit's own
+        for e in entries:
+            ast.parse(e.snippet)
+            assert e.doc, e.key
+            assert e.group == lib.ORBIT_GROUP
+        by_title = {e.title: e for e in entries}
+        assert by_title["fit_from_anchors"].snippet == \
+            "fit = orbit.fit_from_anchors(angles, Y, X, Z, GY)"
+        assert by_title["fit.predict_sigma"].snippet == \
+            "sigma_y, sigma_z = fit.predict_sigma(angles)"
+        assert by_title["fit.predict_sigma"].signature == "fit.predict_sigma(angles)"
+        assert by_title["fit.summary"].snippet == "summary = fit.summary()"
+
     def test_indent_snippet(self):
         assert lib.indent_snippet("for x in y:\n    f(x)\n\ng()", "    ") == \
             "for x in y:\n        f(x)\n\n    g()"

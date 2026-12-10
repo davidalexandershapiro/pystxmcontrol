@@ -148,6 +148,7 @@ class OrbitFit:
         return sy, sz
 
     def summary(self) -> dict:
+        """The fit as a plain dict: parameters, GY, scale, anchor count and RMS residuals (µm)."""
         return {"params": self.params.as_dict(), "GY": self.GY, "scale": self.scale,
                 "use_small_terms": self.use_small_terms, "n_anchors": self.n_anchors,
                 "rms_um": {"coarse_y": self.rms_y, "zone_plate_z": self.rms_z,

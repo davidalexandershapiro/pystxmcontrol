@@ -899,6 +899,8 @@ class ScriptApp(QWidget):
         groups = [(lib.USER_GROUP, lib.user_snippets(self.snippets_folder())),
                   ("Snippets", lib.convenience_snippets(definition, source)),
                   ("Scripter", lib.scripter_functions(definition)),
+                  (lib.IMAGING_GROUP, lib.rotation_imaging_functions()),
+                  (lib.ORBIT_GROUP, lib.rotation_orbit_functions()),
                   ("Motors", lib.motor_entries(motors, positions))]
         return groups
 
