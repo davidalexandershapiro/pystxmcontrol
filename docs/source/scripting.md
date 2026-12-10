@@ -1,5 +1,3 @@
-# Scripting
-
 pystxmcontrol can be driven from Python scripts. A script connects to the running
 server, edits a working scan definition, moves motors and runs scans. That is enough
 for tilt series, polarization pairs, energy loops or any acquisition the GUI doesn't
@@ -13,7 +11,7 @@ You can write and run scripts in two places:
 
 Scripts are ordinary Python files, so the same file runs in both places.
 
-## A first script
+# A first script
 
 ```python
 from pystxmcontrol.controller.scripter import scripter
@@ -35,7 +33,7 @@ print(file_name)
 
 Units throughout: positions and ranges in µm, energies in eV, dwell times in ms.
 
-## Connecting
+# Connecting
 
 `scripter(host=None, port=None, timeout=30000)` opens a connection to the server's
 command port.
@@ -52,7 +50,7 @@ terminal on another machine, pass the address yourself:
 The server's configuration (motors, scan types, detectors) is fetched on first use. Call
 `S.help()` to print the working scan definition and what is available.
 
-## The working scan definition
+# The working scan definition
 
 The scripter keeps one scan definition, `S.scan`. It starts from the defaults and
 every scan method uses it. `update_scan(**fields)` changes only the fields you pass, so
@@ -80,9 +78,9 @@ definition as text.
 | `proposal`, `experimenters`, `sample_description`, `comment` | Metadata written to the file |
 | `spiral`, `autofocus`, `defocus`, `double_exposure`, `loop_scan`, `retract`, `tiled`, `coarse_only` | True/False flags |
 
-## Scripter reference
+# Scripter reference
 
-### Motors and detectors
+## Motors and detectors
 
 | Method | Does |
 |---|---|
@@ -91,7 +89,7 @@ definition as text.
 | `S.read_daq(daq, dwell, shutter=True)` | Count on detector `daq` for `dwell` ms and return the data. `shutter=False` keeps the shutter closed. |
 | `S.start_monitor()` / `S.stop_monitor()` | Resume / pause the server's idle detector monitor. |
 
-### Scans
+## Scans
 
 Every scan method submits the scan, prints `Scan started: <type> -> <file>`, waits for
 the scan to finish, prints `Scan finished: <file> (<n> s)`, and returns the data file
@@ -106,7 +104,7 @@ name.
 | `S.cancel()` | Cancel the running scan. Returns False if nothing was running. |
 | `S.toggle_pause()` | Pause the running scan, or resume it. The server doesn't report whether it is paused, so keep track yourself. |
 
-### Server state
+## Server state
 
 | Method | Does |
 |---|---|
@@ -116,7 +114,7 @@ name.
 | `S.help()` | Print the scan definition, motors with positions, scan types and detectors. |
 | `S.send(message)` | Send a raw command dict, for anything the methods above don't cover. |
 
-### When something goes wrong
+## When something goes wrong
 
 A failure raises an exception instead of returning a flag. The script then stops at
 the first problem and doesn't carry on, for example scanning at the wrong angle after a
@@ -149,9 +147,9 @@ for angle in angles:
 Interrupting a script (Ctrl-C, or Stop in the Scripts tab) while it waits for a scan
 cancels that scan on the server before the script exits.
 
-## Examples
+# Examples
 
-### Tomography tilt series
+## Tomography tilt series
 
 ```python
 import numpy as np
@@ -174,7 +172,7 @@ S.move_motor("CoarseR", 0.0)
 print("Done:", files)
 ```
 
-### XMCD: both polarizations at two energies
+## XMCD: both polarizations at two energies
 
 ```python
 S.update_scan(energy_start=700.0, energy_stop=710.0, energy_points=2, dwell=2.0)
@@ -183,7 +181,7 @@ for polarization in (-1, 1):
     print(S.stxm_scan())
 ```
 
-### Energy regions with different dwells
+## Energy regions with different dwells
 
 ```python
 S.update_scan(energy_regions=[
@@ -193,7 +191,7 @@ S.update_scan(energy_regions=[
 S.stxm_scan()
 ```
 
-### Several fields in one scan
+## Several fields in one scan
 
 ```python
 S.update_scan(energy_start=700, energy_stop=700, energy_points=1, dwell=1.0)
@@ -201,7 +199,7 @@ S.multi_region_stxm_scan([(0.0, 5.0, 0.0, 5.0), (10.0, 15.0, 0.0, 5.0)],
                          pixel_size=0.05)
 ```
 
-## The Scripts tab
+# The Scripts tab
 
 The dashboard's **Scripts** tab (also available on its own as the `stxmscripts`
 command) is an editor and runner for scripter scripts. It has three columns, and the
@@ -211,13 +209,13 @@ toolbar's **Scripts** and **Functions** buttons hide or show the two side drawer
 * **Editor** over **Output** (centre).
 * **Functions drawer** (right): code you can insert at the cursor.
 
-### User and Staff mode
+## User and Staff mode
 
 In User mode you can open and read scripts, and stop a running script. Editing,
 running, and making or changing snippets need **Staff mode**, the same switch that
 unlocks staff controls elsewhere in the dashboard.
 
-### Where scripts live
+## Where scripts live
 
 Set `scripts_dir` in the `gui` section of `main.json`:
 
@@ -236,7 +234,7 @@ The **Examples** section holds scripts shipped with pystxmcontrol (an image scan
 rotation series and an XMCD pair). Opening one gives an untitled copy, so the original
 is never changed.
 
-### Editing
+## Editing
 
 The editor header has **New**, **Open…**, **Save** and **Save As…**. A new script
 starts with the import-and-connect lines. The editor highlights Python syntax, shows
@@ -250,7 +248,7 @@ indent step.
 | Ctrl+R | Save and run |
 | Ctrl+/ | Comment or uncomment the selected lines |
 
-### Running
+## Running
 
 **▶ Run** saves the script, checks its syntax and starts it. A syntax error is
 reported in the output pane with its line number, the cursor jumps to it, and the
@@ -273,7 +271,7 @@ When the script ends, the run is logged in the dashboard's activity log as
 dashboard while a script runs asks before aborting it, and unsaved changes are offered
 for saving.
 
-### The Functions drawer
+## The Functions drawer
 
 The drawer lists code you can insert at the cursor. Select an entry to see its
 signature, description and the exact code it inserts. Double-click it, or press
@@ -304,7 +302,7 @@ The rotation entries insert a call with the required arguments named by paramete
 e.g. `dy, dx, confidence = imaging.cc_shift(ref, mov)`. Each group's first entry,
 **import**, inserts the import line those calls need.
 
-### Your own snippets
+## Your own snippets
 
 Your snippets are `.py` files in `<scripts_dir>/snippets` and appear under
 **My snippets**:
@@ -328,7 +326,7 @@ a title and an optional description. **Edit** opens the selected snippet's file 
 editor and **Delete** removes it. Files added, changed or removed in the folder by other
 means are picked up automatically.
 
-## For developers: changing the built-in entries
+# For developers: changing the built-in entries
 
 The drawer's contents are defined in `pystxmcontrol/gui/dashboard/script_library.py`,
 which has no Qt dependency and is unit-tested in `tests/test_script_library.py`.
