@@ -39,6 +39,27 @@ class TestScriptsFolder:
                 assert lib.check_syntax(f.read(), path) is None, path
 
 
+class TestSubfolders:
+
+    def test_lists_visible_folders_sorted(self, tmp_path):
+        for name in ("b", "A", ".git", "__pycache__", "snippets", "agent"):
+            (tmp_path / name).mkdir()
+        (tmp_path / "file.py").write_text("")
+        names = lambda ex=(): [os.path.basename(p) for p in lib.list_subfolders(str(tmp_path), ex)]
+        assert names() == ["A", "agent", "b", "snippets"]
+        assert names(("snippets", "agent")) == ["A", "b"]
+
+    def test_missing_folder(self, tmp_path):
+        assert lib.list_subfolders(str(tmp_path / "nope")) == []
+        assert lib.list_subfolders(None) == []
+
+    def test_snippets_and_agent_are_hidden_only_at_the_top(self, tmp_path):
+        root = str(tmp_path)
+        assert set(lib.drawer_excluded(root, root)) == {"snippets", "agent"}
+        assert lib.drawer_excluded(str(tmp_path / "tomo"), root) == ()
+        assert lib.drawer_excluded(root, None) == ()
+
+
 class TestLaunching:
 
     def test_endpoint_from_config(self):

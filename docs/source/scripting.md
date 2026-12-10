@@ -226,8 +226,13 @@ Set `scripts_dir` in the `gui` section of `main.json`:
 ```
 
 `~` and environment variables are expanded. The folder is created on the first save
-into it. The **Folder** section of the drawer lists its `.py` files; double-click one to
-open it. With `scripts_dir` unset, the drawer says so and you can still use
+into it. The **Folder** section of the drawer shows the folder as a tree: sub-folders
+first, then its `.py` files. Click a sub-folder's arrow (or double-click it) to open it,
+and double-click a script to open it in the editor. Open sub-folders stay open and update
+as files are added. The `snippets/` and `agent/` folders aren't shown in the tree, since
+they appear in the Functions drawer and under **Agent drafts**. **Save As…** and
+**Open…** start in the folder selected in the drawer, or beside the script you are
+editing. With `scripts_dir` unset, the drawer says so and you can still use
 **Save As…** to save anywhere.
 
 The **Examples** section holds scripts shipped with pystxmcontrol (an image scan, a

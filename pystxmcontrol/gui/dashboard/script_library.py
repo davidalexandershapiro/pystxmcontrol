@@ -58,6 +58,36 @@ def list_scripts(directory):
                   key=lambda p: os.path.basename(p).lower())
 
 
+def list_subfolders(directory, exclude=()):
+    """The folders directly in *directory* that the Scripts drawer shows, sorted by
+    name (case-insensitive).
+
+    Hidden folders and ``__pycache__`` are skipped, and so are the names in
+    *exclude* (the drawer passes ``snippets`` and ``agent`` at the top of the scripts
+    folder, since those are shown elsewhere).  A missing or unreadable folder gives an
+    empty list.
+    """
+    if not directory:
+        return []
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    skip = {"__pycache__", *exclude}
+    paths = [os.path.join(directory, n) for n in names
+             if not n.startswith(".") and n not in skip]
+    return sorted((p for p in paths if os.path.isdir(p)),
+                  key=lambda p: os.path.basename(p).lower())
+
+
+def drawer_excluded(directory, root):
+    """Folder names the drawer leaves out of *directory*: the snippets and agent-draft
+    folders at the top of the scripts folder *root*, nothing deeper down."""
+    if root and os.path.normpath(directory) == os.path.normpath(root):
+        return (SNIPPETS_SUBDIR, AGENT_SUBDIR)
+    return ()
+
+
 def list_templates():
     """The example scripts shipped with the package."""
     return list_scripts(TEMPLATES_DIR)

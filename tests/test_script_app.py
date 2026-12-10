@@ -60,6 +60,24 @@ def _open(app, folder, source, name="s.py"):
     return path
 
 
+def _tree_items(app, parent=None):
+    tree = app.scripts_tree
+    kids = ([tree.topLevelItem(i) for i in range(tree.topLevelItemCount())] if parent is None
+            else [parent.child(i) for i in range(parent.childCount())])
+    for k in kids:
+        yield k
+        yield from _tree_items(app, k)
+
+
+def _tree_texts(app):
+    """Every row of the scripts tree, depth first (open or not)."""
+    return [i.text(0) for i in _tree_items(app)]
+
+
+def _tree_item(app, text):
+    return next(i for i in _tree_items(app) if i.text(0) == text)
+
+
 def _finished(app):
     result = []
     app.script_finished.connect(lambda state, text: result.append(state))
@@ -89,7 +107,7 @@ class TestDrawers:
     def test_scripts_drawer_lists_folder_and_examples(self, qapp, folder):
         (folder / "mine.py").write_text("print(1)\n")
         app = _app(qapp)
-        texts = [app.scripts_list.item(i).text() for i in range(app.scripts_list.count())]
+        texts = _tree_texts(app)
         assert "mine.py" in texts
         assert "image_scan.py" in texts
         assert texts.index("mine.py") < texts.index("EXAMPLES")
@@ -240,8 +258,8 @@ class TestScriptsTray:
         app = _app(qapp)
         assert app._watcher.directories()
         rebuilds = []
-        clear = app.scripts_list.clear
-        app.scripts_list.clear = lambda: (rebuilds.append(1), clear())
+        clear = app.scripts_tree.clear
+        app.scripts_tree.clear = lambda: (rebuilds.append(1), clear())
         for _ in range(50):
             app._watcher.directoryChanged.emit(str(folder))
         _wait(lambda: False, timeout=0.6)
@@ -255,8 +273,8 @@ class TestScriptsTray:
         app.resize(1200, 700)
         app.show()
         _wait(lambda: False, timeout=0.5)
-        lst = app.scripts_list
-        item = next(lst.item(i) for i in range(lst.count()) if lst.item(i).text() == "mine.py")
+        lst = app.scripts_tree
+        item = _tree_item(app, "mine.py")
         pos = lst.visualItemRect(item).center()
         # A real double-click is a click then a double-click event (Qt 6's
         # mouseDClick alone does not emit itemDoubleClicked).
@@ -268,13 +286,11 @@ class TestScriptsTray:
     def test_a_new_file_appears_and_the_selection_survives(self, qapp, folder):
         (folder / "a.py").write_text("")
         app = _app(qapp)
-        lst = app.scripts_list
-        lst.setCurrentItem(next(lst.item(i) for i in range(lst.count())
-                                if lst.item(i).text() == "a.py"))
+        lst = app.scripts_tree
+        lst.setCurrentItem(_tree_item(app, "a.py"))
         (folder / "b.py").write_text("")
-        assert _wait(lambda: any(lst.item(i).text() == "b.py" for i in range(lst.count())),
-                     timeout=5.0)
-        assert lst.currentItem().text() == "a.py"
+        assert _wait(lambda: "b.py" in _tree_texts(app), timeout=5.0)
+        assert lst.currentItem().text(0) == "a.py"
 
 
 class TestUserSnippets:
@@ -374,7 +390,7 @@ class TestAgentDrafts:
         return path
 
     def _listed(self, app):
-        return [app.scripts_list.item(i).text() for i in range(app.scripts_list.count())]
+        return _tree_texts(app)
 
     def test_drafts_section_only_when_there_are_drafts(self, qapp, folder):
         app = _app(qapp)
@@ -389,7 +405,7 @@ class TestAgentDrafts:
         path = self._draft(folder)
         assert app.show_agent_draft(str(path), "A tilt series.")
         assert app.editor.toPlainText() == "print('draft')\n"
-        assert app.scripts_list.currentItem().text() == "tilt.py"
+        assert app.scripts_tree.currentItem().text(0) == "tilt.py"
         assert "A tilt series." in app.output_text()
 
     def test_unsaved_edits_are_not_replaced(self, qapp, folder):
@@ -399,4 +415,91 @@ class TestAgentDrafts:
         assert not app.show_agent_draft(str(path))
         assert "my work in progress" in app.editor.toPlainText()
         assert "unsaved changes" in app.output_text()
-        assert app.scripts_list.currentItem().text() == "tilt.py"
+        assert app.scripts_tree.currentItem().text(0) == "tilt.py"
+
+
+class TestSubfolders:
+
+    def _layout(self, folder):
+        (folder / "top.py").write_text("print('top')\n")
+        (folder / "tomo" / "2026").mkdir(parents=True)
+        (folder / "tomo" / "tilt.py").write_text("print('tilt')\n")
+        (folder / "tomo" / "2026" / "dec.py").write_text("print('dec')\n")
+        (folder / "empty").mkdir()
+        (folder / "snippets").mkdir()
+        (folder / "snippets" / "snip.py").write_text("x = 1\n")
+        (folder / "__pycache__").mkdir()
+
+    def test_folders_come_first_and_load_when_opened(self, qapp, folder):
+        self._layout(folder)
+        app = _app(qapp)
+        texts = _tree_texts(app)
+        assert texts[:4] == ["FOLDER", "empty/", "tomo/", "top.py"]
+        assert "snippets/" not in texts and "__pycache__/" not in texts
+        assert "tilt.py" not in texts                    # not listed until opened
+        tomo = _tree_item(app, "tomo/")
+        tomo.setExpanded(True)
+        assert [tomo.child(i).text(0) for i in range(tomo.childCount())] == ["2026/", "tilt.py"]
+        empty = _tree_item(app, "empty/")
+        empty.setExpanded(True)
+        assert empty.child(0).text(0) == "(empty)"
+
+    def test_open_folders_survive_a_rebuild_and_are_watched(self, qapp, folder):
+        self._layout(folder)
+        app = _app(qapp)
+        _tree_item(app, "tomo/").setExpanded(True)
+        _tree_item(app, "2026/").setExpanded(True)
+        watched = {os.path.normpath(p) for p in app._watcher.directories()}
+        assert os.path.normpath(str(folder / "tomo" / "2026")) in watched
+        (folder / "tomo" / "2026" / "new.py").write_text("")
+        assert _wait(lambda: "new.py" in _tree_texts(app), timeout=5.0)
+        assert _tree_item(app, "2026/").isExpanded()
+        assert _tree_item(app, "tomo/").isExpanded()
+
+    def test_collapsing_closes_the_folders_inside(self, qapp, folder):
+        self._layout(folder)
+        app = _app(qapp)
+        _tree_item(app, "tomo/").setExpanded(True)
+        _tree_item(app, "2026/").setExpanded(True)
+        _tree_item(app, "tomo/").setExpanded(False)
+        assert app._expanded == set()
+        app.refresh_scripts(force=True)
+        assert not _tree_item(app, "tomo/").isExpanded()
+
+    def test_double_click_opens_a_script_in_a_subfolder(self, qapp, folder):
+        self._layout(folder)
+        app = _app(qapp)
+        _tree_item(app, "tomo/").setExpanded(True)
+        app._open_list_item(_tree_item(app, "tilt.py"))
+        assert app.editor.toPlainText() == "print('tilt')\n"
+        app._open_list_item(_tree_item(app, "2026/"))     # a folder opens nothing
+        assert app.editor.toPlainText() == "print('tilt')\n"
+
+    def test_select_script_opens_the_folders_above_it(self, qapp, folder):
+        self._layout(folder)
+        app = _app(qapp)
+        assert app._select_script(str(folder / "tomo" / "2026" / "dec.py"))
+        assert app.scripts_tree.currentItem().text(0) == "dec.py"
+        assert _tree_item(app, "tomo/").isExpanded()
+
+    def test_save_as_starts_in_the_selected_folder(self, qapp, folder):
+        self._layout(folder)
+        app = _app(qapp)
+        assert app.save_as_folder() == str(folder)       # nothing selected
+        _tree_item(app, "tomo/").setExpanded(True)
+        app.scripts_tree.setCurrentItem(_tree_item(app, "2026/"))
+        assert app.save_as_folder() == os.path.normpath(str(folder / "tomo" / "2026"))
+        app.scripts_tree.setCurrentItem(_tree_item(app, "tilt.py"))
+        assert app.save_as_folder() == os.path.normpath(str(folder / "tomo"))
+        app.scripts_tree.setCurrentItem(_tree_item(app, "image_scan.py"))   # an example
+        assert app.save_as_folder() == str(folder)
+        # An open file saves beside itself...
+        app.open_script(str(folder / "top.py"))
+        assert app.save_as_folder() == str(folder)
+        # ...except an agent draft, which is being moved out of agent/.
+        (folder / "agent").mkdir()
+        (folder / "agent" / "d.py").write_text("")
+        app.refresh_scripts(force=True)
+        app.open_script(str(folder / "agent" / "d.py"))
+        app.scripts_tree.setCurrentItem(_tree_item(app, "d.py"))
+        assert app.save_as_folder() == str(folder)

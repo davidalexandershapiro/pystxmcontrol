@@ -1,7 +1,8 @@
 """Scripts App — write, load and run ``scripter`` scripts from the dashboard.
 
-The tab is three columns: a **Scripts** drawer (the folder named by ``gui.scripts_dir``
-in main.json, plus read-only examples), the **editor** over an **output** pane, and a
+The tab is three columns: a **Scripts** drawer (a tree of the folder named by
+``gui.scripts_dir`` in main.json and its sub-folders, the agent's drafts, and read-only
+examples), the **editor** over an **output** pane, and a
 **Functions** drawer whose entries (your own snippets, every ``scripter`` method,
 ready-made snippets, one move per motor) insert code at the cursor.  Both drawers can
 be hidden.
@@ -41,7 +42,7 @@ from PySide6.QtGui import (QColor, QFont, QPainter, QSyntaxHighlighter, QTextCha
                            QTextCursor, QTextFormat, QKeySequence, QShortcut)
 from PySide6.QtWidgets import (
     QWidget, QFrame, QLabel, QPushButton, QLineEdit, QPlainTextEdit, QTextEdit,
-    QListWidget, QListWidgetItem, QTreeWidget, QTreeWidgetItem, QSplitter,
+    QTreeWidget, QTreeWidgetItem, QSplitter,
     QVBoxLayout, QHBoxLayout, QFileDialog, QMessageBox, QInputDialog,
 )
 
@@ -58,15 +59,15 @@ _EXTRA_QSS = f"""
         background: {C['plot_ground']}; color: {C['text']}; border: none;
         selection-background-color: {C['accent_fill']};
     }}
-    QListWidget, QTreeWidget {{
+    QTreeWidget {{
         background: {C['panel']}; color: {C['text_2']}; border: none;
         outline: none; font-size: 12px;
     }}
-    QListWidget::item, QTreeWidget::item {{ padding: 4px 6px; }}
-    QListWidget::item:selected, QTreeWidget::item:selected {{
+    QTreeWidget::item {{ padding: 4px 6px; }}
+    QTreeWidget::item:selected {{
         background: {C['active_hi']}; color: #ffffff;
     }}
-    QListWidget::item:hover, QTreeWidget::item:hover {{ background: #161b21; }}
+    QTreeWidget::item:hover {{ background: #161b21; }}
     QSplitter::handle {{ background: {C['canvas']}; }}
     QLabel#scriptBanner {{
         background: {C['panel_footer']}; color: {C['warn']};
@@ -397,7 +398,9 @@ class ScriptApp(QWidget):
         # macOS (re)adding a watched path fires one too, so refreshing straight
         # from the signal can loop.
         self._watcher = QFileSystemWatcher(self)
-        self._listed = None              # (folder, paths) the list currently shows
+        self._listed = None              # what the scripts tree currently shows
+        self._expanded = set()           # folders open in the scripts tree (normpaths)
+        self._rebuilding = False         # tree being rebuilt: ignore expand signals
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(250)
@@ -504,9 +507,14 @@ class ScriptApp(QWidget):
         refresh.clicked.connect(lambda: self.refresh_scripts(force=True))
         card.header_layout.addWidget(refresh)
 
-        self.scripts_list = QListWidget()
-        self.scripts_list.itemDoubleClicked.connect(self._open_list_item)
-        body.addWidget(self.scripts_list, 1)
+        self.scripts_tree = QTreeWidget()
+        self.scripts_tree.setHeaderHidden(True)
+        self.scripts_tree.setIndentation(14)
+        self.scripts_tree.setFont(mono_font(10))
+        self.scripts_tree.itemDoubleClicked.connect(self._open_list_item)
+        self.scripts_tree.itemExpanded.connect(self._on_folder_expanded)
+        self.scripts_tree.itemCollapsed.connect(self._on_folder_collapsed)
+        body.addWidget(self.scripts_tree, 1)
 
         self.folder_label = dw.label("", role="monoFaint")
         self.folder_label.setWordWrap(True)
@@ -663,12 +671,28 @@ class ScriptApp(QWidget):
         """Where the task agent saves scripts (``<scripts_dir>/agent``), or None."""
         return lib.agent_drafts_dir(runtime_main_config())
 
+    def _open_folders(self):
+        """The expanded sub-folders that are actually showing: each exists and sits
+        under the scripts folder with every folder above it expanded too."""
+        root = self.scripts_folder()
+        if not root:
+            return []
+        root = os.path.normpath(root)
+        shown = {root}
+        # Sorted, a parent comes before anything inside it.
+        for path in sorted(self._expanded):
+            if os.path.dirname(path) in shown and os.path.isdir(path):
+                shown.add(path)
+        return sorted(shown - {root})
+
     def _watch(self):
-        """Watch the scripts, snippets and agent-drafts folders (those that exist),
-        touching the watcher only when that set changes."""
+        """Watch the scripts, snippets and agent-drafts folders and every open
+        sub-folder (those that exist), touching the watcher only when that set
+        changes.  QFileSystemWatcher is not recursive, so each one is named."""
         want = sorted(os.path.normpath(f) for f in (self.scripts_folder(),
                                                     self.snippets_folder(),
-                                                    self.agent_drafts_folder())
+                                                    self.agent_drafts_folder(),
+                                                    *self._open_folders())
                       if f and os.path.isdir(f))
         have = sorted(os.path.normpath(p) for p in self._watcher.directories())
         if have == want:
@@ -694,49 +718,36 @@ class ScriptApp(QWidget):
         when its contents changed, so a selection survives a no-op refresh."""
         folder = self.scripts_folder()
         self._watch()
-        scripts = lib.list_scripts(folder)
         drafts = lib.list_scripts(self.agent_drafts_folder())
-        listed = (folder, tuple(scripts), tuple(drafts),
+        open_folders = self._open_folders()
+        listing = tuple((d, tuple(self._folder_listing(d, folder)))
+                        for d in ([folder] if folder else []) + open_folders)
+        listed = (folder, listing, tuple(drafts),
                   os.path.isdir(folder) if folder else False)
         if listed == self._listed and not force:
             return
         self._listed = listed
 
-        current = self.scripts_list.currentItem()
-        current_data = current.data(Qt.UserRole) if current else None
-        self.scripts_list.clear()
-
-        def section(title):
-            item = QListWidgetItem(title.upper())
-            item.setFlags(Qt.NoItemFlags)
-            item.setFont(mono_font(8.5))
-            item.setForeground(QColor(C["text_faint"]))
-            self.scripts_list.addItem(item)
-
-        section("Folder")
-        for path in scripts:
-            item = QListWidgetItem(os.path.basename(path))
-            item.setData(Qt.UserRole, ("script", path))
-            item.setToolTip(path)
-            self.scripts_list.addItem(item)
-        if not scripts:
-            item = QListWidgetItem("  (no scripts yet)")
-            item.setFlags(Qt.NoItemFlags)
-            item.setForeground(QColor(C["text_faint"]))
-            self.scripts_list.addItem(item)
-        if drafts:
-            section("Agent drafts")
-            for path in drafts:
-                item = QListWidgetItem(os.path.basename(path))
-                item.setData(Qt.UserRole, ("script", path))
-                item.setToolTip(f"Written by the agent: review before running\n{path}")
-                self.scripts_list.addItem(item)
-        section("Examples")
-        for path in lib.list_templates():
-            item = QListWidgetItem(os.path.basename(path))
-            item.setData(Qt.UserRole, ("template", path))
-            item.setToolTip("Opens an untitled copy")
-            self.scripts_list.addItem(item)
+        tree = self.scripts_tree
+        current = tree.currentItem()
+        current_data = current.data(0, Qt.UserRole) if current else None
+        scroll = tree.verticalScrollBar().value()
+        self._rebuilding = True
+        try:
+            tree.clear()
+            top = self._section("Folder")
+            if not self._fill_folder(top, folder):
+                self._placeholder(top, "(no scripts yet)")
+            if drafts:
+                section = self._section("Agent drafts")
+                for path in drafts:
+                    self._script_item(section, path, "script",
+                                      f"Written by the agent: review before running\n{path}")
+            section = self._section("Examples")
+            for path in lib.list_templates():
+                self._script_item(section, path, "template", "Opens an untitled copy")
+        finally:
+            self._rebuilding = False
 
         if folder is None:
             self.scripts_card.note_label.setText("not set")
@@ -748,20 +759,135 @@ class ScriptApp(QWidget):
             self.folder_label.setText(folder + missing)
 
         if current_data:
-            for i in range(self.scripts_list.count()):
-                item = self.scripts_list.item(i)
-                if item.data(Qt.UserRole) == current_data:
-                    self.scripts_list.setCurrentItem(item)
-                    break
+            item = self._find_item(current_data[1], kind=current_data[0])
+            if item is not None:
+                tree.setCurrentItem(item)
+        tree.verticalScrollBar().setValue(scroll)
+
+    # ── the scripts tree ──
+    def _folder_listing(self, directory, root):
+        """``(subfolders, scripts)`` the tree shows for *directory*."""
+        if not directory:
+            return [], []
+        return (lib.list_subfolders(directory, lib.drawer_excluded(directory, root)),
+                lib.list_scripts(directory))
+
+    def _section(self, title):
+        item = QTreeWidgetItem([title.upper()])
+        item.setFlags(Qt.ItemIsEnabled)
+        item.setFont(0, mono_font(8.5))
+        item.setForeground(0, QColor(C["text_faint"]))
+        self.scripts_tree.addTopLevelItem(item)
+        item.setExpanded(True)
+        return item
+
+    def _placeholder(self, parent, text):
+        item = QTreeWidgetItem([text])
+        item.setFlags(Qt.NoItemFlags)
+        item.setForeground(0, QColor(C["text_faint"]))
+        parent.addChild(item)
+        return item
+
+    def _script_item(self, parent, path, kind, tip):
+        item = QTreeWidgetItem([os.path.basename(path)])
+        item.setData(0, Qt.UserRole, (kind, path))
+        item.setToolTip(0, tip)
+        parent.addChild(item)
+        return item
+
+    def _fill_folder(self, parent, directory):
+        """Add *directory*'s sub-folders and scripts under *parent*.  Sub-folders are
+        listed when first expanded; those already open are filled straight away, so a
+        rebuild keeps the tree as the user left it.  Returns how many entries it added."""
+        root = self.scripts_folder()
+        subfolders, scripts = self._folder_listing(directory, root)
+        for path in subfolders:
+            item = QTreeWidgetItem([os.path.basename(path) + "/"])
+            item.setData(0, Qt.UserRole, ("folder", path))
+            item.setToolTip(0, path)
+            item.setChildIndicatorPolicy(QTreeWidgetItem.ShowIndicator)
+            parent.addChild(item)
+            if os.path.normpath(path) in self._expanded:
+                if not self._fill_folder(item, path):
+                    self._placeholder(item, "(empty)")
+                item.setData(0, Qt.UserRole + 1, True)        # filled
+                item.setExpanded(True)
+        for path in scripts:
+            self._script_item(parent, path, "script", path)
+        return len(subfolders) + len(scripts)
+
+    def _on_folder_expanded(self, item):
+        data = item.data(0, Qt.UserRole)
+        if not data or data[0] != "folder" or self._rebuilding:
+            return
+        if not item.data(0, Qt.UserRole + 1):
+            if not self._fill_folder(item, data[1]):
+                self._placeholder(item, "(empty)")
+            item.setData(0, Qt.UserRole + 1, True)
+        self._expanded.add(os.path.normpath(data[1]))
+        self._watch()
+
+    def _on_folder_collapsed(self, item):
+        data = item.data(0, Qt.UserRole)
+        if not data or data[0] != "folder" or self._rebuilding:
+            return
+        path = os.path.normpath(data[1])
+        # Folders inside close with it, so the next expand starts tidy.
+        self._expanded = {p for p in self._expanded
+                          if p != path and not p.startswith(path + os.sep)}
+        self._watch()
+
+    def _items(self, parent=None):
+        """Every item under *parent* (the whole tree by default), depth first."""
+        tree = self.scripts_tree
+        children = ([tree.topLevelItem(i) for i in range(tree.topLevelItemCount())]
+                    if parent is None else [parent.child(i) for i in range(parent.childCount())])
+        for child in children:
+            yield child
+            yield from self._items(child)
+
+    def _find_item(self, path, kind=None):
+        target = os.path.normpath(path)
+        for item in self._items():
+            data = item.data(0, Qt.UserRole)
+            if data and os.path.normpath(data[1]) == target and kind in (None, data[0]):
+                return item
+        return None
 
     def _select_script(self, path):
-        for i in range(self.scripts_list.count()):
-            item = self.scripts_list.item(i)
-            data = item.data(Qt.UserRole)
-            if data and os.path.normpath(data[1]) == os.path.normpath(path):
-                self.scripts_list.setCurrentItem(item)
-                return True
-        return False
+        """Select *path* in the tree, opening the folders above it if they are closed."""
+        item = self._find_item(path)
+        if item is None:
+            root = self.scripts_folder()
+            target = os.path.normpath(path)
+            if not root or not target.startswith(os.path.normpath(root) + os.sep):
+                return False
+            folder = os.path.dirname(target)
+            while folder != os.path.normpath(root):
+                self._expanded.add(folder)
+                folder = os.path.dirname(folder)
+            self.refresh_scripts(force=True)
+            item = self._find_item(path)
+            if item is None:
+                return False
+        self.scripts_tree.setCurrentItem(item)
+        self.scripts_tree.scrollToItem(item)
+        return True
+
+    def selected_folder(self):
+        """The folder new and saved scripts default to: the selected folder, or the
+        folder of the selected script, when it is inside the scripts folder; else the
+        scripts folder itself (None when unset)."""
+        root = self.scripts_folder()
+        item = self.scripts_tree.currentItem()
+        data = item.data(0, Qt.UserRole) if item else None
+        if root and data and data[0] in ("folder", "script"):
+            path = os.path.normpath(data[1] if data[0] == "folder"
+                                    else os.path.dirname(data[1]))
+            r = os.path.normpath(root)
+            if path == r or path.startswith(r + os.sep):
+                return path
+        return root
 
     def show_agent_draft(self, path, description=""):
         """Show a script the agent just saved: list and select it under Agent drafts,
@@ -784,14 +910,15 @@ class ScriptApp(QWidget):
         return False
 
     def _open_list_item(self, item):
-        data = item.data(Qt.UserRole) if item else None
+        data = item.data(0, Qt.UserRole) if item else None
         if not data:
             return
         kind, path = data
         if kind == "script":
             self.open_script(path)
-        else:
+        elif kind == "template":
             self.open_template(path)
+        # a folder: the tree's own double-click expands or collapses it
 
     # ── files ───────────────────────────────────────────────────────────────
     def has_unsaved_changes(self):
@@ -843,7 +970,7 @@ class ScriptApp(QWidget):
         return True
 
     def open_script_dialog(self):
-        start = self.scripts_folder() or os.path.expanduser("~")
+        start = self.selected_folder() or os.path.expanduser("~")
         path, _ = QFileDialog.getOpenFileName(self, "Open script", start,
                                               "Python scripts (*.py);;All files (*)")
         if path:
@@ -857,16 +984,29 @@ class ScriptApp(QWidget):
             return self.save_script_as()
         return self._write(self._path)
 
+    def save_as_folder(self):
+        """Where Save As starts: the current file's folder, else the folder selected in
+        the Scripts drawer (or the scripts folder).  Agent drafts are the exception: a
+        draft being kept is meant to leave ``agent/``, so it starts at the selection."""
+        drafts = self.agent_drafts_folder()
+        if self._path and not (drafts and os.path.normpath(os.path.dirname(self._path))
+                               == os.path.normpath(drafts)):
+            return os.path.dirname(self._path)
+        selected = self.selected_folder()
+        if selected and drafts and os.path.normpath(selected) == os.path.normpath(drafts):
+            return self.scripts_folder()
+        return selected
+
     def save_script_as(self):
         if not self._staff:
             return False
-        folder = self.scripts_folder()
-        start_dir = folder or os.path.expanduser("~")
-        if folder:
+        start_dir = self.save_as_folder()
+        if start_dir:
             try:
-                os.makedirs(folder, exist_ok=True)
+                os.makedirs(start_dir, exist_ok=True)
             except OSError:
-                start_dir = os.path.expanduser("~")
+                start_dir = None
+        start_dir = start_dir or os.path.expanduser("~")
         name = os.path.basename(self._path) if self._path else "untitled.py"
         if self._origin:
             name = self._origin.split(" ", 1)[0]
