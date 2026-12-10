@@ -773,6 +773,48 @@ def _mentions(tree, names):
     return any(isinstance(n, ast.Name) and n.id in names for n in ast.walk(tree))
 
 
+def draft_text(code: str, description: str = "", when: str = "") -> str:
+    """The file text for an agent-written script: *code*, headed by a docstring that
+    holds *description* and says the agent wrote it, unless *code* has its own
+    docstring (then a one-line comment says so instead)."""
+    code = code.replace("\r\n", "\n").strip("\n") + "\n"
+    stamp = f"Written by the agent{' on ' + when if when else ''}; review before running."
+    try:
+        has_doc = ast.get_docstring(ast.parse(code)) is not None
+    except SyntaxError:
+        has_doc = False
+    if has_doc:
+        return f"# {stamp}\n{code}"
+    description = (description or "").strip().replace('"""', "'''")
+    body = f"{description}\n\n{stamp}" if description else stamp
+    return f'"""{body}\n"""\n{code}'
+
+
+def save_draft(folder: str, name: str, code: str, description: str = "",
+               overwrite: bool = False, when: str = "") -> str:
+    """Write an agent-written script into *folder* and return its path.
+
+    The file name comes from *name* (letters, digits, ``-`` and ``_``; ``.py`` added).
+    Raises FileExistsError when the file exists and *overwrite* is False, and
+    ValueError for an unusable name.
+    """
+    from pystxmcontrol.gui.dashboard.script_library import snippet_filename
+    stem = name[:-3] if name.lower().endswith(".py") else name
+    filename = snippet_filename(stem)
+    if not filename:
+        raise ValueError(f"{name!r} can't be used as a file name: use letters, digits, "
+                         "'-' or '_'.")
+    path = os.path.join(folder, filename)
+    if os.path.exists(path) and not overwrite:
+        raise FileExistsError(path)
+    os.makedirs(folder, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(draft_text(code, description, when))
+    os.replace(tmp, path)       # the Scripts tab's folder watcher never sees half a file
+    return path
+
+
 def format_check(result: CheckResult) -> str:
     """A short human-readable report of *result*."""
     head = ("OK: no errors." if result.ok

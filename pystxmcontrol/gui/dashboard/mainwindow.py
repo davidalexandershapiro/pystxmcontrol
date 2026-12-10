@@ -446,6 +446,18 @@ class MainWindowDashboard(QMainWindow):
         c.elapsed_time_updated.connect(self._on_elapsed_time)
         c.error_occurred.connect(self._on_error)
         c.status_updated.connect(self._on_status)
+        if hasattr(c, "agent_script_saved"):
+            c.agent_script_saved.connect(self._on_agent_script_saved)
+
+    def _on_agent_script_saved(self, path, description):
+        """The task agent saved a script draft: show it in the Scripts tab."""
+        name = os.path.basename(path)
+        script_app = getattr(self, "script_app", None)
+        opened = script_app.show_agent_draft(path, description) if script_app else False
+        self._log_activity(f"agent saved script draft {name}", level="info")
+        self.statusBar().showMessage(
+            f"Agent saved {name} to Scripts → Agent drafts"
+            + (" (open in the editor)" if opened else ""), 8000)
 
     def _seed_from_controller(self):
         """Paint the initial motor positions the server already reported."""

@@ -101,6 +101,7 @@ class MainController(QObject):
     task_agent_status = Signal(str)                 # streaming trace from TaskAgent
     task_agent_done = Signal(str)                   # final TaskAgent response
     agent_confirmation_requested = Signal(dict)     # {id, summary, details} — agent awaits Approve/Decline
+    agent_script_saved = Signal(str, str)           # (path, description) — agent saved a script draft
     scan_region_geometry_updated = Signal(dict, str)  # (scan config dict, scan_type) for external scans
 
     def __init__(self):
@@ -1273,7 +1274,8 @@ class MainController(QObject):
                                              image_model=self.image_model,
                                              logbook_model=self.logbook_model,
                                              on_scan_started=self._on_agent_scan_started,
-                                             confirm_fn=self._agent_confirm)
+                                             confirm_fn=self._agent_confirm,
+                                             script_sink=_ScriptsTabSink(self))
                 log.info("TaskAgent initialized (model=%s)", self._task_agent.model)
                 self.status_updated.emit("TaskAgent initialized")
         except Exception as e:
@@ -1718,3 +1720,23 @@ class MainController(QObject):
             time.sleep(0.1)
             
         self.status_updated.emit(f"Simulated {num_points} monitor data points")
+
+
+class _ScriptsTabSink:
+    """Hands the scripts the task agent writes to the Scripts tab (see agent_ports).
+
+    Drafts go in ``<scripts_dir>/agent``, read from main.json on every save so a folder
+    configured after startup is picked up.  ``saved`` runs on the agent's thread; the
+    signal is queued across to the GUI thread.
+    """
+
+    def __init__(self, controller):
+        self._controller = controller
+
+    def folder(self):
+        from ..dashboard.scan_files import runtime_main_config
+        from ..dashboard.script_library import agent_drafts_dir
+        return agent_drafts_dir(runtime_main_config())
+
+    def saved(self, path, description):
+        self._controller.agent_script_saved.emit(path, description or "")

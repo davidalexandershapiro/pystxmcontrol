@@ -210,3 +210,81 @@ class TestTools:
         ts = self.toolset()
         assert "CoarseR [-70.0, 70.0]" in ts.get_scripting_guide()
         assert ts.get_scripting_guide("nope").startswith("Error:")
+
+
+class TestDrafts:
+
+    def test_draft_text_adds_a_docstring(self):
+        text = sa.draft_text(HEADER, "Tilt series.", when="2026-12-10 09:00")
+        assert text.startswith('"""Tilt series.\n\nWritten by the agent on 2026-12-10 09:00')
+        assert text.endswith(HEADER)
+        assert sa.check_script(text, INST).ok
+
+    def test_draft_text_keeps_the_scripts_own_docstring(self):
+        code = '"""My own description."""\n' + HEADER
+        text = sa.draft_text(code, "ignored")
+        assert text.startswith("# Written by the agent")
+        assert '"""My own description."""' in text and "ignored" not in text
+
+    def test_save_draft(self, tmp_path):
+        folder = tmp_path / "agent"
+        path = sa.save_draft(str(folder), "CoarseR tilt series", HEADER, "Tilt.")
+        assert path == str(folder / "CoarseR_tilt_series.py")
+        assert HEADER in open(path).read()
+        assert not list(folder.glob("*.tmp"))
+        with pytest.raises(FileExistsError):
+            sa.save_draft(str(folder), "CoarseR_tilt_series.py", HEADER)
+        sa.save_draft(str(folder), "CoarseR_tilt_series", HEADER + "print(1)\n",
+                      overwrite=True)
+        assert "print(1)" in open(path).read()
+        with pytest.raises(ValueError):
+            sa.save_draft(str(folder), "???", HEADER)
+
+
+class _Sink:
+    def __init__(self, folder):
+        self._folder = folder
+        self.saved_calls = []
+
+    def folder(self):
+        return self._folder
+
+    def saved(self, path, description):
+        self.saved_calls.append((path, description))
+
+
+class TestSaveScriptTool:
+
+    def toolset(self, sink=None):
+        from pystxmcontrol.agent_tools import ToolSet
+        return ToolSet(TestTools.Client(), script_sink=sink)
+
+    def test_capability_only_with_a_sink(self, tmp_path):
+        assert "scripts" not in self.toolset().capabilities()
+        assert "scripts" in self.toolset(_Sink(str(tmp_path))).capabilities()
+
+    def test_saves_a_clean_script_and_notifies(self, tmp_path):
+        sink = _Sink(str(tmp_path / "agent"))
+        out = json.loads(self.toolset(sink).save_script(
+            "tilt", HEADER + 'S.move_motor("CoarseR", 10.0)\nS.stxm_scan()\n', "A tilt."))
+        assert out["saved"] == str(tmp_path / "agent" / "tilt.py")
+        assert out["scan_calls"] == 1 and out["move_motor_calls"] == 1
+        assert sink.saved_calls == [(out["saved"], "A tilt.")]
+        assert "A tilt." in open(out["saved"]).read()
+
+    def test_refuses_a_script_with_errors(self, tmp_path):
+        sink = _Sink(str(tmp_path / "agent"))
+        out = self.toolset(sink).save_script("bad", HEADER + 'S.move_motor("OSA_Z", 0)\n')
+        assert out.startswith("NOT SAVED") and "OSA_Z" in out
+        assert not (tmp_path / "agent").exists() and not sink.saved_calls
+
+    def test_existing_name_needs_overwrite(self, tmp_path):
+        ts = self.toolset(_Sink(str(tmp_path)))
+        ts.save_script("s", HEADER)
+        assert "already exists" in ts.save_script("s", HEADER + "print(2)\n")
+        assert "saved" in json.loads(ts.save_script("s", HEADER + "print(2)\n",
+                                                     overwrite=True))
+
+    def test_no_scripts_folder(self):
+        out = self.toolset(_Sink(None)).save_script("s", HEADER)
+        assert out.startswith("Error: no scripts folder") and "scripts_dir" in out

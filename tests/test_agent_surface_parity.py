@@ -65,7 +65,7 @@ EXPECTED_TOOLS = {
     'get_safety_instructions', 'get_scan_status', 'get_scripting_guide', 'get_toolset_debug', 'list_buffered_scans',
     'list_energy_presets', 'move_motor', 'plot_motor_positions',
     'read_beam_quality', 'read_daq', 'reanchor_tuning_limit',
-    'request_confirmation', 'save_beamline_entry', 'search_logbook',
+    'request_confirmation', 'save_beamline_entry', 'save_script', 'search_logbook',
     'set_beamline_from_database', 'start_multiregion_scan', 'start_scan',
     'start_tuning_session', 'step_tuning_parameter', 'update_scan',
     'wait_for_scan', 'zero_osa_position',
@@ -73,7 +73,7 @@ EXPECTED_TOOLS = {
 
 # Everything a full GUI session serves. "recommendations" is separate from
 # "frames": the two arrive by different routes and a surface can have either.
-ALL_CAPABILITIES = ("frames", "recommendations", "logbook", "approval")
+ALL_CAPABILITIES = ("frames", "recommendations", "logbook", "approval", "scripts")
 ALL_FEATURES = ("logbook_context",)
 
 
@@ -186,7 +186,7 @@ class TestMcpServesTheSharedTools:
         # Completed scans come from the server, so the analysis tools are served here.
         assert {"find_particles", "get_intelligence_recommendations"} <= names
         # But there is no open logbook and no way to ask the operator out of process.
-        assert not ({"add_to_logbook", "request_confirmation"} & names)
+        assert not ({"add_to_logbook", "request_confirmation", "save_script"} & names)
 
     def test_update_scan_advertises_real_parameters(self):
         """FastMCP turns a **kwargs function into one bogus required string named
@@ -996,6 +996,7 @@ class TestOneToolRegistry:
         assert "find_particles" not in client_only    # needs frames
         assert "add_to_logbook" not in client_only    # needs a logbook
         assert "request_confirmation" not in client_only
+        assert "save_script" not in client_only       # needs the Scripts tab
         assert "get_intelligence_recommendations" not in client_only
 
         with_frames = {s["function"]["name"]

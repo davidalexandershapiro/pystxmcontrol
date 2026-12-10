@@ -56,9 +56,12 @@ When the user asks for a script, a macro, or a repeatable or unattended acquisit
 series, energy or polarization loop, overnight run), write a Python script for the Scripts tab
 instead of running the scans yourself. Call get_scripting_guide() first (and its "snippets" or
 "helpers" sections when relevant), write the script, then call check_script(code) and fix every
-error until it reports ok. Give the user the complete checked script in a ```python block, with
-a short note of what it does, how long it should take if you can estimate it, and any warnings
-check_script raised. You never run scripts: the user reviews and runs them from the Scripts tab.
+error until it reports ok. Then save it with save_script(name, code, description): it lands in the
+Scripts tab under "Agent drafts" and opens in the editor. To revise it, save again with the same
+name and overwrite=True. If save_script says no scripts folder is configured, give the user the
+complete checked script in a ```python block instead. Either way, tell the user what the script
+does, how long it should take if you can estimate it, and any warnings check_script raised. You
+never run scripts: the user reviews and runs them from the Scripts tab.
 
 CANCELLING A SCAN:
 If the user asks to stop, cancel, or abort the scan that is running, call cancel_scan().
@@ -265,7 +268,7 @@ class TaskAgent:
     """
 
     def __init__(self, main_config: dict, client, image_model=None, logbook_model=None,
-                 on_scan_started=None, confirm_fn=None):
+                 on_scan_started=None, confirm_fn=None, script_sink=None):
         cfg = main_config.get("task_agent", {})
         self.model = cfg.get("model", "claude-opus-4-7")
         # Steps allowed WITHOUT a scan completing (stall/loop guard); a completed scan resets it.
@@ -277,8 +280,10 @@ class TaskAgent:
         # and buffer the completed scan for post-scan analysis (see ToolSet.start_scan).
         # confirm_fn(request: dict) -> bool gates actions on operator approval; the GUI
         # supplies one that shows Approve/Decline and blocks the run() thread until chosen.
+        # script_sink takes the scripts the agent writes (the Scripts tab); see agent_ports.
         self._toolset = ToolSet(client, image_model=image_model, logbook_model=logbook_model,
-                                on_scan_started=on_scan_started, confirm_fn=confirm_fn)
+                                on_scan_started=on_scan_started, confirm_fn=confirm_fn,
+                                script_sink=script_sink)
         self._cancel_event = threading.Event()
         self._messages: list[dict] = []  # persists across run() calls
 

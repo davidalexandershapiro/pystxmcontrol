@@ -16,7 +16,8 @@ import time
 import numpy as np
 
 from pystxmcontrol.controller.agent_ports import (
-    NullFrameSource, approval_or_auto, frame_capabilities, lifecycle_or_null,
+    NullFrameSource, NullScriptSink, approval_or_auto, frame_capabilities,
+    lifecycle_or_null, script_sink_or_null,
 )
 from pystxmcontrol.controller.scan_model import ScanModel
 from pystxmcontrol.controller.tool_registry import openai_schemas, specs_for, tool
@@ -45,7 +46,7 @@ class ToolSet(ConfigTools, MotorTools, ScanTools, AnalysisTools, TuningTools, Be
     """
 
     def __init__(self, client, image_model=None, logbook_model=None, on_scan_started=None,
-                 confirm_fn=None):
+                 confirm_fn=None, script_sink=None):
         self._client = client
         # The optional collaborators are normalised to ports (see agent_ports) so the
         # tools never test them for None: absent ones become null implementations that
@@ -62,6 +63,8 @@ class ToolSet(ConfigTools, MotorTools, ScanTools, AnalysisTools, TuningTools, Be
         # live stxm object so the completed scan gets buffered for post-scan analysis
         # (agent scans otherwise bypass that GUI machinery).
         self._on_scan_started = lifecycle_or_null(on_scan_started)
+        # Takes the scripts the agent writes for the user (the GUI's Scripts tab).
+        self._script_sink = script_sink_or_null(script_sink)
         # Flat scan definition managed by update_scan / start_scan
         self._scan: dict = ScanModel().model_dump()
         # Cached config — populated on first get_config() call
@@ -161,6 +164,8 @@ class ToolSet(ConfigTools, MotorTools, ScanTools, AnalysisTools, TuningTools, Be
             caps.append("logbook")
         if self._confirm_fn.interactive:
             caps.append("approval")
+        if not isinstance(self._script_sink, NullScriptSink):
+            caps.append("scripts")
         return tuple(caps)
 
     def dispatch(self, name: str, args: dict) -> str:

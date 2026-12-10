@@ -74,6 +74,16 @@ def snippets_dir(cfg):
     return os.path.join(folder, SNIPPETS_SUBDIR) if folder else None
 
 
+AGENT_SUBDIR = "agent"
+
+
+def agent_drafts_dir(cfg):
+    """``<scripts_dir>/agent``, where the agent saves the scripts it writes, or None
+    when no scripts folder is configured."""
+    folder = scripts_dir(cfg)
+    return os.path.join(folder, AGENT_SUBDIR) if folder else None
+
+
 def parse_snippet(text):
     """``(description, code)`` from a snippet file's text.
 

@@ -3,9 +3,10 @@
 A mixin: ToolSet composes this with the other domains, so `self` is the whole ToolSet.
 
 The agent writes ``scripter`` scripts; the user reviews them and runs them from the
-dashboard's Scripts tab.  Neither tool runs anything or touches the instrument, so
-both are offered on every surface, read-only MCP included.  The logic is in
-``controller.script_authoring``.
+dashboard's Scripts tab.  No tool here runs anything or touches the instrument.  The
+guide and the checker are offered on every surface, read-only MCP included;
+``save_script`` needs a script sink (the GUI's Scripts tab), so an MCP client saves
+files with its own tools instead.  The logic is in ``controller.script_authoring``.
 """
 
 import json
@@ -87,3 +88,50 @@ class ScriptTools:
         """
         result = sa.check_script(code, self._script_instrument())
         return json.dumps(result.as_dict(), indent=2)
+
+    @tool(requires=("scripts",))
+    def save_script(self, name: str, code: str, description: str = "",
+                    overwrite: bool = False) -> str:
+        """Save a script you wrote into the user's Scripts tab, under "Agent drafts", and
+        open it in the tab's editor for the user to review and run. You cannot run it.
+
+        The script is checked first (as check_script does) and NOT saved if it has
+        errors: fix them and call again. To revise a draft you saved earlier, call again
+        with the same name and overwrite=True. After saving, tell the user the draft is
+        in the Scripts tab, what it does, and any warnings.
+
+        Args:
+            name: short file name for the script, e.g. "CoarseR_tilt_series" (letters,
+                digits, '-', '_'; ".py" is added).
+            code: the complete script source.
+            description: one or two sentences saying what the script does, shown at the
+                top of the file and to the user.
+            overwrite: replace an existing draft of the same name (only for revising
+                your own draft).
+        """
+        folder = self._script_sink.folder()
+        if not folder:
+            return ("Error: no scripts folder is configured, so the script can't be saved. "
+                    "Give the user the script in your reply instead, and tell them that "
+                    'setting "scripts_dir" in the "gui" section of main.json lets you save '
+                    "scripts straight into the Scripts tab.")
+        result = sa.check_script(code, self._script_instrument())
+        if not result.ok:
+            return ("NOT SAVED: the script has errors. Fix them and call save_script again.\n"
+                    + json.dumps(result.as_dict(), indent=2))
+        import time
+        try:
+            path = sa.save_draft(folder, name, code, description, overwrite=overwrite,
+                                 when=time.strftime("%Y-%m-%d %H:%M"))
+        except FileExistsError as e:
+            return (f"NOT SAVED: a draft named {name!r} already exists ({e}). Pick another "
+                    "name, or pass overwrite=True if you are revising your own draft.")
+        except (ValueError, OSError) as e:
+            return f"NOT SAVED: {e}"
+        try:
+            self._script_sink.saved(path, description)
+        except Exception as e:                 # the file is saved either way
+            log.warning("[ScriptTools] script sink failed for %s: %s", path, e)
+        return json.dumps({"saved": path, "warnings": [w.as_dict() for w in result.warnings],
+                           "scan_calls": result.scans, "move_motor_calls": result.moves},
+                          indent=2)

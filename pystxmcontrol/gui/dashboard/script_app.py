@@ -659,11 +659,16 @@ class ScriptApp(QWidget):
         """The user's snippets folder (``<scripts_dir>/snippets``), or None."""
         return lib.snippets_dir(runtime_main_config())
 
+    def agent_drafts_folder(self):
+        """Where the task agent saves scripts (``<scripts_dir>/agent``), or None."""
+        return lib.agent_drafts_dir(runtime_main_config())
+
     def _watch(self):
-        """Watch the scripts and snippets folders (those that exist), touching the
-        watcher only when that set changes."""
+        """Watch the scripts, snippets and agent-drafts folders (those that exist),
+        touching the watcher only when that set changes."""
         want = sorted(os.path.normpath(f) for f in (self.scripts_folder(),
-                                                    self.snippets_folder())
+                                                    self.snippets_folder(),
+                                                    self.agent_drafts_folder())
                       if f and os.path.isdir(f))
         have = sorted(os.path.normpath(p) for p in self._watcher.directories())
         if have == want:
@@ -690,7 +695,9 @@ class ScriptApp(QWidget):
         folder = self.scripts_folder()
         self._watch()
         scripts = lib.list_scripts(folder)
-        listed = (folder, tuple(scripts), os.path.isdir(folder) if folder else False)
+        drafts = lib.list_scripts(self.agent_drafts_folder())
+        listed = (folder, tuple(scripts), tuple(drafts),
+                  os.path.isdir(folder) if folder else False)
         if listed == self._listed and not force:
             return
         self._listed = listed
@@ -717,6 +724,13 @@ class ScriptApp(QWidget):
             item.setFlags(Qt.NoItemFlags)
             item.setForeground(QColor(C["text_faint"]))
             self.scripts_list.addItem(item)
+        if drafts:
+            section("Agent drafts")
+            for path in drafts:
+                item = QListWidgetItem(os.path.basename(path))
+                item.setData(Qt.UserRole, ("script", path))
+                item.setToolTip(f"Written by the agent: review before running\n{path}")
+                self.scripts_list.addItem(item)
         section("Examples")
         for path in lib.list_templates():
             item = QListWidgetItem(os.path.basename(path))
@@ -739,6 +753,35 @@ class ScriptApp(QWidget):
                 if item.data(Qt.UserRole) == current_data:
                     self.scripts_list.setCurrentItem(item)
                     break
+
+    def _select_script(self, path):
+        for i in range(self.scripts_list.count()):
+            item = self.scripts_list.item(i)
+            data = item.data(Qt.UserRole)
+            if data and os.path.normpath(data[1]) == os.path.normpath(path):
+                self.scripts_list.setCurrentItem(item)
+                return True
+        return False
+
+    def show_agent_draft(self, path, description=""):
+        """Show a script the agent just saved: list and select it under Agent drafts,
+        and open it in the editor unless that would disturb the user (unsaved edits, or
+        a script running).  True if it was opened."""
+        self.refresh_scripts(force=True)
+        self._select_script(path)
+        name = os.path.basename(path)
+        reason = ("a script is running" if self.is_running()
+                  else "the editor has unsaved changes" if self.has_unsaved_changes()
+                  else None)
+        if reason is None and self.open_script(path):
+            note = f"— {description}" if description else ""
+            self._append(f"Agent draft opened: {name} {note}\n"
+                         "Review it before running.\n", "info")
+            return True
+        reason = reason or "it could not be read"
+        self._append(f"Agent saved {name} (Agent drafts). Not opened because {reason}: "
+                     "double-click it in the Scripts list.\n", "info")
+        return False
 
     def _open_list_item(self, item):
         data = item.data(Qt.UserRole) if item else None

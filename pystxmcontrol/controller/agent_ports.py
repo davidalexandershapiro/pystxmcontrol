@@ -1,7 +1,7 @@
 """The optional collaborators the agent tools use, and their headless stand-ins.
 
 Sibling of :mod:`instrument_client`, which names the one collaborator every tool needs
-(the control-server connection).  The three here are OPTIONAL: the GUI supplies them,
+(the control-server connection).  The ones here are OPTIONAL: the GUI supplies them,
 an out-of-process or scripted run does not.
 
 Before these existed each was a bare ``None`` that every tool had to guard, which made
@@ -11,6 +11,8 @@ those guards; :func:`frames_available` and :attr:`Approval.interactive` answer t
 that needs to TELL the operator why a tool cannot do its job — "no live frames in this
 session" is a different fact from "no scan has run yet", and the agent must not confuse
 them by suggesting a scan that would not help.
+
+The script sink takes the drafts the agent writes for the Scripts tab.
 
 The logbook is deliberately absent.  It stays GUI-only for now; when it grows a port it
 belongs here beside these.
@@ -182,3 +184,36 @@ class NullScanLifecycle:
 def lifecycle_or_null(on_scan_started) -> ScanLifecycle:
     """A :class:`ScanLifecycle` from an optional callback."""
     return NullScanLifecycle() if on_scan_started is None else on_scan_started
+
+
+# ---------------------------------------------------------------------------
+# Script drafts
+# ---------------------------------------------------------------------------
+
+@runtime_checkable
+class ScriptSink(Protocol):
+    """Where the scripts the agent writes for the user go.
+
+    ``folder()`` is the directory drafts are saved into, or None when there is none
+    (no scripts folder configured).  ``saved(path, description)`` is called after a
+    draft is written, on the agent's thread, so the host can show it.
+    """
+
+    def folder(self) -> str | None: ...
+    def saved(self, path: str, description: str) -> None: ...
+
+
+class NullScriptSink:
+    """No Scripts tab to hand drafts to (headless, or out of process: an MCP client
+    saves files with its own tools)."""
+
+    def folder(self) -> str | None:
+        return None
+
+    def saved(self, path: str, description: str) -> None:
+        pass
+
+
+def script_sink_or_null(sink) -> ScriptSink:
+    """A :class:`ScriptSink` from an optional host sink."""
+    return NullScriptSink() if sink is None else sink

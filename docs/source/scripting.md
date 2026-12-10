@@ -234,6 +234,19 @@ The **Examples** section holds scripts shipped with pystxmcontrol (an image scan
 rotation series and an XMCD pair). Opening one gives an untitled copy, so the original
 is never changed.
 
+## Scripts written by the agent
+
+Ask the dashboard's agent for a script (for example "write me a script for a tilt series
+from -60° to 60° in 5° steps at 708 eV") and it writes one for you. It checks the script
+against the instrument's configuration first: method names, scan fields, motor names
+and motor limits. It then saves the script to `<scripts_dir>/agent/`, where it appears
+in the Scripts drawer under **Agent drafts** and opens in the editor. If you have unsaved
+changes or a script is running, the draft is listed but not opened.
+
+The agent never runs scripts. Read the draft, change it if needed, and run it yourself.
+To keep a draft with your own scripts, use **Save As…**. Without `scripts_dir`
+configured, the agent gives you the script in its reply instead.
+
 ## Editing
 
 The editor header has **New**, **Open…**, **Save** and **Save As…**. A new script

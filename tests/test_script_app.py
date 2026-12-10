@@ -362,3 +362,41 @@ class TestUserSnippets:
         app = _app(qapp)
         assert not app.new_snippet_btn.isEnabled()
         assert self._group(app, "My snippets") == ["(set gui.scripts_dir in main.json)"]
+
+
+class TestAgentDrafts:
+
+    def _draft(self, folder, name="tilt.py", text="print('draft')\n"):
+        drafts = folder / "agent"
+        drafts.mkdir(exist_ok=True)
+        path = drafts / name
+        path.write_text(text)
+        return path
+
+    def _listed(self, app):
+        return [app.scripts_list.item(i).text() for i in range(app.scripts_list.count())]
+
+    def test_drafts_section_only_when_there_are_drafts(self, qapp, folder):
+        app = _app(qapp)
+        assert "AGENT DRAFTS" not in self._listed(app)
+        self._draft(folder)
+        app.refresh_scripts(force=True)
+        listed = self._listed(app)
+        assert listed.index("AGENT DRAFTS") < listed.index("tilt.py") < listed.index("EXAMPLES")
+
+    def test_new_draft_opens_in_a_clean_editor(self, qapp, folder):
+        app = _app(qapp)
+        path = self._draft(folder)
+        assert app.show_agent_draft(str(path), "A tilt series.")
+        assert app.editor.toPlainText() == "print('draft')\n"
+        assert app.scripts_list.currentItem().text() == "tilt.py"
+        assert "A tilt series." in app.output_text()
+
+    def test_unsaved_edits_are_not_replaced(self, qapp, folder):
+        app = _app(qapp)
+        app.editor.insertPlainText("my work in progress\n")
+        path = self._draft(folder)
+        assert not app.show_agent_draft(str(path))
+        assert "my work in progress" in app.editor.toPlainText()
+        assert "unsaved changes" in app.output_text()
+        assert app.scripts_list.currentItem().text() == "tilt.py"
