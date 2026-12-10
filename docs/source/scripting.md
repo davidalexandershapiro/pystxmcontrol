@@ -247,6 +247,12 @@ The agent never runs scripts. Read the draft, change it if needed, and run it yo
 To keep a draft with your own scripts, use **Save As…**. Without `scripts_dir`
 configured, the agent gives you the script in its reply instead.
 
+Claude Code, or any other client of the pystxmcontrol MCP server, follows the same
+steps with the same guide and checker (`get_scripting_guide`, `check_script`). It writes
+the file itself into `agent/` in the scripts folder; the Docker deployment starts it in
+the mounted scripts folder, so that is `./agent/`. Where it can't reach the folder, it
+gives you the script in its reply.
+
 ## Editing
 
 The editor header has **New**, **Open…**, **Save** and **Save As…**. A new script

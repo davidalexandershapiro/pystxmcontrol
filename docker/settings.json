@@ -17,7 +17,9 @@
       "mcp__pystxm__plot_motor_positions",
       "mcp__pystxm__connect_to_server",
       "mcp__pystxm__update_scan",
-      "mcp__pystxm__define_scan_from_file"
+      "mcp__pystxm__define_scan_from_file",
+      "mcp__pystxm__get_scripting_guide",
+      "mcp__pystxm__check_script"
     ],
     "deny": [
       "Bash(sudo *)",

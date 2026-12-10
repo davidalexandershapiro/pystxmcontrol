@@ -28,6 +28,7 @@ import ast
 import difflib
 import importlib.util
 import inspect
+import logging
 import os
 from dataclasses import dataclass, field
 
@@ -35,6 +36,8 @@ import numpy as np
 
 from pystxmcontrol.controller import scripter as scripter_module
 from pystxmcontrol.controller.scan_model import ScanModel
+
+log = logging.getLogger(__name__)
 
 #: Motors no script may move (mirrors the agent's safety rules).
 FORBIDDEN_MOTORS = {"OSA_Z": "Never move OSA_Z: it can cause a hardware failure."}
@@ -46,6 +49,10 @@ _SCRIPTER_ATTRS = {"MOTORS", "SCANS", "POSITIONS", "DAQS", "CONFIG", "scan",
 #: Modules whose functions are checked by name and signature when a script imports them.
 CHECKED_MODULES = ("pystxmcontrol.utils.rotation.imaging",
                    "pystxmcontrol.utils.rotation.orbit")
+
+#: Subfolder of the scripts folder that agent-written scripts go in (script_library's
+#: AGENT_SUBDIR; repeated so this module does not import the GUI package at load).
+_AGENT_SUBDIR = "agent"
 
 GUIDE_SECTIONS = ("overview", "scripter", "helpers", "snippets", "examples", "all")
 
@@ -111,7 +118,11 @@ def _entries(kind, instrument):
     if kind == "scripter":
         return lib.scripter_functions()
     if kind == "helpers":
-        return lib.rotation_imaging_functions() + lib.rotation_orbit_functions()
+        try:
+            return lib.rotation_imaging_functions() + lib.rotation_orbit_functions()
+        except ImportError as e:        # e.g. no scipy where the MCP server runs
+            log.warning("rotation helpers unavailable: %s", e)
+            return []
     if kind == "builtin_snippets":
         return lib.convenience_snippets()
     if kind == "user_snippets":
@@ -150,13 +161,16 @@ def _instrument_text(instrument):
     return "\n".join(lines) + "\n"
 
 
-def scripting_guide(instrument: Instrument | None = None, section: str = "overview") -> str:
+def scripting_guide(instrument: Instrument | None = None, section: str = "overview",
+                    can_save: bool = True) -> str:
     """The reference an agent writes scripts from.
 
     :param section: "overview" (rules, scripter signatures, scan fields, instrument
         and an index of the rest), "scripter" (full method docs), "helpers" (rotation
         imaging/orbit functions), "snippets" (the user's and built-in snippets, with
         code), "examples" (complete example scripts), or "all".
+    :param can_save: whether this surface has ``save_script``.  Without it the overview
+        says how to hand a script over instead (an MCP client writes the file itself).
     """
     instrument = instrument or Instrument()
     section = (section or "overview").strip().lower()
@@ -166,7 +180,7 @@ def scripting_guide(instrument: Instrument | None = None, section: str = "overvi
     wanted = GUIDE_SECTIONS[:-1] if section == "all" else (section,)
     parts = []
     if "overview" in wanted:
-        parts.append(_overview(instrument))
+        parts.append(_overview(instrument, can_save))
     if "scripter" in wanted:
         parts.append("SCRIPTER METHODS (full documentation)\n" + "\n\n".join(
             f"{e.signature}\n{_indent(e.doc)}" for e in _entries("scripter", instrument)))
@@ -183,7 +197,26 @@ def _indent(text, prefix="    "):
     return "\n".join(prefix + ln if ln.strip() else ln for ln in (text or "").split("\n"))
 
 
-def _overview(instrument):
+def _delivery(instrument):
+    where = (f"<scripts folder>/{_AGENT_SUBDIR}/ (on the instrument the scripts folder is "
+             f"{instrument.scripts_dir})" if instrument.scripts_dir
+             else f"<scripts folder>/{_AGENT_SUBDIR}/")
+    return f"""\
+HANDING THE SCRIPT TO THE USER (no save_script tool on this connection)
+* Check the script with check_script and fix every error first.
+* If you can write files and can reach the Scripts tab's folder, save the script as
+  {where}<short_name>.py. That folder may be your working directory (the Docker
+  deployment starts you in the mounted scripts folder): then write ./{_AGENT_SUBDIR}/<name>.py.
+  The dashboard lists it under "Agent drafts". Start the file with a docstring saying
+  what the script does and that the agent wrote it. Never overwrite the user's own
+  scripts outside {_AGENT_SUBDIR}/.
+* Otherwise give the user the complete checked script in a ```python block.
+* Say what the script does, roughly how long it takes, and any check_script warnings.
+  Never run the script yourself: the user reviews it and runs it from the Scripts tab.
+"""
+
+
+def _overview(instrument, can_save=True):
     from pystxmcontrol.gui.dashboard import script_library as lib
     scripter_lines = "\n".join(f"  {e.signature}\n      {_first_line(e.doc)}"
                                for e in _entries("scripter", instrument))
@@ -197,12 +230,14 @@ def _overview(instrument):
         "update_scan FIELDS (field: type = default)", _scan_fields(), "",
         _instrument_text(instrument),
         "MORE (call again with section=...)",
-        f"  helpers:  {len(helpers)} rotation imaging/orbit analysis functions: "
-        + ", ".join(e.title for e in helpers),
+        (f"  helpers:  {len(helpers)} rotation imaging/orbit analysis functions: "
+         + ", ".join(e.title for e in helpers)) if helpers else
+        "  helpers:  (rotation imaging/orbit helpers can't be loaded here: they need "
+        "scipy; scripts can still use them on the instrument)",
         f"  snippets: {len(snippets)} reusable code blocks, the user's own first: "
         + ", ".join(e.title for e in snippets),
         "  examples: complete scripts: " + ", ".join(examples),
-    ])
+    ] + ([] if can_save else ["", _delivery(instrument)]))
 
 
 def _helpers(instrument):
@@ -303,6 +338,7 @@ class _Checker(ast.NodeVisitor):
         self.scripter_ctor = {"scripter"}  # names the scripter class is bound to
         self.modules = {}                  # alias -> imported module (checked ones)
         self.numpy_names = set()
+        self.unloadable = set()            # checked modules that failed to import
         self.env = [{}]                    # scopes: name -> value or _Choices
         self.methods = {n: f for n, f in vars(scripter_module.scripter).items()
                         if not n.startswith("_") and inspect.isfunction(f)}
@@ -419,7 +455,9 @@ class _Checker(ast.NodeVisitor):
             if a.name == "numpy":
                 self.numpy_names.add(alias)
             if a.name in CHECKED_MODULES and a.asname:
-                self.modules[a.asname] = importlib.import_module(a.name)
+                m = self.load(node, a.name)
+                if m is not None:
+                    self.modules[a.asname] = m
 
     def visit_ImportFrom(self, node):
         mod = node.module or ""
@@ -441,13 +479,30 @@ class _Checker(ast.NodeVisitor):
                 elif a.name == "scripter":
                     self.scripter_ctor.add(alias)
             elif full in CHECKED_MODULES:
-                self.modules[alias] = importlib.import_module(full)
+                m = self.load(node, full)
+                if m is not None:
+                    self.modules[alias] = m
             elif mod in CHECKED_MODULES:
-                m = importlib.import_module(mod)
-                if not hasattr(m, a.name):
+                m = self.load(node, mod)
+                if m is None:
+                    self.check_name_in_module(node, mod, a.name)
+                elif not hasattr(m, a.name):
                     self.error(node, f"{mod} has no {a.name!r}." + _suggest(a.name, dir(m)))
             elif mod.split(".")[0] == "pystxmcontrol":
                 self.check_name_in_module(node, mod, a.name)
+
+    def load(self, node, name):
+        """Import checked module *name*, or None (with one warning) when it can't be
+        imported here, e.g. without scipy where the MCP server runs.  Calls into it
+        then go unchecked; the script may still run fine at the beamline."""
+        try:
+            return importlib.import_module(name)
+        except Exception as e:
+            if name not in self.unloadable:
+                self.unloadable.add(name)
+                self.warn(node, f"Calls into {name} are not checked: it can't be "
+                                f"imported where this check runs ({e}).")
+            return None
 
     def check_name_in_module(self, node, mod, name):
         """Error if pystxmcontrol module *mod* neither defines *name* nor has it as a

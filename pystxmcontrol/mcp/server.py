@@ -33,7 +33,27 @@ from pystxmcontrol.controller.tool_registry import register_mcp
 
 log = logging.getLogger(__name__)
 
-mcp = MCPServer("pystxmcontrol-mcp")
+# Sent to the client when it connects; Claude Code and other MCP clients show it to
+# the model, so it is the one place every client is sure to see the workflows below.
+INSTRUCTIONS = """\
+Controls a scanning transmission X-ray microscope (STXM). Call get_safety_instructions()
+before operating the instrument, and get_config() for its motors, scan types and detectors.
+
+Writing scripts for the user: when the user asks for a script, a macro, or a repeatable or
+unattended acquisition (tilt series, energy or polarization loops, overnight runs), write a
+Python script that uses the pystxmcontrol scripter, for the dashboard's Scripts tab:
+1. Call get_scripting_guide() and follow it. Its sections "snippets", "helpers" and "examples"
+   give the user's own snippets, the analysis helpers and complete example scripts.
+2. Write the script, then call check_script(code). Fix every error and check again until it
+   reports ok.
+3. Save the script in the "agent" subfolder of the Scripts tab's folder if you can write
+   there (get_scripting_guide says where; in the Docker deployment it is ./agent/ in your
+   working directory). Otherwise give the user the complete script in your reply.
+4. Tell the user what the script does and any warnings. Never run the script: the user
+   reviews it and runs it from the Scripts tab.
+"""
+
+mcp = MCPServer("pystxmcontrol-mcp", instructions=INSTRUCTIONS)
 
 READONLY = os.environ.get("PYSTXM_MCP_READONLY", "").strip().lower() in ("1", "true", "yes", "on")
 

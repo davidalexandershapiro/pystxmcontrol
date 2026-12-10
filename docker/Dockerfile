@@ -70,7 +70,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # ---- MCP runtime deps ONLY (verified set — none of the repo's GUI/hardware stack) ----
 # NOTE: pin mcp to 1.x — the 2.0 release removed mcp.server.fastmcp, which server.py imports.
-RUN pip install --no-cache-dir "mcp==1.26.0" pyzmq pydantic numpy matplotlib h5py
+# scipy: the rotation imaging/orbit helpers import it; get_scripting_guide documents them
+# and check_script checks calls into them.
+RUN pip install --no-cache-dir "mcp==1.26.0" pyzmq pydantic numpy scipy matplotlib h5py
 
 # ---- pystxm_core: currently a PRIVATE repo. A BuildKit secret carries a GitHub
 #      token into the build WITHOUT baking it into any image layer. Once the repo

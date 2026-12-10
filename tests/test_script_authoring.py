@@ -288,3 +288,39 @@ class TestSaveScriptTool:
     def test_no_scripts_folder(self):
         out = self.toolset(_Sink(None)).save_script("s", HEADER)
         assert out.startswith("Error: no scripts folder") and "scripts_dir" in out
+
+
+class TestOtherSurfaces:
+    """Where save_script is missing (MCP) or the helpers can't load (no scipy)."""
+
+    def test_guide_says_how_to_hand_over_without_save_script(self):
+        inst = sa.Instrument(motors=INST.motors, scripts_dir="/srv/stxm/scripts")
+        without = sa.scripting_guide(inst, can_save=False)
+        assert "HANDING THE SCRIPT TO THE USER" in without
+        assert "/srv/stxm/scripts" in without and "./agent/" in without
+        assert "HANDING" not in sa.scripting_guide(inst)
+
+    def test_toolset_without_a_sink_gets_the_handover_note(self, tmp_path):
+        from pystxmcontrol.agent_tools import ToolSet
+        assert "HANDING" in ToolSet(TestTools.Client()).get_scripting_guide()
+        with_sink = ToolSet(TestTools.Client(), script_sink=_Sink(str(tmp_path)))
+        assert "HANDING" not in with_sink.get_scripting_guide()
+
+    def test_helpers_missing(self, monkeypatch):
+        def no_scipy():
+            raise ImportError("No module named 'scipy'")
+        monkeypatch.setattr(lib, "rotation_imaging_functions", no_scipy)
+        assert "can't be loaded here" in sa.scripting_guide(INST)
+        assert "(none)" not in sa.scripting_guide(INST, "helpers")   # header only, no crash
+
+        real = sa.importlib.import_module
+
+        def fake_import(name, *a, **k):
+            if name.startswith("pystxmcontrol.utils.rotation."):
+                raise ImportError("No module named 'scipy'")
+            return real(name, *a, **k)
+        monkeypatch.setattr(sa.importlib, "import_module", fake_import)
+        result = check("from pystxmcontrol.utils.rotation import imaging\n"
+                       "od = imaging.od_imag(counts)\n")
+        assert result.ok
+        assert "not checked" in result.warnings[0].message

@@ -64,7 +64,8 @@ class ScriptTools:
                 where they fit), "examples" (complete example scripts), or "all".
         """
         try:
-            return sa.scripting_guide(self._script_instrument(), section)
+            return sa.scripting_guide(self._script_instrument(), section,
+                                      can_save="scripts" in self.capabilities())
         except ValueError as e:
             return f"Error: {e}"
 

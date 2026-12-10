@@ -188,6 +188,11 @@ class TestMcpServesTheSharedTools:
         # But there is no open logbook and no way to ask the operator out of process.
         assert not ({"add_to_logbook", "request_confirmation", "save_script"} & names)
 
+    def test_instructions_describe_the_script_workflow(self):
+        text = mcp_server.mcp.instructions
+        assert "get_scripting_guide" in text and "check_script" in text
+        assert "Never run the script" in text
+
     def test_update_scan_advertises_real_parameters(self):
         """FastMCP turns a **kwargs function into one bogus required string named
         'kwargs'; the registry's schema is used instead."""
