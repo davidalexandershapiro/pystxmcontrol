@@ -38,10 +38,35 @@ Example ``daq.json`` entry (deployed at <sys.prefix>/pystxmcontrol_cfg/daq.json)
 
 ``record`` must be true for the controller to load the driver at all; the keys
 below ``name`` are optional and default to the cosmic-spark schema.
+
+Stream watchdog
+---------------
+Frames here are diagnostic only (missed or duplicated frames are fine), but a
+scan must not run for hours after the cosmic-spark stream has died.  The
+receiver thread therefore tracks the time of the last *fresh* frame: a message
+whose raw bytes are identical to the previous one, or whose metadata frame
+index (``index_key``, if configured and present) has not changed, is treated as
+stale -- real CCD frames are never bit-identical because of read noise -- so a
+publisher that keeps re-sending a cached image looks the same as silence.
+
+``getPoint`` keeps returning the latest frame while the stream is fresh and
+returns ``None`` (and sets ``self.data = None``) once no fresh frame has
+arrived for the stall timeout.  The scan routines already treat ``None`` as a
+dropped frame and terminate cleanly after several consecutive drops.  The
+timeout is ``max(stall_timeout, 3 x longest configured dwell)`` seconds,
+measured from the later of the last fresh frame and the last
+``reset_watchdog()`` (called when a scan arms cosmic-spark), which gives each
+scan a start-up grace period.
+
+Optional watchdog keys in the daq.json entry::
+
+    "stall_timeout": 10.0,        # seconds (default 10)
+    "index_key": "frame_number"   # metadata key that advances per frame
 """
 
 import json
 import threading
+import time
 
 import numpy as np
 import zmq
@@ -64,6 +89,19 @@ class zmq_display(daq):
         self._framenum = 0
         self._stop = threading.Event()
         self._thread = None
+        # Watchdog state.  _latest is written only by the receiver thread;
+        # self.data is written only by getPoint (latest frame, or None when
+        # the stream is stalled), so the two never race on the same attribute.
+        self._latest = None
+        self._last_buf = None
+        self._last_index = None
+        self._last_fresh_time = None   # time.monotonic() of last fresh frame
+        self._watch_start = time.monotonic()
+        self._stale_count = 0
+        self._stalled = False
+        self._stall_timeout = 10.0
+        self._index_key = None
+        self._max_dwell_ms = 0.0
         # Overwritten by the controller with the daq.json entry, but keep a
         # sane default so the driver is usable standalone / in tests.
         self.meta = {"ndim": 2, "type": "image", "name": "FCCD",
@@ -82,6 +120,9 @@ class zmq_display(daq):
         self._dtype_key = cfg.get("dtype_key", "dtype")
         self._byteorder_key = cfg.get("byteorder_key", "byteorder")
         self._log_scale = bool(cfg.get("log_scale", False))
+        self._stall_timeout = float(cfg.get("stall_timeout", 10.0))
+        self._index_key = cfg.get("index_key")
+        self.reset_watchdog()
         if self.simulation:
             return
         self._stop.clear()
@@ -134,6 +175,19 @@ class zmq_display(daq):
             return
         try:
             md = json.loads(meta_bytes.decode())
+        except Exception as e:
+            print("[zmq_display] dropping frame with bad metadata on topic %r: %s" % (topic, e))
+            return
+        # Freshness check before decoding: a repeat of the previous message is
+        # not evidence that the stream is alive, and needs no re-display.
+        index = md.get(self._index_key) if self._index_key else None
+        if buf == self._last_buf or (index is not None and index == self._last_index):
+            self._stale_count += 1
+            return
+        self._last_buf = buf
+        self._last_index = index
+        self._last_fresh_time = time.monotonic()
+        try:
             dt = np.dtype(md[self._dtype_key])
             bo = md.get(self._byteorder_key)
             if bo in ("<", ">"):
@@ -151,8 +205,41 @@ class zmq_display(daq):
         # Single attribute store is atomic in CPython, so the GUI reader never
         # sees a torn array -- no lock needed for latest-frame-wins.
         self.display_data = img
-        self.data = img
+        self._latest = img
         self._framenum += 1
+
+    # -- watchdog --------------------------------------------------------------
+
+    def reset_watchdog(self):
+        """Start a fresh grace period (call when the frame source is armed)."""
+        self._watch_start = time.monotonic()
+
+    def effective_stall_timeout(self):
+        return max(self._stall_timeout, 3.0 * self._max_dwell_ms / 1000.0)
+
+    def stream_age(self):
+        """Seconds since the last fresh frame, or since the last watchdog
+        reset if that is more recent (the grace period)."""
+        ref = self._watch_start
+        if self._last_fresh_time is not None and self._last_fresh_time > ref:
+            ref = self._last_fresh_time
+        return time.monotonic() - ref
+
+    def stream_healthy(self):
+        return self.stream_age() < self.effective_stall_timeout()
+
+    def status(self):
+        age = None
+        if self._last_fresh_time is not None:
+            age = time.monotonic() - self._last_fresh_time
+        return {
+            "address": self.addr,
+            "fresh_frames": self._framenum,
+            "stale_frames": self._stale_count,
+            "seconds_since_fresh_frame": age,
+            "stall_timeout": self.effective_stall_timeout(),
+            "healthy": self.stream_healthy(),
+        }
 
     # -- daq interface (display-only: acquisition methods are no-ops) ----------
 
@@ -162,15 +249,42 @@ class zmq_display(daq):
             self.display_data = img
             self.data = img
             return img
-        # Non-blocking: hand back whatever the receiver thread last cached.
+        # Non-blocking: hand back whatever the receiver thread last cached,
+        # unless the stream has gone stale, in which case report a dropped
+        # frame (None) so the scan's drop handling can end the scan.
+        if self.stream_healthy():
+            if self._stalled:
+                self._stalled = False
+                print("[zmq_display] CCD stream from %s recovered." % self.addr)
+            if self._latest is None:
+                # Within the grace period but no frame has arrived yet: hand
+                # back a blank placeholder so start-up latency is not counted
+                # as dropped frames.  The data is diagnostic only.
+                self._latest = np.zeros(self.shape, dtype=np.float32)
+                if self.display_data is None:
+                    self.display_data = self._latest
+            self.data = self._latest
+        else:
+            if not self._stalled:
+                self._stalled = True
+                print("[zmq_display] CCD stream from %s stalled: no fresh frame "
+                      "for %.1f s (timeout %.1f s)."
+                      % (self.addr, self.stream_age(), self.effective_stall_timeout()))
+            self.data = None
         return self.data
 
     async def getLine(self, *args, **kwargs):
-        return self.data
+        return await self.getPoint()
 
-    def config(self, *args, **kwargs):
-        """No hardware to configure -- this driver only mirrors a stream."""
-        pass
+    def config(self, dwell=None, *args, **kwargs):
+        """No hardware to configure -- this driver only mirrors a stream.
+        Remember the longest dwell (ms) so the stall timeout can never be
+        shorter than a few exposures."""
+        try:
+            dwells = dwell if isinstance(dwell, (list, tuple)) else [dwell]
+            self._max_dwell_ms = max(float(d) for d in dwells if d is not None)
+        except (TypeError, ValueError):
+            pass
 
     def init(self):
         pass

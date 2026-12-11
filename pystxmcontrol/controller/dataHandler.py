@@ -554,6 +554,11 @@ class dataHandler:
         # config_file = '/global/software/ptycholive/ACME_Data_Cleaning_And_Assembly/src/acme_data_cleaning/config.json'
         # acme_config = json.loads(open(config_file).read())
         # metadata['preprocessor_config'] = acme_config
+        # Restart the CCD stream watchdog's grace period: the frame source
+        # (cosmic_spark) is being armed now, so the stall clock starts here.
+        ccd = self.daq.get("CCD") if isinstance(self.daq, dict) else None
+        if ccd is not None and hasattr(ccd, "reset_watchdog"):
+            ccd.reset_watchdog()
         self.zmq_publisher.send_scan_start_event(scan, metadata)
 
     def zmq_stop_event(self):
@@ -571,9 +576,6 @@ class dataHandler:
         """Ptychography frame: store CCD frame, compute point intensity, update stack."""
         # self.ptychodata.addFrame(scanInfo["rawData"]["CCD"]["data"],
         #                          scanInfo["ccd_frame_num"], mode=scanInfo["ccd_mode"])
-        if self.controller.main_config["ptychography"]["streaming"]:
-            scanInfo["ccd_frame"] = scanInfo["rawData"]["CCD"]["data"]
-            self.zmq_send({"event": "frame", "data": scanInfo})
         if scanInfo["ccd_mode"] == "exp":
             # Use the per-point intensity snapshotted at acquisition time (getPoint),
             # not the live detector attribute, so the value stays aligned with this

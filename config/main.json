@@ -39,8 +39,7 @@
     },
     "ptychography": {
         "position_jitter": 0.25,
-        "defocus": 15.0,
-        "streaming": false
+        "defocus": 15.0
     },
     "scan": {
         "pause_timeout_seconds": 120,
