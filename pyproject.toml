@@ -52,6 +52,7 @@ dependencies = [
     "anthropic",
     "openai",
     "pydantic>=2.0",
+    "mcp>=2,<3",
 ]
 
 [project.optional-dependencies]
@@ -67,11 +68,10 @@ docs = [
     "sphinx>=6.0",
     "sphinx-rtd-theme>=1.2",
 ]
-# The MCP server (pystxmcontrol.mcp). pystxm_core is a private git dependency
+# The MCP server's SDK (mcp) is now a core dependency; this empty extra keeps
+# `pip install .[mcp]` working. pystxm_core is a private git dependency
 # installed separately (see the pystxm-core install step), so it is not listed here.
-mcp = [
-    "mcp>=2,<3",
-]
+mcp = []
 
 [project.urls]
 Homepage = "https://github.com/davidalexandershapiro/pystxmcontrol"
