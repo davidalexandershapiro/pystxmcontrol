@@ -53,6 +53,7 @@ dependencies = [
     "openai",
     "pydantic>=2.0",
     "mcp>=2,<3",
+    "httpx",
 ]
 
 [project.optional-dependencies]

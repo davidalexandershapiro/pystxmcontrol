@@ -1,0 +1,7 @@
+[console_scripts]
+pystxmcontrol-mcp = pystxmcontrol.mcp:main
+stxmanalysis = pystxmcontrol.gui.dashboard.analysis_app:main
+stxmbrowser = pystxmcontrol.gui.dashboard.browser_app:main
+stxmcontrol = pystxmcontrol.gui.dashboard.main:main
+stxmscripts = pystxmcontrol.gui.dashboard.script_app:main
+stxmserver = pystxmcontrol.controller.server:main
