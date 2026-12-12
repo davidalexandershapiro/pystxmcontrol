@@ -1,5 +1,6 @@
 from pystxmcontrol.utils.writeNX import stxm
 from pystxmcontrol.utils.test_sample import test_sample
+from pystxmcontrol.utils import tomo_sample
 from pystxmcontrol.controller.zmq_publisher import ZMQPublisher
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time, os, datetime, threading
@@ -770,12 +771,19 @@ class dataHandler:
                 shutter = 1
             else:
                 shutter = 0
-            sample_type = self.controller.main_config.get("simulation", {}).get("sample_type", "star")
+            sim_config = self.controller.main_config.get("simulation", {})
+            sample_type = sim_config.get("sample_type", "star")
             energy = scanInfo.get("energy", 700.0)
-            scanInfo["rawData"]["default"]["data"] = shutter * test_sample(
-                row_index, column_index, y_size, x_size,
-                pixel_size, dwell, y_center, x_center,
-                sample_type=sample_type, energy=energy)
+            if sample_type == "tomo":
+                # A 3-D object on the rotation stage, imaged at the line's actual
+                # positions and the motors' current angle, CoarseY and focus.
+                scanInfo["rawData"]["default"]["data"] = shutter * tomo_sample.simulate_line(
+                    scanInfo, self.controller, sim_config.get("tomo"))
+            else:
+                scanInfo["rawData"]["default"]["data"] = shutter * test_sample(
+                    row_index, column_index, y_size, x_size,
+                    pixel_size, dwell, y_center, x_center,
+                    sample_type=sample_type, energy=energy)
 
         # If this scan measured the achieved positions (e.g. the USB-1808X ADC reading
         # the nPoint monitors alongside the counts), override line_positions from that

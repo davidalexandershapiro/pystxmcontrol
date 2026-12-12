@@ -297,6 +297,39 @@ from reference spectra in `utils/data/material_A.csv` and `material_B.csv`
 the same absolute positions, so the agent's `move_motor` + `start_scan` workflow
 produces spatially consistent results.
 
+### Tomography sample
+
+`"sample_type": "tomo"` (`utils/tomo_sample.py`) simulates one 3-D object on the
+non-eucentric rotation stage, for developing the orbit tracking: a 5 × 3 × 2 µm
+ellipsoid holding twenty ~200 nm iron particles (the same A/B spectra), projected
+exactly along the beam.  CoarseR turns the object, and its position follows the
+rigid-body geometry behind the orbit model.  The orbit radius is 200 µm, CoarseY rides
+on the rotation stage, and focus depends on where the object really is.  Defocus
+blurs the image according to the zone plate's NA.
+
+Realistic errors are on by default: the true angle is `0.885 × CoarseR + 0.15°`,
+CoarseY moves the sample 1.04 µm per µm (fitted GY ≈ 0.96), the axis is tilted,
+the bearing has 0.8 µm runout, and the sample drifts slowly.  The calibrated focus is
+also 2 µm off.  Any of these can be overridden:
+
+```json
+"simulation": {
+    "sample_type": "tomo",
+    "tomo": {"runout_um": 0, "drift_um_per_hour": [0, 0, 0], "orbit_radius_um": 150}
+}
+```
+
+The full list is `DEFAULTS` in `utils/tomo_sample.py`.  When the server first images
+the sample it prints the true orbit at −60/0/+60° and the orbit model's fit to it
+(GY, AY, AZ, AX, P, DY, DZ and the misfit the model cannot absorb).  Compare these
+with what the tracker and the orbit database find.  The truth is also available from
+`TomoSample.truth_orbit(angles)` and `truth_fit()`.  The zone-plate calibration in
+force at the first scan counts as correct, apart from the focus offset.  Later
+focus recalibrations therefore converge on the true focus, as on the instrument.
+
+Only STXM images and focus scans see the object.  Ptychography frames come from the
+camera simulator's replayed data, and point-by-point scans read the counter simulator.
+
 ---
 
 ## Adding a new tool
