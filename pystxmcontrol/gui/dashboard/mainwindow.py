@@ -810,7 +810,9 @@ class MainWindowDashboard(QMainWindow):
         for r, (name, c, rng, n, step) in enumerate(rows, start=1):
             g.addWidget(dw.label(name, role="mono"), r, 0)
             e_c = dw.field(c); e_rng = dw.field(rng)
-            e_n = dw.field(n); e_step = dw.field(step, derived=True)
+            e_n = dw.field(n); e_step = dw.field(step)
+            e_step.setToolTip("Typing a step keeps the centre, sets N pts to "
+                              "Range / Step and snaps Range to N pts × Step.")
             g.addWidget(e_c, r, 1)
             g.addWidget(e_rng, r, 2)
             g.addWidget(e_n, r, 3)
@@ -818,6 +820,8 @@ class MainWindowDashboard(QMainWindow):
             # Any edit re-derives Step and pushes the row into the active region.
             for e in (e_c, e_rng, e_n):
                 e.editingFinished.connect(self._on_spatial_edit)
+            e_step.editingFinished.connect(
+                lambda name=name: self._on_spatial_step_edit(name))
             self._spatial_fields[name] = {
                 "center": e_c, "range": e_rng, "npts": e_n, "step": e_step}
         g.setColumnStretch(0, 0)
@@ -3112,6 +3116,27 @@ class MainWindowDashboard(QMainWindow):
         self._refresh_spatial_image(fit=True)
         self._refresh_image_meta()
         self._refresh_scan_stats()
+
+    def _on_spatial_step_edit(self, name):
+        """Step was typed for one axis: keep Range near what it was, so
+        N pts = round(Range / Step), then snap Range to N pts × Step so the typed
+        step is exact (full-field convention: N points span N steps)."""
+        f = self._spatial_fields[name]
+        if not f['step'].isModified():
+            return  # focus left without an edit: don't snap Range to a rounded step
+        f['step'].setModified(False)
+        try:
+            step = abs(float(f['step'].text()))
+            rng = float(f['range'].text() or 0)
+        except ValueError:
+            step = 0.0
+        if step <= 0:
+            self._recompute_step(f['range'], f['npts'], f['step'])
+            return
+        n = max(1, int(round(rng / step)))
+        f['npts'].setText(str(n))
+        f['range'].setText(f"{n * step:.3f}")
+        self._on_spatial_edit()
 
     def _load_spatial_region(self, target):
         """Make ``target`` (an int index or 'spectrum') active and load it."""
