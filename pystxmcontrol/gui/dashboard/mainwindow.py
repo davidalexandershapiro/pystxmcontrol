@@ -811,8 +811,6 @@ class MainWindowDashboard(QMainWindow):
             g.addWidget(dw.label(name, role="mono"), r, 0)
             e_c = dw.field(c); e_rng = dw.field(rng)
             e_n = dw.field(n); e_step = dw.field(step)
-            e_step.setToolTip("Typing a step keeps the centre, sets N pts to "
-                              "Range / Step and snaps Range to N pts × Step.")
             g.addWidget(e_c, r, 1)
             g.addWidget(e_rng, r, 2)
             g.addWidget(e_n, r, 3)
@@ -820,8 +818,7 @@ class MainWindowDashboard(QMainWindow):
             # Any edit re-derives Step and pushes the row into the active region.
             for e in (e_c, e_rng, e_n):
                 e.editingFinished.connect(self._on_spatial_edit)
-            e_step.editingFinished.connect(
-                lambda name=name: self._on_spatial_step_edit(name))
+            self._bind_step_field(e_rng, e_n, e_step, self._on_spatial_edit)
             self._spatial_fields[name] = {
                 "center": e_c, "range": e_rng, "npts": e_n, "step": e_step}
         g.setColumnStretch(0, 0)
@@ -1163,9 +1160,10 @@ class MainWindowDashboard(QMainWindow):
         w, gv = dw.group_box("Focus Z", "ZonePlateZ · Focus, OSA Focus")
         self._focus_group = w
         grid, fz_edits = dw.grid4([("Center", "0.000", False), ("Range", "100.000", False),
-                               ("Points", "50", False), ("Step µm", "2.000", True)])
+                               ("Points", "50", False), ("Step µm", "2.000", False)])
         self._focus_fields = {"center": fz_edits[0], "range": fz_edits[1],
                               "points": fz_edits[2], "step": fz_edits[3]}
+        self._bind_step_field(fz_edits[1], fz_edits[2], fz_edits[3], self._on_focus_edit)
         for e in (fz_edits[1], fz_edits[2]):     # range / points re-derive step
             e.editingFinished.connect(self._on_focus_edit)
         fz_edits[0].editingFinished.connect(self._on_focus_edit)
@@ -1184,9 +1182,10 @@ class MainWindowDashboard(QMainWindow):
         w, gv = dw.group_box("Line", "Focus, Line Spectrum")
         self._line_group = w
         grid, ln_edits = dw.grid4([("Length µm", "10.000", False), ("Angle °", "0.0", False),
-                               ("Points", "50", False), ("Step µm", "0.200", True)])
+                               ("Points", "50", False), ("Step µm", "0.200", False)])
         self._line_fields = {"length": ln_edits[0], "angle": ln_edits[1],
                              "points": ln_edits[2], "step": ln_edits[3]}
+        self._bind_step_field(ln_edits[0], ln_edits[2], ln_edits[3], self._on_line_edit)
         for e in ln_edits[:3]:                   # length / angle / points
             e.editingFinished.connect(self._on_line_edit)
         gv.addLayout(grid)
@@ -1224,10 +1223,11 @@ class MainWindowDashboard(QMainWindow):
             grid, edits = dw.grid4([("Center", "0.000", False),
                                        ("Range", "10.000", False),
                                        ("Points", "50", False),
-                                       ("Step", "0.200", True)])
+                                       ("Step", "0.200", False)])
             bl.addLayout(grid)
             for e in edits[:3]:
                 e.editingFinished.connect(self._on_motor_edit)
+            self._bind_step_field(edits[1], edits[2], edits[3], self._on_motor_edit)
             gv.addWidget(block)
             self._motor_axis_widgets.append({
                 "block": block, "label": lbl, "combo": combo, "center": edits[0],
@@ -1245,10 +1245,14 @@ class MainWindowDashboard(QMainWindow):
         self._loop_motor_combo = combo
         grid, loop_edits = dw.grid4(
             [("Center", "-118.400", False), ("Range", "20.000", False),
-             ("Points", "11", False), ("Step", "2.000", True)])
+             ("Points", "11", False), ("Step", "2.000", False)])
         gv.addLayout(grid)
         self._loop_fields = {"center": loop_edits[0], "range": loop_edits[1],
                              "points": loop_edits[2], "step": loop_edits[3]}
+        for e in loop_edits[1:3]:                # range / points re-derive step
+            e.editingFinished.connect(self._on_loop_edit)
+        self._bind_step_field(loop_edits[1], loop_edits[2], loop_edits[3],
+                              self._on_loop_edit, endpoints=True)
         r = QHBoxLayout()
         cb = QCheckBox("Execute Loop Scan")
         r.addWidget(cb); r.addStretch(1)
@@ -3117,26 +3121,36 @@ class MainWindowDashboard(QMainWindow):
         self._refresh_image_meta()
         self._refresh_scan_stats()
 
-    def _on_spatial_step_edit(self, name):
-        """Step was typed for one axis: keep Range near what it was, so
-        N pts = round(Range / Step), then snap Range to N pts × Step so the typed
-        step is exact (full-field convention: N points span N steps)."""
-        f = self._spatial_fields[name]
-        if not f['step'].isModified():
-            return  # focus left without an edit: don't snap Range to a rounded step
-        f['step'].setModified(False)
-        try:
-            step = abs(float(f['step'].text()))
-            rng = float(f['range'].text() or 0)
-        except ValueError:
-            step = 0.0
-        if step <= 0:
-            self._recompute_step(f['range'], f['npts'], f['step'])
-            return
-        n = max(1, int(round(rng / step)))
-        f['npts'].setText(str(n))
-        f['range'].setText(f"{n * step:.3f}")
-        self._on_spatial_edit()
+    STEP_TOOLTIP = ("Typing a step keeps the centre, sets Points from Range / Step "
+                    "and snaps Range so the step is exact.")
+
+    def _bind_step_field(self, range_e, npts_e, step_e, on_edit, endpoints=False):
+        """Make a Center/Range/Points/Step row's Step field editable.
+
+        A typed step keeps Range near what it was: Points = round(Range / Step),
+        then Range snaps to fit that many steps so the typed step is exact.  Most
+        rows use the full-field convention (N points span N steps); a row whose
+        points sit on both ends (``endpoints=True``, the loop sequence) spans
+        N - 1.  ``on_edit`` then runs as for any other edit of the row: it
+        re-derives the Step text, which also restores it after a bad entry."""
+        step_e.setToolTip(self.STEP_TOOLTIP)
+
+        def typed():
+            if not step_e.isModified():
+                return  # focus left without an edit: don't snap Range to a rounded step
+            step_e.setModified(False)
+            try:
+                step = abs(float(step_e.text()))
+                rng = abs(float(range_e.text() or 0))
+            except ValueError:
+                step = 0.0
+            if step > 0:
+                gaps = max(1, int(round(rng / step)))
+                npts_e.setText(str(gaps + 1 if endpoints else gaps))
+                range_e.setText(f"{gaps * step:.3f}")
+            on_edit()
+
+        step_e.editingFinished.connect(typed)
 
     def _load_spatial_region(self, target):
         """Make ``target`` (an int index or 'spectrum') active and load it."""
@@ -4168,6 +4182,18 @@ class MainWindowDashboard(QMainWindow):
         if name:
             ax["center"].setText(f"{self._current_motor_pos(name):.3f}")
         self._on_motor_edit()
+
+    def _on_loop_edit(self):
+        """A loop Range/Points field changed: re-derive Step.  The loop visits
+        both ends of its range, so Step = Range / (Points - 1), the step
+        _compile_loop_scan sends."""
+        f = self._loop_fields
+        try:
+            rng = float(f["range"].text())
+            n = int(float(f["points"].text()))
+        except ValueError:
+            return
+        f["step"].setText(f"{abs(rng) / (n - 1):.3f}" if n > 1 else "0.000")
 
     def _on_motor_edit(self, *_):
         """A motor Range/Points field changed: re-derive Step and refresh stats."""
