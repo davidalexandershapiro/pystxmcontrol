@@ -39,6 +39,7 @@ import numpy as np
 from pystxmcontrol.controller.scans.base_scan import BaseScan
 from pystxmcontrol.controller.scans.scan_utils import set_scan_energy
 from pystxmcontrol.controller.scans.derived_ptychography_image import (
+    ccd_dwell_pad_ms,
     insertSTXMDetector,
     retractSTXMDetector,
     point_loop,
@@ -229,8 +230,9 @@ class SpiralPtychographyScan(BaseScan):
             print("[spiral_ptychography_image] Done retracting STXM diode")
 
         # DAQ configuration — same as derived_ptychography_image
+        pad = ccd_dwell_pad_ms(controller)
         controller.config_daqs(
-            dwell   = [dwell1 + 10.0, dwell2 + 10.0],
+            dwell   = [dwell1 + pad, dwell2 + pad],
             count   = 1,
             samples = 1,
             trigger = "BUS",

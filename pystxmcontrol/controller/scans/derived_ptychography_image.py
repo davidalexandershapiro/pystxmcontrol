@@ -11,6 +11,16 @@ SAMPLE_ANGLE = 0
 # have stalled and the scan terminates cleanly (saving whatever was acquired).
 MAX_CONSECUTIVE_DROPPED_FRAMES = 5
 
+# Default for main.json ptychography.ccd_dwell_pad_ms: time added to each dwell so
+# the CCD exposure always outlasts the shutter opening, with margin for jitter.
+DEFAULT_CCD_DWELL_PAD_MS = 10.0
+
+
+def ccd_dwell_pad_ms(controller):
+    """The CCD dwell padding in ms, from main.json ptychography.ccd_dwell_pad_ms."""
+    ptycho = controller.main_config.get("ptychography", {})
+    return float(ptycho.get("ccd_dwell_pad_ms", DEFAULT_CCD_DWELL_PAD_MS))
+
 # All dated notes were modifications made by Dayne and Damian
 
 async def insertSTXMDetector(controller):
@@ -38,6 +48,7 @@ async def point_loop(scan, scanInfo, positionList, dataHandler, controller, queu
     else:
         dwell1 = round(scanInfo["dwell"])
         dwell2 = 0
+    pad = ccd_dwell_pad_ms(controller)
     controller.daq["default"].setGateDwell(dwell1, 0)
     if shutter:
         controller.daq["default"].gate.mode = "auto"
@@ -103,14 +114,14 @@ async def point_loop(scan, scanInfo, positionList, dataHandler, controller, queu
             scanInfo['dwell'] = dwell2
             controller.daq["default"].setGateDwell(dwell2, 0)
             controller.daq["default"].autoGateOpen()
-            await asyncio.sleep((dwell2 + 10.) / 1000.)
+            await asyncio.sleep((dwell2 + pad) / 1000.)
             point_ok = await dataHandler.getPoint(scanInfo.copy(), defer=True)
             if point_ok:
                 scanInfo["ccd_frame_num"] = frame_num + 1
                 scanInfo['dwell'] = dwell1
                 controller.daq["default"].setGateDwell(dwell1, 0)
                 controller.daq["default"].autoGateOpen()
-                await asyncio.sleep((dwell1 + 10.) / 1000.)  ##shutter open dwell time
+                await asyncio.sleep((dwell1 + pad) / 1000.)  ##shutter open dwell time
                 point_ok = await dataHandler.getPoint(scanInfo.copy(), defer=True)
             if point_ok:
                 await dataHandler.commit_points()
@@ -121,7 +132,7 @@ async def point_loop(scan, scanInfo, positionList, dataHandler, controller, queu
             scanInfo["ccd_frame_num"] = frame_num
             controller.daq["default"].setGateDwell(dwell1, 0)
             controller.daq["default"].autoGateOpen() #this opens the shutter and sends the trigger
-            await asyncio.sleep((dwell1 + 10.) / 1000.)  ##shutter open dwell time
+            await asyncio.sleep((dwell1 + pad) / 1000.)  ##shutter open dwell time
             point_ok = await dataHandler.getPoint(scanInfo.copy(), defer=True)
             if point_ok:
                 await dataHandler.commit_points()
@@ -209,7 +220,8 @@ async def derived_ptychography_image(scan, dataHandler, controller, queue):
     numLineDAQPoints = numLineMotorPoints
     scanInfo['numMotorPoints'] = numLineMotorPoints * len(yPos) #total number of motor points configures the full data structrure
     scanInfo['numDAQPoints'] = scanInfo['numMotorPoints']
-    controller.config_daqs(dwell = [dwell1 + 10.,dwell2 + 10.], count = 1, samples = 1, trigger = "BUS", daq_list=scanInfo["daq_list"])
+    pad = ccd_dwell_pad_ms(controller)
+    controller.config_daqs(dwell = [dwell1 + pad, dwell2 + pad], count = 1, samples = 1, trigger = "BUS", daq_list=scanInfo["daq_list"])
 
     currentZonePlateZ = controller.motors['ZonePlateZ']['motor'].getPos()
 

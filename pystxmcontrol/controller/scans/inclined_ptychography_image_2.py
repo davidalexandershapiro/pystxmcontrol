@@ -1,4 +1,5 @@
 from pystxmcontrol.controller.scans.scan_utils import *
+from pystxmcontrol.controller.scans.derived_ptychography_image import ccd_dwell_pad_ms
 from pystxmcontrol.utils.writeNX import stxm
 import numpy as np
 import time, datetime
@@ -39,6 +40,7 @@ async def pointLoopSquareGrid(scan, scanInfo, positionList, dataHandler, control
     else:
         dwell1 = round(scanInfo["dwell"])
         dwell2 = 0
+    pad = ccd_dwell_pad_ms(controller)
     controller.daq["default"].setGateDwell(dwell1, 0)
     if shutter:
         controller.daq["default"].gate.mode = "auto"
@@ -103,7 +105,7 @@ async def pointLoopSquareGrid(scan, scanInfo, positionList, dataHandler, control
                 controller.daq["ccd"].init()
                 controller.daq["default"].setGateDwell(dwell2, 0)
                 controller.daq["default"].autoGateOpen()
-                await asyncio.sleep((dwell2 + 10.) / 1000.)
+                await asyncio.sleep((dwell2 + pad) / 1000.)
                 await dataHandler.getPoint(scanInfo.copy())
                 frame_num += 1
                 scanInfo["ccd_frame_num"] = frame_num
@@ -111,7 +113,7 @@ async def pointLoopSquareGrid(scan, scanInfo, positionList, dataHandler, control
                 controller.daq["ccd"].init()
                 controller.daq["default"].setGateDwell(dwell1, 0)
                 controller.daq["default"].autoGateOpen()
-                await asyncio.sleep((dwell1 + 10.) / 1000.)  ##shutter open dwell time
+                await asyncio.sleep((dwell1 + pad) / 1000.)  ##shutter open dwell time
                 if not await dataHandler.getPoint(scanInfo.copy()):
                     #queue.get(True)
                     # dataHandler.data.saveRegion(0)
@@ -124,7 +126,7 @@ async def pointLoopSquareGrid(scan, scanInfo, positionList, dataHandler, control
             else:
                 controller.daq["default"].setGateDwell(dwell1, 0)
                 controller.daq["default"].autoGateOpen() #this opens the shutter and sends the trigger
-                await asyncio.sleep((dwell1 + 10.) / 1000.)  ##shutter open dwell time
+                await asyncio.sleep((dwell1 + pad) / 1000.)  ##shutter open dwell time
                 #now get the data
                 if not await dataHandler.getPoint(scanInfo.copy()):
                     #queue.get(True)
@@ -204,7 +206,8 @@ async def inclined_ptychography_image(scan, dataHandler, controller, queue):
     numLineDAQPoints = numLineMotorPoints * scan["oversampling_factor"]
     scanInfo['numMotorPoints'] = numLineMotorPoints * len(yPos) #total number of motor points configures the full data structrure
     scanInfo['numDAQPoints'] = scanInfo['numMotorPoints'] * scan["oversampling_factor"]
-    controller.config_daqs(dwell = [dwell1 + 10.,dwell2 + 10.], count = 1, samples = 1, trigger = "BUS")
+    pad = ccd_dwell_pad_ms(controller)
+    controller.config_daqs(dwell = [dwell1 + pad, dwell2 + pad], count = 1, samples = 1, trigger = "BUS")
     # controller.daq["ccd"].start()
     # controller.daq["ccd"].config(dwell1 + 10., dwell2 + 10., scan["doubleExposure"])
 

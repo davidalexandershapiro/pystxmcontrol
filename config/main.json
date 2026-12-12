@@ -39,7 +39,8 @@
     },
     "ptychography": {
         "position_jitter": 0.25,
-        "defocus": 15.0
+        "defocus": 15.0,
+        "ccd_dwell_pad_ms": 10.0
     },
     "scan": {
         "pause_timeout_seconds": 120,
