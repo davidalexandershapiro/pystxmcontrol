@@ -350,24 +350,34 @@ class DetectorPanel(QWidget):
         # The idle stash is only written while idle, so during a scan it holds the
         # last pre-scan frame and must not shadow the live scan frames.
         if getattr(self.controller, "scanning", False):
-            sources = (allimg, mon)
+            sources = (("scan", allimg), ("idle", mon))
         else:
-            sources = (mon, allimg)
+            sources = (("idle", mon), ("scan", allimg))
         for key, p in self._det_pages.items():
             if p.get("type") != "image":
                 continue
-            frame = None
-            for src in sources:
+            frame = origin = None
+            for origin, src in sources:
                 frame = src.get(key)
                 if isinstance(frame, np.ndarray) and frame.ndim >= 2:
                     break
             if not (isinstance(frame, np.ndarray) and frame.ndim >= 2):
                 continue
             # Log-scale for display (diffraction has huge dynamic range), as the
-            # classic viewer does; autorange levels on the first real frame.
+            # classic viewer does.  Re-fit the view and the contrast levels when the
+            # frame's size or source changes: idle previews (raw, then cleaned) and
+            # scan frames (resampled) differ in both size and intensity, and levels
+            # or a view fitted to one hide the other.  Otherwise keep them, so the
+            # user's own contrast setting survives frame updates.
             disp = np.log1p(np.clip(frame.astype(float), 0, None))
-            p["img"].setImage(disp, autoLevels=not p["seeded"])
+            refit = (not p["seeded"] or p.get("shape") != disp.shape
+                     or p.get("origin") != origin)
+            p["img"].setImage(disp, autoLevels=refit)
+            if refit:
+                p["vb"].autoRange(padding=0)
             p["seeded"] = True
+            p["shape"] = disp.shape
+            p["origin"] = origin
             # Caption reflects the real frame: dimensions + total counts.
             h, w = frame.shape[:2]
             p["dims_lbl"].setText(f"{h}² · log" if h == w else f"{h}×{w} · log")
