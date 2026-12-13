@@ -195,7 +195,7 @@ class TestFunctionsDrawer:
                   and f.__module__ == orbit.__name__]
         entries = lib.rotation_orbit_functions()
         assert [e.title for e in entries] == (["import"] + public + [
-            "fit.predict", "fit.predict_sigma", "fit.summary"])
+            "fit.predict", "fit.predict_sigma", "fit.model_sigma", "fit.summary"])
         assert len({e.key for e in entries}) == len(entries)
         assert "asdict" not in public   # imported from dataclasses, not orbit's own
         for e in entries:

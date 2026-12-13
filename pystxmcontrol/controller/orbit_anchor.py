@@ -414,11 +414,13 @@ class AnchorSession:
     ``AnchorSession(S, sample="my sample", energy=708)`` with a ``scripter`` *S* finds
     the orbit-database sample with that label (the most recent one) or creates it;
     ``sample=<int>`` uses that id.  :meth:`measure` takes one anchor, starting from the
-    orbit predicted by the anchors so far once there are two.
+    orbit predicted by the anchors so far once there are two.  With ``create=False`` a
+    label that is not in the database is an error (for planning from anchors that
+    should already exist, such as a tilt series).
     """
 
     def __init__(self, scripter_or_client, sample, energy: float, GY: float | None = None,
-                 log_fn=print, instrument=None, db=None, **config):
+                 log_fn=print, instrument=None, db=None, create: bool = True, **config):
         """*instrument* and *db* replace the ones built from the client (for tests, or
         an ``OrbitDatabase`` opened directly)."""
         from pystxmcontrol.controller.instrument_client import ScripterClient
@@ -432,11 +434,11 @@ class AnchorSession:
         self.db = db or OrbitDatabaseClient(client)
         self.cfg = AnchorConfig(energy=energy, **config)
         self.log = log_fn
-        self.sample_id = self._sample(sample)
+        self.sample_id = self._sample(sample, create)
         self._GY = GY
         self.results: list[AnchorResult] = []
 
-    def _sample(self, sample) -> int:
+    def _sample(self, sample, create: bool = True) -> int:
         if isinstance(sample, int):
             if not self.db.get_sample(sample_id=sample):
                 raise ValueError(f"no orbit-database sample {sample}")
@@ -446,6 +448,8 @@ class AnchorSession:
             sid = max(int(s["id"]) for s in matches)
             self.log(f"orbit-database sample {sid} ({sample!r}), adding to its anchors")
             return sid
+        if not create:
+            raise ValueError(f"no orbit-database sample labelled {sample!r}")
         sid = int(self.db.create_sample(label=str(sample)))
         self.log(f"orbit-database sample {sid} ({sample!r}) created")
         return sid
@@ -495,9 +499,9 @@ class AnchorSession:
 
     def suggest_next(self, step: float = 10.0, limit: float = 80.0) -> float | None:
         """The next anchor angle: one *step* beyond the anchors taken so far, on the side
-        where the predicted ZonePlateZ is least certain (needs 3+ anchors for an
-        uncertainty; with fewer, the side with fewer anchors).  None once both sides
-        have reached ±*limit*."""
+        where the prediction is least certain (CoarseY and ZonePlateZ together; needs 3+
+        anchors for an uncertainty; with fewer, the side with fewer anchors).  None once
+        both sides have reached ±*limit*."""
         angles = sorted(a["angle"] for a in self.anchors())
         if not angles:
             return 0.0
@@ -507,8 +511,10 @@ class AnchorSession:
         if len(candidates) == 1:
             return candidates[0]
         plan = self.plan(candidates)
-        if plan is not None and np.all(np.isfinite(plan.sigma_z)):
-            return float(candidates[int(np.argmax(plan.sigma_z))])
+        if plan is not None:
+            sigma = np.hypot(plan.sigma_y, plan.sigma_z)
+            if np.all(np.isfinite(sigma)):
+                return float(candidates[int(np.argmax(sigma))])
         below = sum(a < 0 for a in angles)
         above = sum(a > 0 for a in angles)
         return candidates[0] if below <= above else candidates[1]
@@ -529,8 +535,10 @@ class AnchorSession:
             if pred is not None:
                 predicted = True
                 sigma_y = pred.pop("sigma_y")
-                pred.pop("sigma_z")
+                sigma_z = pred.pop("sigma_z")
                 start = pred
+                self.log(f"  predicted CoarseY {pred['coarse_y']:.2f} ± {sigma_y:.2f}, "
+                         f"ZonePlateZ {pred['zone_plate_z']:.2f} ± {sigma_z:.2f} µm")
                 if np.isfinite(sigma_y):
                     search_range = float(np.clip(6 * sigma_y + 10.0, self.cfg.search_range,
                                                  self.cfg.max_search_range))

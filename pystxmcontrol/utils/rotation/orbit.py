@@ -31,6 +31,9 @@ DEFAULT_GY = 0.96           # starting guess for the global fit
 # Below this many anchors, or this angular span, DY/DZ are not separable from AY/AZ/P.
 SMALL_TERMS_MIN_ANCHORS = 5
 SMALL_TERMS_MIN_SPAN_DEG = 40.0
+# How large DY/DZ are taken to be (1 sigma, µm) while they are held at zero, for the
+# prediction uncertainty: leaving them out biases predictions away from the anchors.
+SMALL_TERMS_PRIOR_UM = 5.0
 
 
 def basis(angle_deg, scale: float = DEFAULT_SCALE):
@@ -127,6 +130,8 @@ class OrbitFit:
     rms_x: float
     # Parameter covariance (AY, AZ, AX, P[, DY, DZ]); None when too few anchors to say.
     cov: np.ndarray | None = None
+    anchor_angles: tuple = ()
+    small_terms_prior: float = SMALL_TERMS_PRIOR_UM
 
     def predict(self, angles):
         """``(CoarseY, SampleX, ZonePlateZ)`` at *angles*."""
@@ -135,17 +140,50 @@ class OrbitFit:
     def predict_sigma(self, angles):
         """1-sigma prediction uncertainty ``(sigma_y, sigma_z)`` in µm at *angles*.
 
-        From the fit covariance, so it grows away from the anchors — the signal for where
-        the next anchor is worth taking.  NaN when there are too few anchors to estimate.
+        The fit covariance, so it grows away from the anchors — the signal for where the
+        next anchor is worth taking — plus, while DY/DZ are held at zero, the error that
+        leaving them out could cause (:meth:`model_sigma`).  NaN when there are too few
+        anchors to estimate the noise.
         """
         angles = np.asarray(angles, float)
         if self.cov is None:
             nan = np.full_like(angles, np.nan)
             return nan, nan.copy()
         jy, jz = _design_rows(angles, self.GY, self.scale, self.use_small_terms)
-        sy = np.sqrt(np.einsum("ij,jk,ik->i", jy, self.cov, jy))
-        sz = np.sqrt(np.einsum("ij,jk,ik->i", jz, self.cov, jz))
-        return sy, sz
+        sy2 = np.einsum("ij,jk,ik->i", jy, self.cov, jy)
+        sz2 = np.einsum("ij,jk,ik->i", jz, self.cov, jz)
+        my, mz = self.model_sigma(angles)
+        return np.sqrt(sy2 + my ** 2), np.sqrt(sz2 + mz ** 2)
+
+    def model_sigma(self, angles):
+        """1-sigma error ``(sigma_y, sigma_z)`` at *angles* from fitting without DY/DZ,
+        taking each to be *small_terms_prior* µm; zero once they are fit.
+
+        The part of each missing term the fitted columns cannot absorb at the anchors
+        shows up as a prediction error elsewhere: for DY it grows as tan(phi) away from
+        the anchors, which is what makes a fit from anchors near zero miss at large tilt.
+        """
+        angles = np.asarray(angles, float)
+        zero = np.zeros_like(angles)
+        if self.use_small_terms or not self.small_terms_prior or not len(self.anchor_angles):
+            return zero, zero.copy()
+        a = np.asarray(self.anchor_angles, float)
+        n = a.size
+        ay, az = _design_rows(a, self.GY, self.scale, False)
+        ax = np.zeros_like(ay)
+        ax[:, 2] = 1.0
+        pinv = np.linalg.pinv(np.vstack([ay, az, ax]))
+        jy, jz = _design_rows(angles, self.GY, self.scale, False)
+        sec_a, tan_a = basis(a, self.scale)
+        sec_t, tan_t = basis(angles, self.scale)
+        none = np.zeros(n)
+        vy, vz = zero.copy(), zero.copy()
+        # DY adds tan to Y; DZ adds sec to Z.  What the fit absorbs is pinv @ column.
+        for col_y, col_z, ty, tz in ((tan_a, none, tan_t, zero), (none, sec_a, zero, sec_t)):
+            c = pinv @ np.concatenate([col_y, col_z, none])
+            vy += (ty - jy @ c) ** 2
+            vz += (tz - jz @ c) ** 2
+        return self.small_terms_prior * np.sqrt(vy), self.small_terms_prior * np.sqrt(vz)
 
     def summary(self) -> dict:
         """The fit as a plain dict: parameters, GY, scale, anchor count and RMS residuals (µm)."""
@@ -201,6 +239,7 @@ def fit_from_anchors(angles, Y, X, Z, GY: float, use_small_terms: bool | None = 
         OrbitParams(*map(float, c), DY=0.0, DZ=0.0)
     return OrbitFit(params=params, GY=float(GY), scale=scale,
                     use_small_terms=bool(use_small_terms), n_anchors=n,
+                    anchor_angles=tuple(float(v) for v in angles),
                     rms_y=_rms(ry), rms_z=_rms(rz), rms_x=_rms(rx),
                     cov=_sandwich_cov(A, [(slice(0, n), ry, 3 if use_small_terms else 2),
                                           (slice(n, 2 * n), rz, 3 if use_small_terms else 2),

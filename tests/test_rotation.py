@@ -88,6 +88,29 @@ class TestOrbitFit:
         assert sy[0] < sy[1] < sy[2]
         assert sz[0] < sz[1] < sz[2]
 
+    def test_uncertainty_covers_the_small_terms_held_at_zero(self):
+        # Anchors near zero leave DY/DZ out; the prediction error that causes at large
+        # tilt must sit inside the stated uncertainty, and the allowance goes once
+        # DY/DZ are fit.
+        near = [-10.0, 0.0, 10.0]
+        Y, X, Z = self._measure(near)
+        fit = orbit.fit_from_anchors(near, Y, X, Z, GY=0.96)
+        assert not fit.use_small_terms
+        far = [-40.0, 40.0]
+        pY, _, pZ = fit.predict(far)
+        tY, _, tZ = orbit.predict(self.TRUE, far, 0.96)
+        sy, sz = fit.predict_sigma(far)
+        my, _ = fit.model_sigma(far)
+        assert np.all(my > 1.0)
+        assert np.all(np.abs(pY - tY) < 2 * sy)
+        assert np.all(np.abs(pZ - tZ) < 2 * sz)
+
+        wide = [-30.0, -15.0, 0.0, 15.0, 30.0]
+        Y, X, Z = self._measure(wide)
+        fit = orbit.fit_from_anchors(wide, Y, X, Z, GY=0.96)
+        assert fit.use_small_terms
+        assert np.all(fit.model_sigma(far)[0] == 0.0)
+
     def test_uncertainty_unknown_with_no_residual_freedom(self):
         angles = [0.0, 10.0]
         Y, X, Z = self._measure(angles)

@@ -231,3 +231,11 @@ def test_session_reuses_a_sample_by_label(sample, tmp_path):
     s = AnchorSession(None, "sim", energy=E, log_fn=quiet,
                       instrument=SimInstrument(sample), db=KeywordOnlyDB(db))
     assert s.sample_id == sid
+
+
+def test_session_without_create_refuses_an_unknown_label(sample, tmp_path):
+    db = OrbitDatabase(db_path=str(tmp_path / "orbits.db"))
+    with pytest.raises(ValueError, match="no orbit-database sample"):
+        AnchorSession(None, "missing", energy=E, log_fn=quiet, create=False,
+                      instrument=SimInstrument(sample), db=KeywordOnlyDB(db))
+    assert db.list_samples() == []

@@ -573,6 +573,7 @@ _ORBIT_RESULTS = {
 _ORBIT_FIT_RESULTS = {
     "predict": "Y, X, Z",
     "predict_sigma": "sigma_y, sigma_z",
+    "model_sigma": "model_y, model_z",
     "summary": "summary",
 }
 ORBIT_GROUP = "Rotation orbit"
