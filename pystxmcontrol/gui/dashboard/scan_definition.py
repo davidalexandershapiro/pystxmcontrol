@@ -95,6 +95,12 @@ class ScanDefinition:
     ``'spectrum'`` when the spatial fields are editing the display-only spectrum
     ROI.  That ROI selects which pixels the Profile spectrum averages; it is
     never scanned, so it is never emitted.
+
+    Energy is either the ``energy_regions`` list or, with ``single_energy`` set,
+    one point at ``live_energy`` (the Energy motor's current position, kept up to
+    date by the window) at ``single_dwell``.  The region list is left alone in
+    single mode, so switching back restores it.  Everything that reads the energy
+    axis goes through :meth:`effective_energy_regions`.
     """
 
     scan_regions: list = dc_field(default_factory=list)
@@ -103,6 +109,9 @@ class ScanDefinition:
     energy_regions: list = dc_field(default_factory=list)
     active_energy_region: int = 0
     focus_region: dict | None = None
+    single_energy: bool = False
+    single_dwell: float = 2.0
+    live_energy: float | None = None
 
     # ── spatial regions ─────────────────────────────────────────────────
     def active_region_dict(self):
@@ -156,10 +165,27 @@ class ScanDefinition:
         return first
 
     # ── energy regions ──────────────────────────────────────────────────
+    def single_energy_region(self):
+        """The one-point region single mode scans: the live energy, or, before
+        any Energy position has arrived, the first region's start."""
+        e = self.live_energy
+        if e is None:
+            e = self.energy_regions[0]['start'] if self.energy_regions else 700.0
+        e = float(e)
+        return {'start': e, 'stop': e, 'step': 0.0,
+                'dwell': float(self.single_dwell), 'n': 1}
+
+    def effective_energy_regions(self):
+        """The energy axis a scan would use: one point in single mode, otherwise
+        the region list."""
+        if self.single_energy:
+            return [self.single_energy_region()]
+        return list(self.energy_regions or [])
+
     def energy_span(self):
         """``(lo, hi, n)`` extent of the planned energy axis — the horizontal
         axis of the line-spectrum streak display."""
-        regs = self.energy_regions or []
+        regs = self.effective_energy_regions()
         if not regs:
             return 700.0, 730.0, 1
         lo = min(r['start'] for r in regs)
@@ -169,13 +195,14 @@ class ScanDefinition:
 
     def first_energy(self):
         """The first energy region, or a usable default when none is defined."""
-        return self.energy_regions[0] if self.energy_regions else \
+        regs = self.effective_energy_regions()
+        return regs[0] if regs else \
             {'start': 700.0, 'stop': 700.0, 'step': 0.0, 'dwell': 2.0, 'n': 1}
 
     def emit_energy_regions(self, sm):
         """Add the full multi-region energy axis to ``sm``."""
         total_n = 0
-        for i, r in enumerate(self.energy_regions):
+        for i, r in enumerate(self.effective_energy_regions()):
             total_n += r['n']
             sm.add_energy_region(f'EnergyRegion{i + 1}', {
                 'start': r['start'], 'stop': r['stop'], 'step': r['step'],
@@ -185,7 +212,8 @@ class ScanDefinition:
 
     def emit_single_energy(self, sm):
         """Collapse the energy axis to one point: the first region's start, at
-        that region's dwell.  Used by previews and by focus scans."""
+        that region's dwell (in single mode, the live energy at the single
+        dwell).  Used by previews and by focus scans."""
         e0 = self.first_energy()
         sm.add_energy_region('EnergyRegion1', {
             'start': e0['start'], 'stop': e0['start'], 'step': 0.0,
@@ -269,7 +297,7 @@ def flat_scan(scan_def, scan_type, scan_config=None, daq_list=None, **fields):
         "y_range": float(r.get("yRange", 0.0)),
         "y_points": max(1, int(r.get("yPoints", 1))),
     }
-    regs = scan_def.energy_regions or []
+    regs = scan_def.effective_energy_regions()
     if len(regs) > 1:
         out["energy_regions"] = [
             {"start": float(e["start"]), "stop": float(e["stop"]),

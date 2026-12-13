@@ -40,6 +40,9 @@ def set_spatial(win, xc=1.0, yc=-2.0, xr=10.0, yr=8.0, xn=40, yn=32):
 
 
 def set_energy(win, start=280.0, stop=290.0, step=0.5, dwell=2.0):
+    """Define the energy with the region fields, which Regions mode scans (the
+    dashboard starts in Single, which scans the Energy motor's position)."""
+    win._set_energy_mode(single=False)
     for key, val in (("start", start), ("stop", stop),
                      ("step", step), ("dwell", dwell)):
         win._energy_fields[key].setText(f"{val}")
@@ -318,3 +321,75 @@ def test_a_double_motor_scan_is_never_treated_as_an_energy_scan(dashboard):
     dashboard.scan_type.setCurrentText("Double Motor")
     dashboard._motor_axis_widgets[0]["combo"].setCurrentText("Energy")
     assert dashboard._motor_axis_is_energy("Double Motor") is False
+
+
+# ── Single / Regions energy mode ────────────────────────────────────────────
+
+def _energy(d):
+    regs = d["energy_regions"]
+    return [(r["start"], r["stop"], r["n_energies"], r["dwell"]) for r in regs.values()]
+
+
+def test_dashboard_starts_in_single_mode_at_the_motor_energy(dashboard):
+    dashboard.scan_type.setCurrentText("Image")
+    set_spatial(dashboard)
+    assert dashboard.scan_def.single_energy
+    dashboard._on_motor_position("Energy", 708.25)
+    dashboard._single_dwell_field.setText("3")
+    dashboard._sync_active_energy_region()
+    assert dashboard._single_energy_field.text() == "708.25"
+    d = compile_scan(dashboard)
+    assert _energy(d) == [(708.25, 708.25, 1, 3.0)]
+    assert d["single_energy"] is True
+
+
+def test_single_mode_follows_an_energy_move(dashboard):
+    dashboard.scan_type.setCurrentText("Image")
+    set_spatial(dashboard)
+    dashboard._on_motor_position("Energy", 700.0)
+    dashboard._on_motor_position("Energy", 855.5)
+    assert _energy(compile_scan(dashboard))[0][0] == 855.5
+
+
+def test_switching_back_to_regions_restores_them(dashboard):
+    dashboard.scan_type.setCurrentText("Image")
+    set_spatial(dashboard)
+    set_energy(dashboard)                        # Regions: 280-290 eV, 21 points
+    dashboard._add_energy_region()
+    set_energy(dashboard, start=700.0, stop=710.0, step=1.0, dwell=5.0)
+    dashboard._set_energy_mode(single=True)
+    dashboard._on_motor_position("Energy", 708.0)
+    assert len(_energy(compile_scan(dashboard))) == 1
+    dashboard._set_energy_mode(single=False)
+    assert [e[2] for e in _energy(compile_scan(dashboard))] == [21, 11]
+
+
+def test_line_spectrum_forces_regions_and_remembers_single(dashboard):
+    dashboard._set_energy_mode(single=True)
+    dashboard.scan_type.setCurrentText("Line Spectrum")
+    assert not dashboard.scan_def.single_energy
+    assert not dashboard._energy_mode_well.isEnabled()
+    assert not dashboard._regions_energy_box.isHidden()
+    assert dashboard._single_energy_box.isHidden()
+    dashboard.scan_type.setCurrentText("Image")
+    assert dashboard.scan_def.single_energy
+    assert dashboard._energy_mode_well.isEnabled()
+
+
+def test_loading_a_preset_switches_to_regions(dashboard):
+    dashboard._set_energy_mode(single=True)
+    ok = dashboard._apply_energy_regions_dict({
+        "EnergyRegion1": {"start": 700.0, "stop": 710.0, "step": 1.0,
+                          "dwell": 2.0, "n_energies": 11}})
+    assert ok
+    assert not dashboard.scan_def.single_energy
+    assert dashboard._energy_mode_btns[1].isChecked()
+
+
+def test_a_bad_single_dwell_is_put_back(dashboard):
+    dashboard._single_dwell_field.setText("2.5")
+    dashboard._sync_active_energy_region()
+    dashboard._single_dwell_field.setText("-1")
+    dashboard._sync_active_energy_region()
+    assert dashboard.scan_def.single_dwell == 2.5
+    assert dashboard._single_dwell_field.text() == "2.5"

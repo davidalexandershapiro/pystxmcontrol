@@ -11,7 +11,7 @@ but only pin it against change, whereas these say what it should be.
 import pytest
 
 from pystxmcontrol.gui.dashboard.scan_definition import (
-    ScanDefinition, energy_n, line_endpoints, motor_scan_region,
+    ScanDefinition, energy_n, flat_scan, line_endpoints, motor_scan_region,
     region_scan_dict, resolve_daq_list,
 )
 
@@ -365,3 +365,54 @@ class TestFlatScan:
         assert [r["dwell"] for r in d["energy_regions"]] == [1.0, 3.0]
         assert [r["n_energies"] for r in d["energy_regions"]] == [6, 20]
         assert ScanModel(**d).energy_points == 26
+
+
+# ── single-energy mode ──────────────────────────────────────────────────────
+
+def _single(live=712.5, dwell=4.0):
+    return ScanDefinition(
+        energy_regions=[energy_region(280.0, 290.0, n=21), energy_region(700.0, 710.0, n=11)],
+        single_energy=True, single_dwell=dwell, live_energy=live)
+
+
+def test_single_mode_scans_one_point_at_the_live_energy():
+    sm = FakeScanModel()
+    _single().emit_energy_regions(sm)
+    assert list(sm.energy_regions) == ['EnergyRegion1']
+    r = sm.energy_regions['EnergyRegion1']
+    assert (r['start'], r['stop'], r['n_energies'], r['dwell']) == (712.5, 712.5, 1, 4.0)
+    assert sm.values['single_energy'] is True
+
+
+def test_single_mode_leaves_the_region_list_alone():
+    d = _single()
+    d.emit_energy_regions(FakeScanModel())
+    assert [r['n'] for r in d.energy_regions] == [21, 11]
+    d.single_energy = False
+    assert d.energy_span() == (280.0, 710.0, 32)
+
+
+def test_single_mode_follows_the_live_energy():
+    d = _single()
+    d.live_energy = 850.0
+    assert d.first_energy()['start'] == 850.0
+    assert d.energy_span() == (850.0, 850.0, 1)
+
+
+def test_single_mode_before_any_position_uses_the_first_region():
+    assert _single(live=None).single_energy_region()['start'] == 280.0
+
+
+def test_single_mode_focus_and_preview_use_the_live_energy():
+    sm = FakeScanModel()
+    e0 = _single().emit_single_energy(sm)
+    assert (e0['start'], e0['dwell']) == (712.5, 4.0)
+
+
+def test_flat_scan_in_single_mode_is_one_energy():
+    d = _single()
+    d.scan_regions = [model_region()]
+    out = flat_scan(d, "Image")
+    assert (out['energy_start'], out['energy_stop'], out['energy_points'],
+            out['dwell']) == (712.5, 712.5, 1, 4.0)
+    assert 'energy_regions' not in out

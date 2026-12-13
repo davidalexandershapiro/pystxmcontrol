@@ -901,6 +901,48 @@ class MainWindowDashboard(QMainWindow):
         v = QVBoxLayout(page)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(10)
+
+        # Single | Regions.  Single scans one point at the Energy motor's current
+        # position (followed live, so changing energy from the motor panel is all
+        # it takes); Regions is the editable region list, kept intact while in
+        # Single so switching back restores it.
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(dw.label("MODE", role="fieldLabel"))
+        mode_row.addStretch(1)
+        self._energy_mode_well, self._energy_mode_btns = dw.segmented(
+            ["Single", "Regions"], 0)
+        self._energy_mode_well.group.idClicked.connect(
+            lambda i: self._set_energy_mode(single=(i == 0)))
+        mode_row.addWidget(self._energy_mode_well)
+        v.addLayout(mode_row)
+
+        single = QWidget()
+        sg = QGridLayout(single)
+        sg.setContentsMargins(0, 0, 0, 0)
+        sg.setHorizontalSpacing(6)
+        sg.addWidget(dw.label("Energy eV", role="microLabel"), 0, 0)
+        self._single_energy_field = dw.field("", derived=True)
+        self._single_energy_field.setToolTip(
+            "The Energy motor's current position. Change it from the motor panel.")
+        sg.addWidget(self._single_energy_field, 1, 0)
+        sg.addWidget(dw.label("Dwell ms", role="microLabel"), 0, 1)
+        self._single_dwell_field = dw.field(f"{self.scan_def.single_dwell:g}")
+        self._single_dwell_field.editingFinished.connect(
+            self._sync_active_energy_region)
+        sg.addWidget(self._single_dwell_field, 1, 1)
+        sg.setColumnStretch(0, 1)
+        sg.setColumnStretch(1, 1)
+        sg.addWidget(dw.label("Scans at the current energy; set it from the motor panel.",
+                              role="monoFaint"), 2, 0, 1, 2)
+        self._single_energy_box = single
+        v.addWidget(single)
+
+        regions = QWidget()
+        rv = QVBoxLayout(regions)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rv.setSpacing(10)
+        self._regions_energy_box = regions
+        v.addWidget(regions)
         g = QGridLayout()
         g.setHorizontalSpacing(6)
         specs = [("Start", "700.0", False), ("Stop", "730.0", False),
@@ -922,7 +964,7 @@ class MainWindowDashboard(QMainWindow):
         self._energy_fields['n'].editingFinished.connect(self._recompute_energy_step)
         self._energy_fields['dwell'].editingFinished.connect(
             self._sync_active_energy_region)
-        v.addLayout(g)
+        rv.addLayout(g)
 
         # Energy regions: a list of {start, stop, step, dwell, n}; the field row
         # above edits whichever region is active.  Seed with one region from the
@@ -954,7 +996,7 @@ class MainWindowDashboard(QMainWindow):
             if i < 3:
                 self._energy_axis.addStretch(1)
         wv.addLayout(self._energy_axis)
-        v.addWidget(well)
+        rv.addWidget(well)
 
         btns = QHBoxLayout()
         btns.setSpacing(7)
@@ -975,9 +1017,14 @@ class MainWindowDashboard(QMainWindow):
         save_preset_btn.clicked.connect(self._save_energy_preset)
         btns.addWidget(save_preset_btn)
         btns.addStretch(1)
-        v.addLayout(btns)
+        rv.addLayout(btns)
 
+        # Single mode is short: keep the controls at their natural height.
+        v.addStretch(1)
         self._refresh_energy_strip()
+        # Single by default; a rebuild (server reconnect) keeps the last choice.
+        self._set_energy_mode(single=getattr(self, "_energy_single_choice", True),
+                              refresh=False)
         return page
 
     def _zone_plate_page(self):
@@ -2811,7 +2858,8 @@ class MainWindowDashboard(QMainWindow):
             pass
         dwell_ms = energy_ev = None
         try:
-            dwell_ms = self._energy_regions[self._active_energy_region]["dwell"]
+            dwell_ms = (self.scan_def.single_dwell if self.scan_def.single_energy
+                        else self._energy_regions[self._active_energy_region]["dwell"])
         except Exception:
             pass
         energy_ev = self._motor_info.get("Energy", {}).get("last value")
@@ -3044,7 +3092,7 @@ class MainWindowDashboard(QMainWindow):
 
         # Energy regions.  Focus is always a single energy (compile forces it),
         # so use only the first region's dwell there.
-        eregs = list(getattr(self, "_energy_regions", None) or [])
+        eregs = self.scan_def.effective_energy_regions()
         if is_focus:
             d0 = eregs[0]["dwell"] if eregs else 2.0
             eff = [{"dwell": d0, "n": 1}]
@@ -3584,8 +3632,64 @@ class MainWindowDashboard(QMainWindow):
     def _select_energy_region(self, idx):
         self._load_energy_region(idx)
 
+    def _set_energy_mode(self, single, refresh=True):
+        """The user's Single/Regions choice.  Line Spectrum overrides it with
+        Regions while selected (it needs an energy axis) without forgetting it."""
+        self._energy_single_choice = bool(single)
+        self._apply_energy_mode(refresh=refresh)
+
+    def _apply_energy_mode(self, refresh=True):
+        """Show the Single or Regions controls and set the scan definition's mode."""
+        btns = getattr(self, '_energy_mode_btns', None)
+        if not btns:
+            return
+        forced = bool(getattr(self, '_ls_mode', False))
+        single = getattr(self, '_energy_single_choice', True) and not forced
+        self.scan_def.single_energy = single
+        btns[0 if single else 1].setChecked(True)
+        self._energy_mode_well.setEnabled(not forced)
+        self._energy_mode_well.setToolTip(
+            "Line Spectrum scans an energy axis, so it always uses Regions."
+            if forced else "")
+        self._single_energy_box.setVisible(single)
+        self._regions_energy_box.setVisible(not single)
+        self._update_single_energy()
+        if refresh:
+            self._refresh_image_meta()
+            self._refresh_scan_stats()
+
+    def _update_single_energy(self):
+        """Follow the Energy motor: the live energy Single mode scans at, and its
+        read-only display."""
+        live = getattr(self, '_motor_info', {}).get('Energy', {}).get('last value')
+        if live is not None:
+            try:
+                self.scan_def.live_energy = float(live)
+            except (TypeError, ValueError):
+                pass
+        fld = getattr(self, '_single_energy_field', None)
+        if fld is not None:
+            e = self.scan_def.live_energy
+            fld.setText("—" if e is None else f"{e:.2f}")
+
+    def _read_single_dwell(self):
+        """Write the Single dwell field into the scan definition (bad input keeps
+        the last good value and puts it back in the field)."""
+        fld = getattr(self, '_single_dwell_field', None)
+        if fld is None:
+            return
+        try:
+            dwell = float(fld.text())
+            if dwell <= 0:
+                raise ValueError
+            self.scan_def.single_dwell = dwell
+        except ValueError:
+            fld.setText(f"{self.scan_def.single_dwell:g}")
+
     def _sync_active_energy_region(self):
-        """Write the current field row back into the active region, then redraw."""
+        """Write the current field rows back into the energy model, then redraw."""
+        self._read_single_dwell()
+        self._update_single_energy()
         if not getattr(self, '_energy_regions', None):
             return
         self._energy_regions[self._active_energy_region] = self._read_energy_fields()
@@ -3691,7 +3795,8 @@ class MainWindowDashboard(QMainWindow):
         self._energy_regions = eregs
         self._active_energy_region = 0
         self._load_energy_region(0)
-        self._refresh_image_meta()
+        # Loading a preset is asking for those energies, so show and scan them.
+        self._set_energy_mode(single=False)
         return True
 
     def _load_energy_preset(self):
@@ -4247,6 +4352,7 @@ class MainWindowDashboard(QMainWindow):
         was_takeover = self._takes_over_image()
         self._focus_mode = focus
         self._ls_mode = ls
+        self._apply_energy_mode()
         self._motor_scan_mode = motor
         self._osa_focus_mode = osa_focus
         self._motor_axes = self._motor_axis_count(text) if motor else 0
@@ -4418,6 +4524,7 @@ class MainWindowDashboard(QMainWindow):
             wd["bar"].set_state(mi.frac(pos, wd["lo"], wd["hi"]), wd["bar"]._moving)
         if name == "Energy":
             self.energy_val.setText(f"{pos:.1f} eV")
+            self._update_single_energy()
             self._refresh_image_meta()
             self._refresh_zone_plate()
 
