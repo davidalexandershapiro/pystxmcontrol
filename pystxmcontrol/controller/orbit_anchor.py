@@ -103,6 +103,17 @@ class AnchorConfig:
                 "y_center": float(y), "y_range": 0.0, "y_points": int(z_steps),
                 "z_center": float(z), "z_range": float(z_range), "z_points": int(z_steps)}
 
+    def estimate_s(self, focus_measurements: int = 1, images: int = 4) -> float:
+        """Rough time for one anchor: the search image, the centring images and
+        *focus_measurements* focus measurements (one when the start is near focus; each
+        search step outward adds one)."""
+        from pystxmcontrol.utils.progress import scan_time_s
+        search = scan_time_s(self.image_scan(0, 0, self.search_range, self.search_points))
+        fine = scan_time_s(self.image_scan(0, 0, self.fine_range, self.fine_points))
+        focus = scan_time_s(self.focus_scan(0, 0, 0, self.focus_range, self.focus_steps))
+        return (search + (images - 1) * fine
+                + focus_measurements * len(self.focus_lines) * focus)
+
     def _common(self, dwell) -> dict:
         return {"daq_list": ["default"], **self.scan_fields,
                 "spiral": False, "autofocus": False, "dwell": float(dwell),

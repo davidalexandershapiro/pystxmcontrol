@@ -113,6 +113,16 @@ class TiltSeriesConfig:
     def to_dict(self) -> dict:
         return asdict(self)
 
+    def estimate_angle_s(self) -> float:
+        """Rough time for one angle: the coarse and fine images and the data scan(s);
+        motor moves and occasional recentring images not counted."""
+        from pystxmcontrol.utils.progress import scan_time_s
+        t = sum(scan_time_s({**self.stxm_scan, "x_points": n, "y_points": n})
+                for n in (self.coarse_points, self.fine_points))
+        if self.ptycho_scan is not None:
+            t += (2 if self.xmcd else 1) * scan_time_s(self.ptycho_scan)
+        return t
+
     @property
     def energy(self) -> float:
         """The single energy every scan of the series runs at."""
