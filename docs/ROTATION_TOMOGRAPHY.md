@@ -64,7 +64,8 @@ Design choices:
   interface (`send_message`, `get_status`, `getMotorPositions`, `motorInfo`,
   `scanConfig`). The headless scripter client, the GUI client and the agent client all
   provide that interface, so the same tracker can run under any of them.
-- **No `pystxm_core` dependency.** The tracker asks the server for image counts with the
+- **No `stxmkit_core` dependency on the client.** The tracker asks the server (which
+  reads files with `stxmkit_core`) for image counts with the
   existing `get_scan_data` command and computes OD locally with numpy. A client that
   can't see the server's data directory can still run a series.
 - **The database lives on the server**, next to the beamline-parameter database, and is

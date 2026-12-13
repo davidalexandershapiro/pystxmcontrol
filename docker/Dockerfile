@@ -9,8 +9,8 @@
 # API key (env), scripts folder (volume) — so the same image deploys anywhere.
 #
 # Build (from the repo root — build context must be the repo root).
-# pystxm-core is a PRIVATE repo, so a GitHub token is passed as a BuildKit secret
-# (never baked into an image layer — see the pystxm_core stage below):
+# stxmkit-core may be a PRIVATE repo, so a GitHub token is passed as a BuildKit secret
+# (never baked into an image layer — see the stxmkit_core stage below):
 #   export GITHUB_TOKEN=$(gh auth token)   # or a PAT with repo scope
 #   DOCKER_BUILDKIT=1 docker build --secret id=gh_token,env=GITHUB_TOKEN \
 #     -f docker/Dockerfile -t stxm-mcp:latest .
@@ -75,7 +75,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # and check_script checks calls into them.
 RUN pip install --no-cache-dir "mcp>=2,<3" pyzmq pydantic numpy scipy matplotlib h5py
 
-# ---- pystxm_core: currently a PRIVATE repo. A BuildKit secret carries a GitHub
+# ---- stxmkit_core (replaced pystxm_core): may be a PRIVATE repo. A BuildKit secret carries a GitHub
 #      token into the build WITHOUT baking it into any image layer. Once the repo
 #      is public on PyPI, drop the secret and replace this with the plain PyPI name.
 #
@@ -83,10 +83,10 @@ RUN pip install --no-cache-dir "mcp>=2,<3" pyzmq pydantic numpy scipy matplotlib
 #        export GITHUB_TOKEN=$(gh auth token)   # or a PAT with repo scope
 #        DOCKER_BUILDKIT=1 docker build --secret id=gh_token,env=GITHUB_TOKEN \
 #          -f docker/Dockerfile -t dashapiro76/pystxmcontrol-mcp .
-ARG PYSTXM_CORE_REF="david/refactor"
+ARG STXMKIT_CORE_REF="main"
 RUN --mount=type=secret,id=gh_token \
     pip install --no-cache-dir \
-    "git+https://$(cat /run/secrets/gh_token)@github.com/als-computing/pystxm-core.git@${PYSTXM_CORE_REF}"
+    "git+https://$(cat /run/secrets/gh_token)@github.com/als-computing/stxmkit-core.git@${STXMKIT_CORE_REF}"
 
 # ---- MCP server code on PYTHONPATH (NO `pip install .` → skips the monolithic
 #      GUI/hardware dependency set that fails headless). Only the mcp/controller

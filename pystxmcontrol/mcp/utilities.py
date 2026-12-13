@@ -8,36 +8,63 @@ from datetime import datetime, timedelta
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
-from pystxm_core.io.stxm_reader import read_stxm_stack
+from stxmkit_core.io.stxm_reader import read_stxm_stack
 from pystxmcontrol.controller.scan_conversion import convert_scan as _convert_scan
+
+def _file_fields(stxm_file: str, entry_name: str | None) -> tuple:
+    """``(x_motor, y_motor, comment)`` straight from the file: stxmkit_core's reader does
+    not put these in its metadata.  Missing fields come back as defaults."""
+    import h5py
+
+    def text(group, path, default):
+        try:
+            value = group[path][()]
+            value = value[0] if np.ndim(value) else value
+            return value.decode() if isinstance(value, bytes) else str(value)
+        except (KeyError, IndexError, TypeError, ValueError):
+            return default
+
+    try:
+        with h5py.File(stxm_file, "r") as f:
+            entry = f[entry_name or "entry0"]
+            return (text(entry, "default/motor_name_x", "SampleX"),
+                    text(entry, "default/motor_name_y", "SampleY"),
+                    text(entry, "sample/comment", ""))
+    except (OSError, KeyError):
+        return "SampleX", "SampleY", ""
+
 
 def scan_from_stxm(stxm_file: str) -> dict:
     stack = read_stxm_stack(stxm_file)
-    scan = {"proposal": stack.metadata["title"], 
-            "experimenters":stack.metadata["experimenters"], 
-            "scan_type": stack.metadata["scan_type"],
-            "x_motor": stack.metadata["x_motor"],
-            "y_motor": stack.metadata["y_motor"],
+    meta = stack.metadata
+    x_motor, y_motor, comment = _file_fields(stxm_file, meta.get("entry_name"))
+    xpos = [float(x) for x in meta["xpos"]]
+    ypos = [float(y) for y in meta["ypos"]]
+    scan = {"proposal": meta["title"],
+            "experimenters": meta["experimenters"],
+            "scan_type": meta["scan_type"],
+            "x_motor": x_motor,
+            "y_motor": y_motor,
             "z_motor": None,
-            "nx_file_version":stack.metadata["version"],
-            "x_center": sum(stack.metadata["x_positions"])/len(stack.metadata["x_positions"]),
-            "y_center": sum(stack.metadata["y_positions"])/len(stack.metadata["y_positions"]),
-            "x_range": max(stack.metadata["x_positions"])-min(stack.metadata["x_positions"]),
-            "y_range": max(stack.metadata["y_positions"])-min(stack.metadata["y_positions"]),
-            "x_points": len(stack.metadata["x_positions"]),
-            "y_points": len(stack.metadata["y_positions"]),
+            "nx_file_version": meta["version"],
+            "x_center": sum(xpos) / len(xpos),
+            "y_center": sum(ypos) / len(ypos),
+            "x_range": max(xpos) - min(xpos),
+            "y_range": max(ypos) - min(ypos),
+            "x_points": len(xpos),
+            "y_points": len(ypos),
             "z_center": 0,
             "z_range": 0,
             "z_points": 1,
-            "energy_list": stack.energies.tolist(),
-            "dwell": stack.images[0].dwell,
+            "energy_list": [float(e) for e in stack.coords["energy"]],
+            "dwell": float(stack.coords["count_time"][0]),
             "defocus": False,
             "double_exposure": False,
             "spiral": False,
             "autofocus": True,
             "daq_list": stack.metadata["detectors"],
-            "comment": stack.metadata["comment"],
-            "sample_description": stack.metadata["sample_description"],
+            "comment": comment,
+            "sample_description": meta["sample_description"],
             "loop_scan": False,
             "retract": True}
     return scan

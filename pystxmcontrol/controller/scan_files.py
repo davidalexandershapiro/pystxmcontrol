@@ -75,7 +75,7 @@ def list_scans(data_dir: str, limit: int = 20) -> list[dict]:
     available; a file that cannot be read is skipped rather than failing the listing,
     since one corrupt scan should not hide the rest.
     """
-    from pystxm_core.io.stxm_reader import read_stxm_stack
+    from stxmkit_core.io.stxm_reader import read_stxm_stack
 
     out = []
     for path, mtime in _iter_scan_files(data_dir)[:max(1, int(limit))]:
@@ -84,7 +84,7 @@ def list_scans(data_dir: str, limit: int = 20) -> list[dict]:
             stack = read_stxm_stack(path)
             record.update({
                 "scan_type": stack.metadata.get("scan_type", ""),
-                "energies": [float(e) for e in stack.energies],
+                "energies": stack_energies(stack),
                 "detectors": list(stack.metadata.get("detectors") or ["default"]),
                 "shape": [int(n) for n in stack.shape],
             })
@@ -93,6 +93,21 @@ def list_scans(data_dir: str, limit: int = 20) -> list[dict]:
                            "unreadable": str(e)})
         out.append(record)
     return out
+
+
+def stack_energies(stack) -> list[float]:
+    """The energy of each frame of a stxmkit_core ``Stack`` (its ``energy`` coordinate)."""
+    return [float(e) for e in stack.coords.get("energy", [])]
+
+
+def _positions(metadata: dict, axis: str):
+    """A scan's requested positions along *axis* ('x' or 'y'): stxmkit_core calls them
+    ``xpos``/``ypos``; pystxm_core called them ``x_positions``/``y_positions``."""
+    for key in (f"{axis}pos", f"{axis}_positions"):
+        values = metadata.get(key)
+        if values is not None:
+            return values
+    return []
 
 
 def read_scan(path: str, frames=None, detector: str = "default",
@@ -110,14 +125,14 @@ def read_scan(path: str, frames=None, detector: str = "default",
     *region* picks one scan region out of a multi-region file; the returned record holds
     that one, so a caller indexes it as region 0.
     """
-    from pystxm_core.io.stxm_reader import read_stxm_stack
+    from stxmkit_core.io.stxm_reader import read_stxm_stack
 
     if not os.path.isfile(path):
         return None
     stack = read_stxm_stack(path, region=int(region), detector=detector)
     # as_array is a METHOD on Stack, unlike the shape/nenergies properties beside it.
     array = stack.as_array()
-    energies = [float(e) for e in stack.energies]
+    energies = stack_energies(stack)
 
     indices = _frame_indices(frames, len(energies))
     if indices is not None:
@@ -131,10 +146,10 @@ def read_scan(path: str, frames=None, detector: str = "default",
         "region": int(region),
         "scan_type": metadata.get("scan_type", ""),
         "energies": energies,
-        "x_positions": [float(x) for x in (metadata.get("x_positions") or [])],
-        "y_positions": [float(y) for y in (metadata.get("y_positions") or [])],
+        "x_positions": [float(x) for x in _positions(metadata, "x")],
+        "y_positions": [float(y) for y in _positions(metadata, "y")],
         "images": {detector: array},
-        "n_frames_total": int(stack.nenergies),
+        "n_frames_total": int(stack.nimages),
         "timestamp": os.path.getmtime(path),
     }
 

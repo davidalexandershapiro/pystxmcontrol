@@ -70,8 +70,9 @@ docs = [
     "sphinx-rtd-theme>=1.2",
 ]
 # The MCP server's SDK (mcp) is now a core dependency; this empty extra keeps
-# `pip install .[mcp]` working. pystxm_core is a private git dependency
-# installed separately (see the pystxm-core install step), so it is not listed here.
+# `pip install .[mcp]` working. stxmkit_core (the scan-file reader, which replaced
+# pystxm_core) is a git dependency installed separately (see the stxmkit-core
+# install step in docker/Dockerfile), so it is not listed here.
 mcp = []
 
 [project.urls]

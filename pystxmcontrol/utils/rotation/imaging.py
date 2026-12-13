@@ -2,7 +2,7 @@
 
 Ported from the beamline's ``cosmic_rotation`` scripts.  Everything works on plain 2-D
 numpy arrays — the caller gets counts from the server (``get_scan_data``) — so there is
-no file reader here and no pystxm_core dependency.
+no file reader here and no stxmkit_core dependency.
 
 Shift convention throughout: a positive ``(dy, dx)`` means the feature sits at larger
 row/column index than the reference (or the image centre), in µm when pixel sizes are

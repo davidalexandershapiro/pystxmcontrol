@@ -11,8 +11,10 @@ import pystxmcontrol.mcp.utilities as stxm_utils
 class TestScanFromStxm:
     """Test scan_from_stxm function"""
 
+    @patch('pystxmcontrol.mcp.utilities._file_fields',
+           return_value=("SampleX", "SampleY", "Test scan"))
     @patch('pystxmcontrol.mcp.utilities.read_stxm_stack')
-    def test_scan_from_stxm_success(self, mock_read_stack):
+    def test_scan_from_stxm_success(self, mock_read_stack, _fields):
         """Test successful scan extraction from STXM file"""
         # Mock stack object
         mock_stack = Mock()
@@ -21,19 +23,15 @@ class TestScanFromStxm:
             "experimenters": "Smith",
             "version": 3.0,
             "scan_type": "Image",
-            "x_motor": "SampleX",
-            "y_motor": "SampleY",
-            "x_positions": [0, 1, 2, 3, 4],
-            "y_positions": [0, 1, 2, 3, 4],
+            "xpos": np.array([0, 1, 2, 3, 4]),
+            "ypos": np.array([0, 1, 2, 3, 4]),
             "detectors": ["default"],
-            "comment": "Test scan",
-            "sample_description": "Test sample"
+            "sample_description": "Test sample",
+            "entry_name": "entry0",
         }
-        mock_stack.energies = np.array([700, 705, 710])
-
-        mock_image = Mock()
-        mock_image.dwell = 0.5
-        mock_stack.images = [mock_image]
+        # stxmkit_core: energies and dwell are per-image coordinates.
+        mock_stack.coords = {"energy": np.array([700, 705, 710]),
+                             "count_time": np.array([0.5, 0.5, 0.5])}
 
         mock_read_stack.return_value = mock_stack
 
@@ -50,6 +48,7 @@ class TestScanFromStxm:
         assert result["y_points"] == 5
         assert result["energy_list"] == [700, 705, 710]
         assert result["dwell"] == 0.5
+        assert (result["x_motor"], result["comment"]) == ("SampleX", "Test scan")
         assert result["autofocus"] is True
         assert result["spiral"] is False
 
