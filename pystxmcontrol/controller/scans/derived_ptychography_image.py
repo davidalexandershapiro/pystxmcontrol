@@ -324,7 +324,7 @@ async def derived_ptychography_image(scan, dataHandler, controller, queue):
             ##add ptychography metadata to main scanInfo for sending to Abe's processes
             # scanInfo["ptychoMeta"] = scanMeta # ABE - I remove this, and only send it with the start event
             # I also moved the start event to here, so that we can have the full scan metadata dictionary to send
-            dataHandler.zmq_start_event(scan, metadata=scanMeta)
+            await dataHandler.zmq_start_event(scan, metadata=scanMeta)
 
             scanInfo["scanRegion"] = scanRegion
             xp_dark = np.linspace(xp.min(), xp.max(), 5)

@@ -549,8 +549,9 @@ class dataHandler:
         #return point
         return ((frame > threshold) * frame).sum()
 
-    def zmq_start_event(self, scan, metadata=None):
-        """Send scan start event via ZMQ publisher"""
+    async def zmq_start_event(self, scan, metadata=None):
+        """Send scan start event via ZMQ publisher, then wait for the CCD
+        processor to arm. Must be awaited."""
         #load the ACME config
         # config_file = '/global/software/ptycholive/ACME_Data_Cleaning_And_Assembly/src/acme_data_cleaning/config.json'
         # acme_config = json.loads(open(config_file).read())
@@ -561,8 +562,11 @@ class dataHandler:
         if ccd is not None and hasattr(ccd, "reset_watchdog"):
             ccd.reset_watchdog()
         self.zmq_publisher.send_scan_start_event(scan, metadata)
-        #it takes some time for the ccd processor to arm for acquisition, so put in a sleep
-        time.sleep(1)
+        # cosmic-spark discards anything that arrives while it arms, which
+        # takes up to ~250 ms (its 50 ms worker poll + 200 ms recv_timeout_ms);
+        # the first dark frame must not be triggered before then. Awaited, not
+        # time.sleep, so the event loop (data handler, aborts) keeps running.
+        await asyncio.sleep(1)
 
     def zmq_stop_event(self):
         """Send scan stop event via ZMQ publisher"""

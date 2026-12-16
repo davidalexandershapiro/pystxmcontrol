@@ -426,8 +426,7 @@ class SpiralPtychographyScan(BaseScan):
                 scan_copy = {k: v for k, v in scan.items() if k != "synch_event"}
                 scanMeta["scan"] = scan_copy
 
-                dataHandler.zmq_start_event(scan, metadata=scanMeta)
-                await asyncio.sleep(0.1)
+                await dataHandler.zmq_start_event(scan, metadata=scanMeta)
 
                 scanInfo["scanRegion"] = scanRegion
 
