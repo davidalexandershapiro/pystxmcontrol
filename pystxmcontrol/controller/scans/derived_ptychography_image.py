@@ -326,7 +326,6 @@ async def derived_ptychography_image(scan, dataHandler, controller, queue):
             # I also moved the start event to here, so that we can have the full scan metadata dictionary to send
             dataHandler.zmq_start_event(scan, metadata=scanMeta)
 
-            await asyncio.sleep(0.1)
             scanInfo["scanRegion"] = scanRegion
             xp_dark = np.linspace(xp.min(), xp.max(), 5)
             yp_dark = np.linspace(yp.min(), yp.max(), 5)
