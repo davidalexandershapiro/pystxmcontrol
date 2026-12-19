@@ -45,6 +45,7 @@ from pystxmcontrol.gui.dashboard.detector_panel import DetectorPanel
 from pystxmcontrol.gui.dashboard.heartbeat import ServerHeartbeat
 from pystxmcontrol.gui.dashboard.image_area import ImageArea
 from pystxmcontrol.gui.dashboard.favorites_bar import EnergyFavoritesBar
+from pystxmcontrol.gui.dashboard import tabs as dash_tabs
 from pystxmcontrol.gui.dashboard.scan_files import (
     instrument_identity, window_title, find_last_scan_file, load_last_scan,
     read_scan_file, runtime_main_config,
@@ -59,7 +60,8 @@ pg.setConfigOptions(antialias=True, imageAxisOrder="row-major", background=C["pl
 
 
 class MainWindowDashboard(QMainWindow):
-    def __init__(self, parent=None, live=True):
+    def __init__(self, parent=None, live=True, tabs=None):
+        """``tabs`` overrides main.json's ``gui.tabs`` list (see ``tabs``)."""
         super().__init__(parent)
         self.setWindowTitle(window_title())
         self.setStyleSheet(build_stylesheet())
@@ -124,19 +126,26 @@ class MainWindowDashboard(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
+        # The top-level tabs, from main.json's gui.tabs (or the ``tabs``
+        # argument).  Acquisition is always first, at stack index 0.
+        if tabs is None:
+            tabs = (runtime_main_config().get("gui") or {}).get("tabs")
+        self._tab_specs = dash_tabs.resolve_tabs(tabs)
+        self._tab_index = {spec.key: i for i, spec in enumerate(self._tab_specs)}
+        self.custom_apps = {}             # key -> widget, for class-path tabs
+
         outer.addWidget(self._build_header())
 
-        # Five top-level views behind the header tab bar.  All stay mounted; only
-        # the active one is shown (README §"Interactions": QStackedWidget, inactive
+        # The views behind the header tab bar.  All stay mounted; only the
+        # active one is shown (README §"Interactions": QStackedWidget, inactive
         # timers stopped).  Acquisition is built first so its live-data widgets and
-        # signal wiring exist before the placeholder views reuse shared helpers.
+        # signal wiring exist before the other views reuse shared helpers.
         self.view_stack = QStackedWidget()
-        self.view_stack.addWidget(self._build_acquisition_view())
-        self.view_stack.addWidget(self._build_browser_view())
-        self.view_stack.addWidget(self._build_analysis_view())
-        self.view_stack.addWidget(self._build_agent_view())
-        self.view_stack.addWidget(self._build_script_view())
+        for spec in self._tab_specs:
+            self.view_stack.addWidget(self._build_tab(spec))
         outer.addWidget(self.view_stack, 1)
+        if getattr(self, "browser_app", None) is not None:
+            self.browser_app.set_analysis_available("analysis" in self._tab_index)
         self.nav_grp.idClicked.connect(self._switch_view)
 
         # Subscribe to controller signals (read-only live data).
@@ -392,6 +401,14 @@ class MainWindowDashboard(QMainWindow):
         if getattr(self, "script_app", None) is not None:
             self.script_app.controller = controller
             self.script_app.refresh_functions()
+        for key, app in self.custom_apps.items():
+            try:
+                if hasattr(app, "set_controller"):
+                    app.set_controller(controller)
+                elif hasattr(app, "controller"):
+                    app.controller = controller
+            except Exception as e:
+                self._log_activity(f"{key} tab: going live failed — {e}", level="error")
 
         self._log_activity("server appeared — live mode", level="ok")
         print("[dashboard] server appeared — switched to live mode")
@@ -416,8 +433,7 @@ class MainWindowDashboard(QMainWindow):
         self.controller / self._motor_info / self._daq_info.  The view's builders
         read those at build time (motor tabs, detector panels, and the scan-type
         list all key off them), so a fresh build adopts the live config.  Other
-        stack entries keep their fixed indices (Browser 1 / Analysis 2 / Agent 3),
-        which _switch_view relies on.  Transient view state (selected tab, image
+        stack entries keep their indices, which _tab_index records.  Transient view state (selected tab, image
         seed flags) is intentionally reset — callers repaint afterwards."""
         old = self.view_stack.widget(0)
         was_current = self.view_stack.currentIndex() == 0
@@ -523,9 +539,8 @@ class MainWindowDashboard(QMainWindow):
         nl.setSpacing(2)
         self.nav_grp = QButtonGroup(nav)
         self.nav_grp.setExclusive(True)
-        for i, name in enumerate(("Acquisition", "Browser", "Analysis", "Agent",
-                                  "Scripts")):
-            b = QPushButton(name)
+        for i, spec in enumerate(self._tab_specs):
+            b = QPushButton(spec.label)
             b.setProperty("role", "navtab")
             b.setCheckable(True)
             b.setCursor(Qt.PointingHandCursor)
@@ -664,7 +679,8 @@ class MainWindowDashboard(QMainWindow):
     def _switch_view(self, index):
         """Header tab → body view."""
         self.view_stack.setCurrentIndex(index)
-        if index == self._SCRIPTS_VIEW and getattr(self, "script_app", None) is not None:
+        if (index == self._tab_index.get("scripts")
+                and getattr(self, "script_app", None) is not None):
             # Motor positions in the Functions drawer are a snapshot; refresh on entry.
             self.script_app.refresh_functions()
 
@@ -2161,8 +2177,52 @@ class MainWindowDashboard(QMainWindow):
     # ════════════════════════════════════════════════════════════════════
     #  Shared helpers for the Browser / Analysis / Agent views
     # ════════════════════════════════════════════════════════════════════
-    def _go_view(self, index):
-        """Programmatically switch the top-level view and sync its nav tab."""
+    _BUILTIN_TAB_BUILDERS = {
+        "acquisition": "_build_acquisition_view",
+        "browser": "_build_browser_view",
+        "analysis": "_build_analysis_view",
+        "agent": "_build_agent_view",
+        "scripts": "_build_script_view",
+    }
+
+    def _build_tab(self, spec):
+        """The widget for one configured tab (see ``tabs.resolve_tabs``)."""
+        if spec.builtin:
+            return getattr(self, self._BUILTIN_TAB_BUILDERS[spec.key])()
+        return self._build_custom_view(spec)
+
+    def _build_custom_view(self, spec):
+        """A class-path tab, built with the signature the built-in apps share.
+
+        A class that fails to import or construct gets a tab that says why,
+        instead of stopping the window from opening."""
+        try:
+            cls = dash_tabs.load_class(spec.class_path)
+            app = cls(controller=self.controller,
+                      logbook_model=getattr(self.controller, "logbook_model", None),
+                      parent=self)
+        except Exception as e:
+            msg = f"{spec.label} tab: could not load {spec.class_path} — {e!r}"
+            print(f"[dashboard] {msg}")
+            self._log_activity(msg, level="error")
+            box = QWidget()
+            v = QVBoxLayout(box)
+            v.addStretch(1)
+            err = dw.label(msg, role="mono")
+            err.setWordWrap(True)
+            err.setAlignment(Qt.AlignCenter)
+            v.addWidget(err)
+            v.addStretch(1)
+            return box
+        self.custom_apps[spec.key] = app
+        return app
+
+    def _go_view(self, key):
+        """Programmatically switch to the tab ``key`` (e.g. ``"analysis"``) and
+        sync its nav button.  Does nothing if that tab is not configured."""
+        index = self._tab_index.get(key)
+        if index is None:
+            return
         b = self.nav_grp.button(index)
         if b is not None:
             b.setChecked(True)
@@ -2189,13 +2249,13 @@ class MainWindowDashboard(QMainWindow):
         """Send to Acquisition: load the scan into the acquisition definition
         (if its driver is loadable) and switch to that view."""
         self._load_scan_file(path)
-        self._go_view(0)
+        self._go_view("acquisition")
 
     def _browser_to_analysis(self, path):
         """Send to Analysis: load the stack into the Analysis tab and show it."""
         if getattr(self, "analysis_app", None) is not None:
             self.analysis_app.load_file(path)
-        self._go_view(2)
+        self._go_view("analysis")
 
 
     # ════════════════════════════════════════════════════════════════════
@@ -2230,8 +2290,6 @@ class MainWindowDashboard(QMainWindow):
     # ════════════════════════════════════════════════════════════════════
     #  Scripts view — write and run scripter scripts
     # ════════════════════════════════════════════════════════════════════
-    _SCRIPTS_VIEW = 4
-
     def _build_script_view(self):
         """The Scripts tab: the standalone ``ScriptApp`` editor/runner.  Editing and
         running follow Staff mode; while a script runs, Begin/Preview scan and the
@@ -2271,7 +2329,8 @@ class MainWindowDashboard(QMainWindow):
 
     def _on_script_run_state(self, running):
         self._script_running = bool(running)
-        b = self.nav_grp.button(self._SCRIPTS_VIEW)
+        index = self._tab_index.get("scripts")
+        b = self.nav_grp.button(index) if index is not None else None
         if b is not None:
             b.setText("Scripts  ●" if running else "Scripts")
         self._update_begin_enabled()

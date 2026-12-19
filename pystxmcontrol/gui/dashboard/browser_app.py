@@ -788,6 +788,7 @@ class BrowserApp(QWidget):
             "the scan definition; Send to Analysis opens the stack.",
             font=sans_font(10.5), color=C["text_faint"])
         note.setWordWrap(True)
+        self._send_note = note
         av.addWidget(note)
         crow = QHBoxLayout()
         crow.setSpacing(8)
@@ -1473,6 +1474,14 @@ class BrowserApp(QWidget):
         """Gate the Send-to-Acquisition button while a scan runs."""
         self._scanning = scanning
         self._send_acq_btn.setEnabled(bool(self._current_filepath) and not scanning)
+
+    def set_analysis_available(self, available: bool):
+        """Show Send to Analysis only when the window has an Analysis tab."""
+        self._send_ana_btn.setVisible(bool(available))
+        self._send_note.setText(
+            "Send to Acquisition loads the scan's region, energy and dwell into "
+            "the scan definition" + ("; Send to Analysis opens the stack."
+                                     if available else "."))
 
     def _on_send_ana(self):
         if self._current_filepath:
