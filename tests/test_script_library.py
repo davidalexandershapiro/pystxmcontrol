@@ -85,6 +85,7 @@ class TestLaunching:
         assert env["PYSTXM_HOST"] == "10.0.0.1"
         assert env["PYSTXM_PORT"] == "7000"
         assert env["PYTHONUNBUFFERED"] == "1"
+        assert env["PYSTXM_LOGBOOK"] == "1"
 
     @pytest.mark.parametrize("code, crashed, abort, state", [
         (0, False, False, "finished"),
@@ -109,6 +110,18 @@ class TestLaunching:
         assert lib.scan_finished_file("Scan finished: b.nxs") == "b.nxs"
         assert lib.scan_finished_file("Scan started: Image -> b.nxs") is None
         assert lib.scan_finished_file("print('Scan finished: x')") is None
+
+    def test_logbook_request(self):
+        assert lib.logbook_request('@@LOGBOOK {"text": "hi", "attach": "none"}\n') == \
+            {"text": "hi", "attach": "none", "file": None}
+        assert lib.logbook_request(
+            '@@LOGBOOK {"text": "s", "attach": "scan", "file": "/d/a.stxm"}') == \
+            {"text": "s", "attach": "scan", "file": "/d/a.stxm"}
+        assert lib.logbook_request("Scan finished: b.nxs") is None
+        for bad in ('@@LOGBOOK {nope', '@@LOGBOOK {"text": ""}',
+                    '@@LOGBOOK {"text": "x", "attach": "pdf"}',
+                    '@@LOGBOOK {"text": "x", "attach": "file"}', '@@LOGBOOK [1]'):
+            assert "error" in lib.logbook_request(bad), bad
 
 
 class TestFunctionsDrawer:

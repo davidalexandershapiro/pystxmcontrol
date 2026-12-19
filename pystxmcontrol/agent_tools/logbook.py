@@ -179,7 +179,7 @@ class LogbookTools:
     @tool(requires=('logbook',), feature="logbook_context")
     def search_logbook(self, query: str = "", author: str = "", limit: int = 20) -> str:
         """Search the active logbook. Substring match (case-insensitive) over the entry text,
-        comment, metadata, and filename; optionally filter by author ('human'/'agent'/
+        comment, metadata, and filename; optionally filter by author ('human'/'agent'/'script'/
         'intelligence'). Returns compact hits (id, #, author, timestamp, title, snippet) —
         call get_logbook_entry(id) for the full text.
 

@@ -27,12 +27,14 @@ _AUTHOR_COLOR = {
     "human":        "#42a5f5",   # blue
     "agent":        "#66bb6a",   # green
     "intelligence": "#4fc3f7",   # cyan
+    "script":       "#ba68c8",   # purple
 }
 # Author → friendly source label shown in the header text.
 _AUTHOR_LABEL = {
     "human":        "You",
     "agent":        "Agent",
     "intelligence": "Intelligence",
+    "script":       "Script",
 }
 _DIM = "#888888"
 

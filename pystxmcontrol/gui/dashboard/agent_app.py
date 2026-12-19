@@ -50,15 +50,17 @@ from pystxmcontrol.gui.markdown_render import md_to_html, TABLE_STYLESHEET
 # ── author → (accent colour, friendly label) on the dashboard palette ────────
 # Blue for the operator (no blue in the token table, so a soft one), teal accent
 # for the task agent, amber for the hardware-side intelligence agent — matching
-# the conversation bubble speakers below.
+# the conversation bubble speakers below; purple for Scripts-tab scripts.
 _AUTHOR = {
     "human":        ("#7aa2d6", "You"),
     "agent":        (C["accent"], "Agent"),
     "intelligence": (C["motion"], "Intelligence"),
+    "script":       ("#b48ee0", "Script"),
 }
 # Logbook filter label → author key it selects ("All" ⇒ everything).
 _LOG_FILTERS = [("All", None), ("You", "human"),
-                ("Agent", "agent"), ("Intelligence", "intelligence")]
+                ("Agent", "agent"), ("Intelligence", "intelligence"),
+                ("Script", "script")]
 
 # Image file extensions accepted when dragging external files onto the logbook.
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff",

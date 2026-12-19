@@ -1,3 +1,5 @@
+import json
+
 import pytest
 import zmq
 from unittest.mock import Mock, MagicMock, patch
@@ -456,3 +458,56 @@ class TestScripterScanControl:
         with pytest.raises(ValueError, match="Region 1"):
             s.multi_region_stxm_scan([(2, 0, 0, 1)])
         sock.send_pyobj.assert_not_called()
+
+
+class TestScripterLog:
+
+    def _logged(self, capsys):
+        from pystxmcontrol.controller.scripter import LOGBOOK
+        lines = [ln for ln in capsys.readouterr().out.splitlines()
+                 if ln.startswith(LOGBOOK)]
+        return [json.loads(ln[len(LOGBOOK):]) for ln in lines]
+
+    @patch.dict('os.environ', {"PYSTXM_LOGBOOK": "1"})
+    @patch('pystxmcontrol.controller.scripter.sleep')
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_log_prints_a_request_for_the_dashboard(self, mock_context, _sleep, capsys,
+                                                    tmp_path, monkeypatch):
+        s, sock = _scripter_with(mock_context, [
+            {"status": True, "data": "/data/f.stxm"},
+            {"status": True, "mode": "idle", "last_scan": {"status": "completed"}}])
+        s.SCANS = CONFIG[1]
+        s.stxm_scan()
+        monkeypatch.chdir(tmp_path)
+        s.log("text only")
+        s.log("with scan", attach="scan")
+        s.log("with plot", attach="file", file="plot.png")
+        assert self._logged(capsys) == [
+            {"text": "text only", "attach": "none"},
+            {"text": "with scan", "attach": "scan", "file": "/data/f.stxm"},
+            {"text": "with plot", "attach": "file", "file": str(tmp_path / "plot.png")},
+        ]
+        assert len(_sent(sock)) == 2        # logging never talks to the server
+
+    @patch.dict('os.environ', {"PYSTXM_LOGBOOK": "1"})
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_log_rejects_bad_arguments(self, mock_context, capsys):
+        s, _ = _scripter_with(mock_context)
+        with pytest.raises(ValueError):
+            s.log("  ")
+        with pytest.raises(ValueError, match="attach"):
+            s.log("x", attach="pdf")
+        with pytest.raises(ValueError, match="scan"):
+            s.log("x", attach="scan")        # no scan run, no file=
+        with pytest.raises(ValueError, match="file"):
+            s.log("x", attach="file")
+        assert self._logged(capsys) == []
+
+    @patch.dict('os.environ', {}, clear=False)
+    @patch('pystxmcontrol.controller.scripter.zmq.Context')
+    def test_outside_the_dashboard_log_just_prints(self, mock_context, capsys, monkeypatch):
+        monkeypatch.delenv("PYSTXM_LOGBOOK", raising=False)
+        s, _ = _scripter_with(mock_context)
+        s.log("hello")
+        out = capsys.readouterr().out
+        assert "@@LOGBOOK" not in out and "hello" in out and "not recorded" in out

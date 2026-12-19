@@ -400,6 +400,8 @@ class MainWindowDashboard(QMainWindow):
 
         if getattr(self, "script_app", None) is not None:
             self.script_app.controller = controller
+            if self.script_app.logbook_model is None:
+                self.script_app.logbook_model = getattr(controller, "logbook_model", None)
             self.script_app.refresh_functions()
         for key, app in self.custom_apps.items():
             try:
