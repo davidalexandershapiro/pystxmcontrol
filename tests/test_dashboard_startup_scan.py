@@ -20,6 +20,8 @@ pytest.importorskip("PySide6", reason="GUI tests need PySide6")
 
 import pystxmcontrol.gui.dashboard.mainwindow as mwd  # noqa: E402
 
+from tests.stxm_files import NXStub, write_scan  # noqa: E402
+
 N_E, N_X = 41, 50
 
 LINE_SPECTRUM = {
@@ -51,23 +53,6 @@ IMAGE = {
     'energy_regions': {'EnergyRegion1': {
         'start': 600.0, 'stop': 600.0, 'step': 0.0, 'dwell': 0.2, 'n_energies': 1}},
 }
-
-
-def write_scan(path, scan_type, data, sample_x, energies, motor="SampleX"):
-    """A minimal .stxm file with the layout the server writes."""
-    with h5py.File(path, "w") as f:
-        d = f.create_group("entry0/default")
-        d["data"] = data
-        d["sample_x"] = sample_x
-        d["sample_y"] = np.zeros(1)
-        d["energy"] = energies
-        d["count_time"] = np.array([1.0])
-        d["stxm_scan_type"] = np.array([scan_type.encode()])
-        d["motor_name_x"] = np.bytes_(motor)
-        f.require_group("entry0/instrument/default").attrs["type"] = np.bytes_("photon")
-        f["entry0/default"].attrs["signal"] = "data"
-        f["entry0/default_det"] = h5py.SoftLink("/entry0/default")
-    return str(path)
 
 
 @pytest.fixture
@@ -168,27 +153,13 @@ def test_an_image_scan_still_paints_as_an_image(dashboard, monkeypatch, tmp_path
 
 # ── Browser ──────────────────────────────────────────────────────────────────
 
-class _NXStub:
-    """Stands in for writeNX's reader, which needs the server's full NXstxm layout.
-
-    The browser takes only metadata from it; the detector data under test is read
-    straight from the HDF5 file."""
-
-    def __init__(self, stxm_file):
-        with h5py.File(stxm_file, "r") as f:
-            d = f["entry0/default"]
-            self.meta = {"scan_type": d["stxm_scan_type"][0].decode(),
-                         "start_time": "", "proposal": "", "sample_description": ""}
-            self.data = {"entry0": {"energy": d["energy"][()],
-                                    "count_time": d["count_time"][()]}}
-        self.nRegions = 1
 
 
 @pytest.fixture
 def browser(qapp, tmp_path, monkeypatch):
     from pystxmcontrol.gui.dashboard.browser_app import BrowserApp
     import pystxmcontrol.utils.writeNX as writeNX
-    monkeypatch.setattr(writeNX, "stxm", _NXStub)
+    monkeypatch.setattr(writeNX, "stxm", NXStub)
     app = BrowserApp(start_dir=str(tmp_path))
     yield app
     app.close()
