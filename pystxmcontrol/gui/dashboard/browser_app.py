@@ -322,8 +322,9 @@ class DashboardImageViewer(QWidget):
 
     Frames are fed one at a time for stacks (the Browser footer drives the
     energy index); tiled multi-region scans get one ``ImageItem`` per tile.
-    ``cursor_changed(x_um, y_um, value_str)`` fires as the pointer moves over
-    the image."""
+    A left click places a crosshair (on an image) or marks the nearest point (on
+    a curve), and ``cursor_changed(x, y, value_str)`` reports it — ``y`` is NaN
+    for a curve, whose point is (position, value)."""
 
     # gray → pyqtgraph's 'grey' gradient preset; others match by name.
     _PRESET = {"gray": "grey", "viridis": "viridis", "inferno": "inferno"}
@@ -359,22 +360,78 @@ class DashboardImageViewer(QWidget):
 
         self.overlay = _MetadataOverlay(self.iv, logo_path=_ALS_LOGO)
 
+        # 1-D scans (a single-motor scan) are a curve, not an image: a plot
+        # shares the viewer's slot and is shown in place of the ImageView.
+        self.plot = pg.PlotWidget(parent=self)
+        self.plot.setBackground(C["plot_ground"])
+        self.plot.showGrid(x=True, y=True, alpha=0.15)
+        for ax in ("bottom", "left"):
+            self.plot.getAxis(ax).setPen(C["border"])
+            self.plot.getAxis(ax).setTextPen(C["text_faint"])
+        self.curve = self.plot.plot(
+            [], [], pen=pg.mkPen(C["accent"], width=1.6), symbol='o', symbolSize=4,
+            symbolPen=pg.mkPen(C["accent"]), symbolBrush=pg.mkBrush(C["accent"]))
+        self.plot.hide()
+        self.curve_mode = False
+
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.iv)
+        lay.addWidget(self.plot)
 
-        # Cursor readout — throttled scene mouse hook (same pattern as the
-        # classic browser's detail view).
-        self._proxy = pg.SignalProxy(
-            self.iv.getView().scene().sigMouseMoved, rateLimit=40,
-            slot=self._on_mouse_moved)
+        # Click-selected cursor, as on the Acquisition image: a crosshair on the
+        # image, a marked point on a curve.  Clicks, not hover, so the readout
+        # holds the chosen point while the mouse moves on.
+        xh_pen = pg.mkPen("#ffd400", width=1)
+        self.crosshair_v = pg.InfiniteLine(angle=90, movable=False, pen=xh_pen)
+        self.crosshair_h = pg.InfiniteLine(angle=0, movable=False, pen=xh_pen)
+        self.crosshair_dot = pg.ScatterPlotItem(
+            size=7, pen=pg.mkPen("#1a1a1a", width=1), brush=pg.mkBrush("#ffd400"))
+        for it in (self.crosshair_v, self.crosshair_h, self.crosshair_dot):
+            it.setZValue(12)            # above image tiles and ROI-map boxes
+            it.setVisible(False)
+            self.iv.getView().addItem(it, ignoreBounds=True)
+        self.curve_marker_v = pg.InfiniteLine(angle=90, movable=False, pen=xh_pen)
+        self.curve_marker = pg.ScatterPlotItem(
+            size=9, pen=pg.mkPen("#1a1a1a", width=1), brush=pg.mkBrush("#ffd400"))
+        for it in (self.curve_marker_v, self.curve_marker):
+            it.setZValue(12)
+            it.setVisible(False)
+            self.plot.addItem(it, ignoreBounds=True)
+        self.iv.getView().scene().sigMouseClicked.connect(self._on_image_clicked)
+        self.plot.scene().sigMouseClicked.connect(self._on_plot_clicked)
 
     # ── display ──────────────────────────────────────────────────────────────
+    def _set_curve_mode(self, on):
+        #: True while a 1-D curve is shown in place of the image.
+        self.curve_mode = bool(on)
+        self.plot.setVisible(on)
+        self.iv.setVisible(not on)
+
+    def view_item(self):
+        """The graphics item on screen — what a PNG export or logbook grab renders."""
+        return self.plot.getPlotItem() if self.curve_mode else self.iv.getView()
+
     def clear(self):
         self._clear_tiles()
         self.clear_roi_boxes()
+        self.clear_cursor()
         self.iv.clear()
+        self.curve.setData([], [])
+        self._set_curve_mode(False)
         self.overlay.set_visible(False)
+
+    def show_curve(self, x, y, x_label="position", y_label="signal"):
+        """Show a 1-D trace (a single-motor scan) as a plot of signal vs. axis."""
+        self._clear_tiles()
+        x = np.asarray(x, dtype=float).ravel()
+        y = np.asarray(y, dtype=float).ravel()
+        n = min(x.size, y.size)
+        self.curve.setData(x[:n], y[:n])
+        self.plot.setLabel("bottom", x_label)
+        self.plot.setLabel("left", y_label)
+        self.plot.enableAutoRange()
+        self._set_curve_mode(True)
 
     def _clear_tiles(self):
         for it in self._tile_items:
@@ -385,6 +442,7 @@ class DashboardImageViewer(QWidget):
                    aspect_locked=True):
         """Show a single 2-D frame positioned in physical (µm) coordinates."""
         self._clear_tiles()
+        self._set_curve_mode(False)
         self.iv.getView().setAspectLocked(aspect_locked)
         self.iv.setImage(_oriented(np.asarray(data2d, dtype=float)),
                          pos=pos, scale=scale, autoLevels=True)
@@ -394,6 +452,7 @@ class DashboardImageViewer(QWidget):
         """Show a 3-D stack (n_frames, y, x); the ImageView index selects the
         frame.  Returns the number of frames."""
         self._clear_tiles()
+        self._set_curve_mode(False)
         arr = np.asarray(data3d, dtype=float)
         self.iv.getView().setAspectLocked(aspect_locked)
         if pg.getConfigOption("imageAxisOrder") == "row-major":
@@ -409,6 +468,7 @@ class DashboardImageViewer(QWidget):
         ``(img_2d, x_scale, y_scale, (x0, y0), x_range)`` — the classic
         browser's tiled representation."""
         self._clear_tiles()
+        self._set_curve_mode(False)
         self.iv.clear()
         self.iv.getView().setAspectLocked(True)
         for img_2d, x_scale, y_scale, pos_i, _xr in tile_list:
@@ -471,33 +531,72 @@ class DashboardImageViewer(QWidget):
     def update_overlay(self, x_range_um, rows):
         self.overlay.update(x_range_um, rows)
 
-    # ── cursor ───────────────────────────────────────────────────────────────
-    def _on_mouse_moved(self, args):
-        pos = args[0]
+    # ── cursor (click-selected) ─────────────────────────────────────────────
+    def clear_cursor(self):
+        """Hide the crosshair and the curve marker."""
+        for it in (self.crosshair_v, self.crosshair_h, self.crosshair_dot,
+                   self.curve_marker_v, self.curve_marker):
+            it.setVisible(False)
+
+    @staticmethod
+    def _pixel_value(item, scene_pos):
+        """The value of *item*'s pixel under *scene_pos*, or None off its data.
+
+        Indexing follows the item's axis order: under row-major the array is
+        (rows, cols), so a pixel is ``[row, col]``; under col-major, ``[col, row]``."""
+        arr = getattr(item, "image", None)
+        if arr is None or getattr(arr, "ndim", 0) != 2:
+            return None
+        p = item.mapFromScene(scene_pos)
+        col, row = int(np.floor(p.x())), int(np.floor(p.y()))
+        if getattr(item, "axisOrder", "col-major") == "row-major":
+            h, w = arr.shape
+            return float(arr[row, col]) if 0 <= row < h and 0 <= col < w else None
+        w, h = arr.shape
+        return float(arr[col, row]) if 0 <= col < w and 0 <= row < h else None
+
+    def _on_image_clicked(self, ev):
+        """Left click on the image: crosshair there, and report the point and the
+        value beneath it (blank when the click is off the data)."""
+        if self.curve_mode or ev.button() != Qt.LeftButton:
+            return
         view = self.iv.getView()
+        pos = ev.scenePos()
         if not view.sceneBoundingRect().contains(pos):
             return
         pt = view.mapSceneToView(pos)
-        x_um, y_um = pt.x(), pt.y()
-        value_str = ""
-        img_item = self.iv.getImageItem()
-        if self._tile_items:
-            for it in self._tile_items:
-                dp = it.mapFromScene(pos)
-                arr = it.image
-                if arr is None:
-                    continue
-                ix, iy = int(dp.x()), int(dp.y())
-                if 0 <= ix < arr.shape[0] and 0 <= iy < arr.shape[1]:
-                    value_str = f"{arr[ix, iy]:.2f}"
-                    break
-        elif img_item.image is not None:
-            dp = img_item.mapFromScene(pos)
-            arr = img_item.image
-            ix, iy = int(dp.x()), int(dp.y())
-            if arr.ndim == 2 and 0 <= ix < arr.shape[0] and 0 <= iy < arr.shape[1]:
-                value_str = f"{arr[ix, iy]:.2f}"
-        self.cursor_changed.emit(x_um, y_um, value_str)
+        x, y = float(pt.x()), float(pt.y())
+        value = None
+        for item in (self._tile_items or [self.iv.getImageItem()]):
+            value = self._pixel_value(item, pos)
+            if value is not None:
+                break
+        self.crosshair_v.setPos(x)
+        self.crosshair_h.setPos(y)
+        self.crosshair_dot.setData([x], [y])
+        for it in (self.crosshair_v, self.crosshair_h, self.crosshair_dot):
+            it.setVisible(True)
+        self.cursor_changed.emit(x, y, "" if value is None else f"{value:.4g}")
+
+    def _on_plot_clicked(self, ev):
+        """Left click on a curve: mark the nearest measured point and report its
+        position and value (the click's own y is not a measurement)."""
+        if not self.curve_mode or ev.button() != Qt.LeftButton:
+            return
+        vb = self.plot.getPlotItem().getViewBox()
+        pos = ev.scenePos()
+        if not vb.sceneBoundingRect().contains(pos):
+            return
+        xs, ys = self.curve.getData()
+        if xs is None or not len(xs):
+            return
+        i = int(np.argmin(np.abs(np.asarray(xs) - vb.mapSceneToView(pos).x())))
+        x, value = float(xs[i]), float(ys[i])
+        self.curve_marker_v.setPos(x)
+        self.curve_marker.setData([x], [value])
+        self.curve_marker_v.setVisible(True)
+        self.curve_marker.setVisible(True)
+        self.cursor_changed.emit(x, float("nan"), f"{value:.4g}")
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -788,6 +887,7 @@ class BrowserApp(QWidget):
             "the scan definition; Send to Analysis opens the stack.",
             font=sans_font(10.5), color=C["text_faint"])
         note.setWordWrap(True)
+        self._send_note = note
         av.addWidget(note)
         crow = QHBoxLayout()
         crow.setSpacing(8)
@@ -1048,6 +1148,7 @@ class BrowserApp(QWidget):
     def _show_detail(self, filepath):
         self._clear_params()
         self.viewer.clear()
+        self._reset_cursor_readout()
         self._fn_lbl.setText(os.path.basename(filepath))
         self._sub_lbl.setText("")
         self._det_data = {}
@@ -1169,6 +1270,8 @@ class BrowserApp(QWidget):
                 float(xp.min()) if xp.size else 0.0,
                 float(yp.min()) if yp.size else 0.0)
 
+            motor = (_h5str(hf["entry0/default/motor_name_x"][()])
+                     if "entry0/default/motor_name_x" in hf else "")
             for det in instr.keys():
                 g = hf[f"entry0/instrument/{det}"]
                 if _h5str(g.attrs.get("type", b"")) != "photon":
@@ -1177,7 +1280,11 @@ class BrowserApp(QWidget):
                 if path not in hf:
                     continue
                 data = hf[path][()]
-                if self._is_spectrum:
+                curve = (None if self._is_spectrum
+                         else self._one_d_curve(data, xp, energies, motor))
+                if curve is not None:
+                    self._det_data[det] = curve
+                elif self._is_spectrum:
                     if data.ndim == 3:
                         d2 = data[:, 0, :]
                     elif data.ndim == 2:
@@ -1201,6 +1308,26 @@ class BrowserApp(QWidget):
                     ys = y_range / ny if ny and y_range > 0 else 1.0
                     self._det_data[det] = (data, xs, ys, x_range)
 
+    @staticmethod
+    def _one_d_curve(data, positions, energies, motor):
+        """``("curve", x, y, x_label)`` for a scan with a single row of points — a
+        single-motor scan — or None for anything that is an image.
+
+        A motor scan stores one row across its positions, (1, 1, n); one whose
+        motor is the energy stores one point per energy, (n_e, 1, 1)."""
+        arr = np.asarray(data, dtype=float)
+        if arr.ndim == 3 and arr.shape[1] == 1:
+            arr = arr[:, 0, :]
+        if arr.ndim != 2 or arr.size < 2:
+            return None
+        if arr.shape[0] == 1:
+            y = arr[0]
+            x = positions if positions.size == y.size else np.arange(y.size, dtype=float)
+            return ("curve", x, y, motor or "position")
+        if arr.shape[1] == 1 and energies.size == arr.shape[0]:
+            return ("curve", energies, arr[:, 0], "Energy (eV)")
+        return None
+
     def _on_detector_changed(self, index):
         if index < 0:
             return
@@ -1209,6 +1336,15 @@ class BrowserApp(QWidget):
         if det not in self._det_data:
             return
         aspect = not self._is_spectrum
+
+        entry = self._det_data[det]
+        # Image entries start with an array, so test the type before comparing.
+        if isinstance(entry, tuple) and entry and isinstance(entry[0], str) \
+                and entry[0] == "curve":
+            _, x, y, x_label = entry
+            self.viewer.show_curve(x, y, x_label=x_label, y_label=det)
+            self._set_frame_nav(1, 0)
+            return
 
         if self._is_tiled:
             tiles = self._det_data[det]
@@ -1463,16 +1599,30 @@ class BrowserApp(QWidget):
             b /= 1024
 
     # ── cursor readout ────────────────────────────────────────────────────────
-    def _on_cursor(self, x_um, y_um, value_str):
-        self._xyi["X"].setText(f"{x_um:.2f}")
-        self._xyi["Y"].setText(f"{y_um:.2f}")
+    def _on_cursor(self, x, y, value_str):
+        """The clicked point: X/Y in µm on an image; on a curve, X is the scanned
+        position and Y is blank (the point is position, value)."""
+        self._xyi["X"].setText(f"{x:.4g}" if self.viewer.curve_mode else f"{x:.2f}")
+        self._xyi["Y"].setText("—" if np.isnan(y) else f"{y:.2f}")
         self._xyi["I"].setText(value_str or "—")
+
+    def _reset_cursor_readout(self):
+        for lbl in self._xyi.values():
+            lbl.setText("—")
 
     # ── actions ───────────────────────────────────────────────────────────────
     def set_scanning(self, scanning: bool):
         """Gate the Send-to-Acquisition button while a scan runs."""
         self._scanning = scanning
         self._send_acq_btn.setEnabled(bool(self._current_filepath) and not scanning)
+
+    def set_analysis_available(self, available: bool):
+        """Show Send to Analysis only when the window has an Analysis tab."""
+        self._send_ana_btn.setVisible(bool(available))
+        self._send_note.setText(
+            "Send to Acquisition loads the scan's region, energy and dwell into "
+            "the scan definition" + ("; Send to Analysis opens the stack."
+                                     if available else "."))
 
     def _on_send_ana(self):
         if self._current_filepath:
@@ -1493,7 +1643,7 @@ class BrowserApp(QWidget):
             return
         try:
             from pyqtgraph.exporters import ImageExporter
-            exporter = ImageExporter(self.viewer.iv.getView())
+            exporter = ImageExporter(self.viewer.view_item())
             exporter.export(path)
             self._status_lbl.setText(f"Saved {os.path.basename(path)}")
         except Exception as e:
@@ -1521,6 +1671,8 @@ class BrowserApp(QWidget):
 
     def _grab_view_image(self):
         """Grab the current viewer render as a QImage for the logbook."""
+        if self.viewer.curve_mode:
+            return self.viewer.plot.grab().toImage()
         try:
             return self.viewer.iv.getView().grab().toImage()
         except Exception:

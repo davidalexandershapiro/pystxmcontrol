@@ -45,9 +45,10 @@ from pystxmcontrol.gui.dashboard.detector_panel import DetectorPanel
 from pystxmcontrol.gui.dashboard.heartbeat import ServerHeartbeat
 from pystxmcontrol.gui.dashboard.image_area import ImageArea
 from pystxmcontrol.gui.dashboard.favorites_bar import EnergyFavoritesBar
+from pystxmcontrol.gui.dashboard import tabs as dash_tabs
 from pystxmcontrol.gui.dashboard.scan_files import (
     instrument_identity, window_title, find_last_scan_file, load_last_scan,
-    read_scan_file, runtime_main_config,
+    read_line_scan, read_scan_file, runtime_main_config,
 )
 # Saved energy definitions: one definition of the preset format and of where presets
 # live, shared with the task agent and the MCP server so all three agree.
@@ -59,7 +60,8 @@ pg.setConfigOptions(antialias=True, imageAxisOrder="row-major", background=C["pl
 
 
 class MainWindowDashboard(QMainWindow):
-    def __init__(self, parent=None, live=True):
+    def __init__(self, parent=None, live=True, tabs=None):
+        """``tabs`` overrides main.json's ``gui.tabs`` list (see ``tabs``)."""
         super().__init__(parent)
         self.setWindowTitle(window_title())
         self.setStyleSheet(build_stylesheet())
@@ -124,19 +126,26 @@ class MainWindowDashboard(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
+        # The top-level tabs, from main.json's gui.tabs (or the ``tabs``
+        # argument).  Acquisition is always first, at stack index 0.
+        if tabs is None:
+            tabs = (runtime_main_config().get("gui") or {}).get("tabs")
+        self._tab_specs = dash_tabs.resolve_tabs(tabs)
+        self._tab_index = {spec.key: i for i, spec in enumerate(self._tab_specs)}
+        self.custom_apps = {}             # key -> widget, for class-path tabs
+
         outer.addWidget(self._build_header())
 
-        # Five top-level views behind the header tab bar.  All stay mounted; only
-        # the active one is shown (README §"Interactions": QStackedWidget, inactive
+        # The views behind the header tab bar.  All stay mounted; only the
+        # active one is shown (README §"Interactions": QStackedWidget, inactive
         # timers stopped).  Acquisition is built first so its live-data widgets and
-        # signal wiring exist before the placeholder views reuse shared helpers.
+        # signal wiring exist before the other views reuse shared helpers.
         self.view_stack = QStackedWidget()
-        self.view_stack.addWidget(self._build_acquisition_view())
-        self.view_stack.addWidget(self._build_browser_view())
-        self.view_stack.addWidget(self._build_analysis_view())
-        self.view_stack.addWidget(self._build_agent_view())
-        self.view_stack.addWidget(self._build_script_view())
+        for spec in self._tab_specs:
+            self.view_stack.addWidget(self._build_tab(spec))
         outer.addWidget(self.view_stack, 1)
+        if getattr(self, "browser_app", None) is not None:
+            self.browser_app.set_analysis_available("analysis" in self._tab_index)
         self.nav_grp.idClicked.connect(self._switch_view)
 
         # Subscribe to controller signals (read-only live data).
@@ -391,7 +400,17 @@ class MainWindowDashboard(QMainWindow):
 
         if getattr(self, "script_app", None) is not None:
             self.script_app.controller = controller
+            if self.script_app.logbook_model is None:
+                self.script_app.logbook_model = getattr(controller, "logbook_model", None)
             self.script_app.refresh_functions()
+        for key, app in self.custom_apps.items():
+            try:
+                if hasattr(app, "set_controller"):
+                    app.set_controller(controller)
+                elif hasattr(app, "controller"):
+                    app.controller = controller
+            except Exception as e:
+                self._log_activity(f"{key} tab: going live failed — {e}", level="error")
 
         self._log_activity("server appeared — live mode", level="ok")
         print("[dashboard] server appeared — switched to live mode")
@@ -416,8 +435,7 @@ class MainWindowDashboard(QMainWindow):
         self.controller / self._motor_info / self._daq_info.  The view's builders
         read those at build time (motor tabs, detector panels, and the scan-type
         list all key off them), so a fresh build adopts the live config.  Other
-        stack entries keep their fixed indices (Browser 1 / Analysis 2 / Agent 3),
-        which _switch_view relies on.  Transient view state (selected tab, image
+        stack entries keep their indices, which _tab_index records.  Transient view state (selected tab, image
         seed flags) is intentionally reset — callers repaint afterwards."""
         old = self.view_stack.widget(0)
         was_current = self.view_stack.currentIndex() == 0
@@ -523,9 +541,8 @@ class MainWindowDashboard(QMainWindow):
         nl.setSpacing(2)
         self.nav_grp = QButtonGroup(nav)
         self.nav_grp.setExclusive(True)
-        for i, name in enumerate(("Acquisition", "Browser", "Analysis", "Agent",
-                                  "Scripts")):
-            b = QPushButton(name)
+        for i, spec in enumerate(self._tab_specs):
+            b = QPushButton(spec.label)
             b.setProperty("role", "navtab")
             b.setCheckable(True)
             b.setCursor(Qt.PointingHandCursor)
@@ -664,7 +681,8 @@ class MainWindowDashboard(QMainWindow):
     def _switch_view(self, index):
         """Header tab → body view."""
         self.view_stack.setCurrentIndex(index)
-        if index == self._SCRIPTS_VIEW and getattr(self, "script_app", None) is not None:
+        if (index == self._tab_index.get("scripts")
+                and getattr(self, "script_app", None) is not None):
             # Motor positions in the Functions drawer are a snapshot; refresh on entry.
             self.script_app.refresh_functions()
 
@@ -2161,8 +2179,52 @@ class MainWindowDashboard(QMainWindow):
     # ════════════════════════════════════════════════════════════════════
     #  Shared helpers for the Browser / Analysis / Agent views
     # ════════════════════════════════════════════════════════════════════
-    def _go_view(self, index):
-        """Programmatically switch the top-level view and sync its nav tab."""
+    _BUILTIN_TAB_BUILDERS = {
+        "acquisition": "_build_acquisition_view",
+        "browser": "_build_browser_view",
+        "analysis": "_build_analysis_view",
+        "agent": "_build_agent_view",
+        "scripts": "_build_script_view",
+    }
+
+    def _build_tab(self, spec):
+        """The widget for one configured tab (see ``tabs.resolve_tabs``)."""
+        if spec.builtin:
+            return getattr(self, self._BUILTIN_TAB_BUILDERS[spec.key])()
+        return self._build_custom_view(spec)
+
+    def _build_custom_view(self, spec):
+        """A class-path tab, built with the signature the built-in apps share.
+
+        A class that fails to import or construct gets a tab that says why,
+        instead of stopping the window from opening."""
+        try:
+            cls = dash_tabs.load_class(spec.class_path)
+            app = cls(controller=self.controller,
+                      logbook_model=getattr(self.controller, "logbook_model", None),
+                      parent=self)
+        except Exception as e:
+            msg = f"{spec.label} tab: could not load {spec.class_path} — {e!r}"
+            print(f"[dashboard] {msg}")
+            self._log_activity(msg, level="error")
+            box = QWidget()
+            v = QVBoxLayout(box)
+            v.addStretch(1)
+            err = dw.label(msg, role="mono")
+            err.setWordWrap(True)
+            err.setAlignment(Qt.AlignCenter)
+            v.addWidget(err)
+            v.addStretch(1)
+            return box
+        self.custom_apps[spec.key] = app
+        return app
+
+    def _go_view(self, key):
+        """Programmatically switch to the tab ``key`` (e.g. ``"analysis"``) and
+        sync its nav button.  Does nothing if that tab is not configured."""
+        index = self._tab_index.get(key)
+        if index is None:
+            return
         b = self.nav_grp.button(index)
         if b is not None:
             b.setChecked(True)
@@ -2189,13 +2251,13 @@ class MainWindowDashboard(QMainWindow):
         """Send to Acquisition: load the scan into the acquisition definition
         (if its driver is loadable) and switch to that view."""
         self._load_scan_file(path)
-        self._go_view(0)
+        self._go_view("acquisition")
 
     def _browser_to_analysis(self, path):
         """Send to Analysis: load the stack into the Analysis tab and show it."""
         if getattr(self, "analysis_app", None) is not None:
             self.analysis_app.load_file(path)
-        self._go_view(2)
+        self._go_view("analysis")
 
 
     # ════════════════════════════════════════════════════════════════════
@@ -2230,8 +2292,6 @@ class MainWindowDashboard(QMainWindow):
     # ════════════════════════════════════════════════════════════════════
     #  Scripts view — write and run scripter scripts
     # ════════════════════════════════════════════════════════════════════
-    _SCRIPTS_VIEW = 4
-
     def _build_script_view(self):
         """The Scripts tab: the standalone ``ScriptApp`` editor/runner.  Editing and
         running follow Staff mode; while a script runs, Begin/Preview scan and the
@@ -2271,7 +2331,8 @@ class MainWindowDashboard(QMainWindow):
 
     def _on_script_run_state(self, running):
         self._script_running = bool(running)
-        b = self.nav_grp.button(self._SCRIPTS_VIEW)
+        index = self._tab_index.get("scripts")
+        b = self.nav_grp.button(index) if index is not None else None
         if b is not None:
             b.setText("Scripts  ●" if running else "Scripts")
         self._update_begin_enabled()
@@ -2730,6 +2791,8 @@ class MainWindowDashboard(QMainWindow):
             path = find_last_scan_file()
             if not path:
                 return
+            if self._resume_line_scan(path):
+                return
             loaded = load_last_scan(path)
             if loaded is None:
                 return
@@ -2752,6 +2815,112 @@ class MainWindowDashboard(QMainWindow):
                 subline=f"{int(arr.shape[1])} × {int(arr.shape[0])} px")
         except Exception as e:
             print(f"[dashboard] could not display last scan: {e}")
+
+    def _resume_line_scan(self, path):
+        """If the last scan was a Line Spectrum or a single-motor scan, resume it:
+        select that scan type, fill its fields from ``lastScan``, and show the file
+        the way the live scan showed it (energy × position streak, or a signal
+        curve).  Painting either as a sample image gives a one-row strip.
+
+        Returns False, changing nothing, for any other kind of scan."""
+        info = read_line_scan(path)
+        if info is None or not info.get("scan_type"):
+            return False
+        scan_type = info["scan_type"]
+        ls = self._scan_is_line_spectrum(scan_type)
+        single = (self._scan_is_motor(scan_type)
+                  and self._motor_axis_count(scan_type) == 1)
+        if not (ls or single) or self.scan_type.findText(scan_type) < 0:
+            return False
+
+        # Runs _on_scan_type: enters the take-over display and snapshots the
+        # sample view + Image regions, so switching back to Image restores them.
+        self.scan_type.setCurrentText(scan_type)
+        main_cfg = getattr(getattr(self.controller, 'client', None),
+                           'main_config', None) or {}
+        last = (main_cfg.get('lastScan') or {}).get(scan_type) or {}
+        region = next(iter((last.get('scan_regions') or {}).values()), None)
+        self._prefill_from_last_scan(scan_type, spatial=False)
+
+        self.image_area.clear_line()
+        self.image_area.clear_region_frames()
+        self._focus_view_fitted = False
+        data = info["data"]
+        if ls:
+            if region:
+                self._restore_line_geometry(region)
+            self.image_area.set_focus_display(True)
+            shown = self._place_line_spectrum_frame(
+                data, {'scan_region_index': 'Region1'})
+            subline = f"{data.shape[1]} points × {data.shape[0]} energies"
+        else:
+            if region:
+                self._restore_motor_axis(last, region)
+            shown = self._show_single_motor_file(info)
+            subline = f"{data.size} points"
+        if shown:
+            self._image_seeded = True
+            self._set_image_header(filename=os.path.basename(path), subline=subline)
+        self._refresh_scan_stats()
+        return True
+
+    def _restore_line_geometry(self, region):
+        """Set the line (centre, length, angle, points) from a Line Spectrum's
+        lastScan region.  The line is centred on Region 1, so its centre goes
+        there; the Image regions were already snapshotted by _on_scan_type."""
+        try:
+            n = max(1, int(region['xPoints']))
+            length = float(region['xRange'])
+            xc, yc = float(region['xCenter']), float(region['yCenter'])
+        except (KeyError, TypeError, ValueError):
+            return
+        dx = float(region.get('xStop', 0.0)) - float(region.get('xStart', 0.0))
+        dy = float(region.get('yStop', 0.0)) - float(region.get('yStart', 0.0))
+        angle = float(np.degrees(np.arctan2(dy, dx))) if (dx or dy) else 0.0
+        fr = self._ensure_focus_region()
+        fr.update(length=length or fr['length'], angle=angle, points=n)
+        if self._scan_regions:
+            self._scan_regions[0].update(xCenter=xc, yCenter=yc)
+        self._write_focus_fields()
+
+    def _restore_motor_axis(self, last, region):
+        """Set the single-motor axis (motor, centre, range, points) from lastScan."""
+        widgets = getattr(self, "_motor_axis_widgets", None)
+        if not widgets:
+            return
+        ax = widgets[0]
+        motor = last.get('x_motor')
+        if motor and ax["combo"].findText(motor) >= 0:
+            ax["combo"].blockSignals(True)      # its handler re-centres on the motor
+            ax["combo"].setCurrentText(motor)
+            ax["combo"].blockSignals(False)
+        try:
+            ax["center"].setText(f"{float(region['xCenter']):.3f}")
+            ax["range"].setText(f"{float(region['xRange']):g}")
+            ax["npts"].setText(str(max(1, int(region['xPoints']))))
+        except (KeyError, TypeError, ValueError):
+            return
+        self._on_motor_edit()
+
+    def _show_single_motor_file(self, info):
+        """Plot a saved single-motor scan as signal vs. the scanned axis.
+
+        An energy-motor scan stores one point per energy ((n_energies, 1)); any
+        other motor stores one row across its positions ((1, n_points))."""
+        data = info["data"]
+        if data.shape[0] > 1 and data.shape[1] == 1 and info.get("energies") is not None:
+            x, y, label = info["energies"], data[:, 0], "Energy (eV)"
+        else:
+            y = data[0]
+            pos = info.get("positions")
+            x = pos if pos is not None and pos.size == y.size else np.arange(y.size, dtype=float)
+            motor = info.get("motor") or ""
+            unit = self._motor_info.get(motor, {}).get("unit", "")
+            label = f"{motor} ({unit})" if unit else (motor or "position")
+        if not np.asarray(y).size:
+            return False
+        self.image_area.set_curve(x, y, x_label=label, y_label="signal")
+        return True
 
     # Only these drivers produce a plain 2-D raster that maps cleanly onto the
     # Acquisition view's image + spatial/energy region fields (Image and Spiral
@@ -2958,6 +3127,14 @@ class MainWindowDashboard(QMainWindow):
                 self._energy_regions = eregs
                 self._active_energy_region = 0
                 self._load_energy_region(0)
+                # Single-energy mode keeps its own dwell (scan_def.single_dwell),
+                # which the region fields above don't reach — seed it too, or a
+                # single-energy start runs at the default rather than the last
+                # scan's dwell.
+                self.scan_def.single_dwell = eregs[0]['dwell']
+                fld = getattr(self, '_single_dwell_field', None)
+                if fld is not None:
+                    fld.setText(f"{self.scan_def.single_dwell:g}")
 
             sample = last.get('sample')
             if sample and getattr(self, '_sample_field', None):

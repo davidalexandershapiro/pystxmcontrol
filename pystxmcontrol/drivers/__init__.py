@@ -18,6 +18,7 @@ from pystxmcontrol.drivers.derivedEnergy_SGM import derivedEnergy_SGM
 from pystxmcontrol.drivers.mclController import mclController
 from pystxmcontrol.drivers.mclMotor import mclMotor
 from pystxmcontrol.drivers.derivedPiezo import derivedPiezo
+from pystxmcontrol.drivers.rotatingPiezo import rotatingPiezo
 from pystxmcontrol.drivers.derivedPiezoWithAWG import derivedPiezoWithAWG
 from pystxmcontrol.drivers.inclinedDerivedPiezo import inclinedDerivedPiezo
 from pystxmcontrol.drivers.inclinedSampleDerivedPiezo import inclinedSampleDerivedPiezo
@@ -34,7 +35,7 @@ from pystxmcontrol.drivers.zmq_display import zmq_display
 __all__ = ['bcsServer', 'bcsMotor', 'nptMotor', 'mmcMotor', 'epicsMotor',\
     'nptController', 'bcsController', 'mmcController','keysight53230A','keysight53230A_2channel',\
            'epicsController', 'shutter', 'keysightU2356A', 'fccd_control', 'xerMotor', \
-           'xerController','derivedEnergy','mclMotor', 'mclController','derivedPiezo','derivedPiezoWithAWG',\
+           'xerController','derivedEnergy','mclMotor', 'mclController','derivedPiezo','derivedPiezoWithAWG','rotatingPiezo',\
            'areaDetector','xpsMotor','xpsController','derivedEnergy_SGM','E712Controller','E712Motor',\
             'xspress3','inclinedDerivedPiezo','inclinedSampleDerivedPiezo','zmq_frame_reader','zmq_display']
 

@@ -56,7 +56,7 @@ needs_gui = pytest.mark.skipif(not _HAS_GUI, reason="PySide6 not installed")
 # test classes to a range-based edit that nothing but a name check would have caught.
 EXPECTED_TOOLS = {
     'add_to_logbook', 'analyze_energy_stack', 'apply_focus_calibration',
-    'cancel_scan', 'check_scan_limits', 'configure_focus_scan',
+    'calculate_element_map', 'cancel_scan', 'check_scan_limits', 'configure_focus_scan',
     'configure_osa_scan', 'count_element_particles', 'define_scan_from_file',
     'finalize_tuning', 'find_particles', 'get_config',
     'get_image_center_of_mass', 'get_intelligence_recommendations',
@@ -609,6 +609,29 @@ class TestAnalysingASavedScanFile:
         # Both energies are needed, so this one does NOT ask for a single frame.
         request = next(m for m in client.sent if m["command"] == "get_scan_data")
         assert request["frames"] is None
+
+    def test_element_map_alone_reads_the_same_stack(self):
+        """calculate_element_map computes the map without detecting particles, and so
+        leaves no regions behind for start_multiregion_scan()."""
+        client = _ElementScanServer()
+        ts = agent_tools.ToolSet(client)
+        result = json.loads(ts.calculate_element_map(file="/d/b.stxm", save_map=False))
+        assert result["pre_energy_eV"] == 700.0 and result["edge_energy_eV"] == 710.0
+        assert result["map_shape_px"] == [32, 32]
+        assert result["valid_pixel_fraction"] == 1.0
+        # The 8x8 particle (64 of 1024 px) is the only element-bright area; the mask's
+        # cleanup grows it a little, but nothing else in the field reads as element.
+        assert 64 / 1024 <= result["element_pixel_fraction"] < 0.15
+        assert result["map_stats"]["max"] > 1.0 > result["map_stats"]["min"]
+        assert "element_regions" not in result
+        assert not getattr(ts, "_particle_regions", None)
+        assert ts._last_computed_image["label"] == "two-energy elemental map"
+
+    def test_element_map_refuses_one_frame_for_both_energies(self):
+        ts = agent_tools.ToolSet(_ElementScanServer())
+        result = ts.calculate_element_map(file="/d/b.stxm", pre_energy=705.1,
+                                          edge_energy=706.0, save_map=False)
+        assert "same frame" in result
 
     def test_a_file_the_server_cannot_read_says_so(self):
         ts = agent_tools.ToolSet(_FailingScanServer())

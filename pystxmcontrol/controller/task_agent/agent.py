@@ -93,6 +93,9 @@ element-containing regions, so start_multiregion_scan() can immediately image th
 Do NOT use find_particles() to count or locate an element: it thresholds a single transmission
 image and finds generic absorbers, which will disagree with the elemental-map count. Use
 find_particles() only for plain "absorbing feature" requests with no element specified.
+When the user wants only the element map itself ("make an iron map", "show the elemental map")
+and no particle count, call calculate_element_map(pre_energy=..., edge_energy=...) instead: it
+computes and logs the same map without detecting particles or storing scan regions.
 
 ANALYSING A MANY-ENERGY SPECTRAL STACK (NEXAFS / energy stack, chemical mapping, clustering):
 For a stack with many energies (not just two), call analyze_energy_stack(). It runs the
@@ -113,7 +116,7 @@ analyse an earlier scan (e.g. to compare or to revisit a stack after running oth
 
 ANALYSING A SAVED SCAN FILE:
 get_last_scan_params() reports 'data_file' — where that scan was saved. Pass it as file=... to
-find_particles, count_element_particles, get_last_scan_stats, get_image_center_of_mass or
+find_particles, count_element_particles, calculate_element_map, get_last_scan_stats, get_image_center_of_mass or
 analyze_energy_stack to analyse that scan ("load up the last scan and find the particles").
 The SERVER reads the file, so this works with no filesystem access to the data directory.
 Never ask the user where the data lives before checking data_file, and never search the

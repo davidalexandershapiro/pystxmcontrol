@@ -22,6 +22,9 @@ went wrong instead of carrying on (e.g. scanning at the wrong angle after a fail
 
 Interrupting a script (Ctrl-C, or SIGINT from the dashboard's Stop button) while it waits
 for a scan cancels that scan on the server before the ``KeyboardInterrupt`` propagates.
+
+:meth:`scripter.log` adds an entry to the logbook open in the dashboard, optionally with
+a scan image or an image file attached.
 """
 
 import os
@@ -41,6 +44,12 @@ DEFAULT_HOST, DEFAULT_PORT = "127.0.0.1", 9999
 #: Prefixes of the lines the scan methods print.  A launcher can watch a script's output
 #: for SCAN_FINISHED to learn which data files it produced.
 SCAN_STARTED, SCAN_FINISHED = "Scan started:", "Scan finished:"
+
+#: Prefix of the line log() prints, followed by a JSON request.  A launcher that owns a
+#: logbook (the dashboard's script tab) watches for it and adds the entry; it sets
+#: LOGBOOK_ENV so log() knows someone is listening.
+LOGBOOK, LOGBOOK_ENV = "@@LOGBOOK", "PYSTXM_LOGBOOK"
+LOGBOOK_ATTACH = ("none", "scan", "file")
 
 
 class ScanRejected(RuntimeError):
@@ -79,6 +88,9 @@ class scripter:
         #: The working scan definition (ScanModel fields), edited with update_scan()
         #: and used by every scan method.
         self.scan = ScanModel().model_dump()
+
+        #: Data file of the last scan this scripter finished, for log(attach="scan").
+        self.last_scan_file = None
 
     # ── connection ──────────────────────────────────────────────────────────
     def _connect(self):
@@ -326,6 +338,7 @@ class scripter:
             raise ScanCancelled(f"The {scan_type} scan ({file_name}) was cancelled "
                                 "on the server.")
         print(f"{SCAN_FINISHED} {file_name} ({time() - t0:.0f} s)", flush=True)
+        self.last_scan_file = file_name
         return file_name
 
     def stxm_scan(self) -> str:
@@ -377,6 +390,46 @@ class scripter:
     def cancel(self) -> bool:
         """Cancel the scan the server is running.  Returns False if nothing was running."""
         return self.send({"command": "cancel"})["status"]
+
+    # ── logbook ─────────────────────────────────────────────────────────────
+    def log(self, text: str, attach: str = "none", file: str = None) -> None:
+        """Add an entry to the logbook open in the dashboard.
+
+        :param text: the entry body (Markdown, as in the logbook input line).
+        :param attach: ``"none"`` (default) for text only; ``"scan"`` to attach a scan
+            image — *file* names the ``.stxm`` data file, default the last scan this
+            scripter ran; ``"file"`` to attach the image file *file* (PNG, JPEG, …).
+        :param file: the data or image file for *attach*.
+
+        The entry is added by the dashboard's Scripts tab, stamped author "script".  Run
+        any other way, the text is just printed.  A logbook problem (none open, an
+        unreadable file) is reported in the output and never stops the script.
+        """
+        text = str(text or "").strip()
+        if not text:
+            raise ValueError("log() needs some text")
+        attach = (attach or "none").lower()
+        if attach not in LOGBOOK_ATTACH:
+            raise ValueError(f"attach must be one of {', '.join(LOGBOOK_ATTACH)}, "
+                             f"not {attach!r}")
+        if attach == "scan" and not file:
+            file = self.last_scan_file
+            if not file:
+                raise ValueError('log(attach="scan") needs file=, or a scan run '
+                                 "by this scripter first")
+        if attach == "file" and not file:
+            raise ValueError('log(attach="file") needs file=')
+        if attach != "none":
+            # The launcher runs elsewhere; resolve against the script's directory.
+            file = os.path.abspath(os.path.expanduser(str(file)))
+        if not os.environ.get(LOGBOOK_ENV):
+            print(f"Logbook (not recorded: not run from the dashboard): {text}",
+                  flush=True)
+            return
+        request = {"text": text, "attach": attach}
+        if attach != "none":
+            request["file"] = file
+        print(f"{LOGBOOK} {json.dumps(request)}", flush=True)
 
     def toggle_pause(self) -> bool:
         """Pause the running scan, or resume it if it is paused.

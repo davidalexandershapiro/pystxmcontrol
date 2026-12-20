@@ -36,7 +36,8 @@ class LogbookTools:
             attach: which image to embed (grayscale, autoscaled):
                 "scan"     — the most recent live scan image (default);
                 "computed" — the most recent image produced by a calculation tool, e.g. the
-                             two-energy elemental/difference map from count_element_particles
+                             two-energy elemental/difference map from calculate_element_map or
+                             count_element_particles
                              or the NNMF cluster map + spectra figure from analyze_energy_stack.
                              Use this to save a computed result, not a raw scan;
                 "file"     — an image file from disk, named by image_path. Use this for a
@@ -179,7 +180,7 @@ class LogbookTools:
     @tool(requires=('logbook',), feature="logbook_context")
     def search_logbook(self, query: str = "", author: str = "", limit: int = 20) -> str:
         """Search the active logbook. Substring match (case-insensitive) over the entry text,
-        comment, metadata, and filename; optionally filter by author ('human'/'agent'/
+        comment, metadata, and filename; optionally filter by author ('human'/'agent'/'script'/
         'intelligence'). Returns compact hits (id, #, author, timestamp, title, snippet) —
         call get_logbook_entry(id) for the full text.
 

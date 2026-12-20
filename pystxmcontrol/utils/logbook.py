@@ -22,7 +22,8 @@ File layout inside the day directory::
 Entry dict keys
 ---------------
 id          : stable unique id (hex) — addressable for update/delete
-author      : who created the entry — "human", "agent", or "intelligence".
+author      : who created the entry — "human", "agent", "intelligence", or "script"
+              (a Scripts-tab script's scripter.log()).
               A relevance/trust signal for the agent: human observations outweigh the
               agent's own prior (possibly unverified) entries when reasoning.
 timestamp   : ISO-8601 string
@@ -117,7 +118,7 @@ def add_entry(folder: str, snap_qimage, meta: dict,
     ``snap_qimage`` (a ``QImage``) is optional — pass ``None`` for a text-only entry.
     ``meta`` is optional metadata (filename, scan_type, energy, …); pass ``{}`` or ``None``
     for a free-form note.  ``author`` records who created the entry ("human", "agent",
-    "intelligence") for relevance/trust weighting.  Returns the new entry's 1-based position
+    "intelligence", "script") for relevance/trust weighting.  Returns the new entry's 1-based position
     (for a human-readable "Entry N added" message); use the entry's ``id`` for update/delete.
     """
     meta = meta or {}

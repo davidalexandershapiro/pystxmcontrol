@@ -105,6 +105,9 @@ HOW TO WRITE A SCRIPT
   Catch ScanFailed only when the user wants a series to continue past a bad scan.
 * Pass plain floats to move_motor: float(angle), not a numpy scalar.
 * print() progress: the output streams live into the Scripts tab.
+* S.log(text, attach="scan") records a result in the dashboard's open logbook (author
+  "script"), optionally with the last scan's image. Log milestones and results the user
+  will want to find later (one entry per series or notable scan), not every step.
 * Return the motors a script moved (e.g. CoarseR) to a sensible position at the end.
 * Never move OSA_Z. Keep every motor target inside the limits listed below.
 * Before handing a script to the user, run check_script on it and fix every error.

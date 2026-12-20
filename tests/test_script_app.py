@@ -503,3 +503,68 @@ class TestSubfolders:
         app.open_script(str(folder / "agent" / "d.py"))
         app.scripts_tree.setCurrentItem(_tree_item(app, "d.py"))
         assert app.save_as_folder() == str(folder)
+
+
+class TestLogbook:
+    """A script's S.log(...) lands in the shared logbook (author "script")."""
+
+    def _model(self, tmp_path):
+        from pystxmcontrol.gui.models.logbook_model import LogbookModel
+        book = tmp_path / "book"
+        book.mkdir()
+        return LogbookModel(str(book))
+
+    def _run(self, app, folder, source):
+        _open(app, folder, source)
+        done = _finished(app)
+        assert app.run_script()
+        assert _wait(lambda: done)
+        return done
+
+    def test_a_script_adds_text_and_image_entries(self, qapp, folder, tmp_path):
+        from PySide6.QtGui import QImage
+        png = tmp_path / "plot.png"
+        img = QImage(8, 6, QImage.Format_RGB32)
+        img.fill(0xff336699)
+        img.save(str(png))
+        model = self._model(tmp_path)
+        app = _app(qapp, logbook_model=model)
+        done = self._run(app, folder,
+                         "from pystxmcontrol.controller.scripter import scripter\n"
+                         "S = scripter.__new__(scripter)   # no server needed to log\n"
+                         "S.last_scan_file = None\n"
+                         "S.log('series **done**')\n"
+                         f"S.log('the plot', attach='file', file={str(png)!r})\n")
+        assert done == ["finished"]
+        entries = model.entries
+        assert [(e["author"], e["text"]) for e in entries] == \
+            [("script", "series **done**"), ("script", "the plot")]
+        assert entries[0]["snap_file"] == ""
+        assert entries[1]["snap_file"] and entries[1]["image_file"] == "plot.png"
+        assert "Logbook: entry added to book with plot.png" in app.output_text()
+
+    def test_a_bad_attachment_still_logs_the_text(self, qapp, folder, tmp_path):
+        model = self._model(tmp_path)
+        app = _app(qapp, logbook_model=model)
+        app._scan_line('@@LOGBOOK {"text": "t", "attach": "scan", '
+                       '"file": "/no/such/scan.stxm"}')
+        assert [e["text"] for e in model.entries] == ["t"]
+        assert model.entries[0]["snap_file"] == ""
+        assert "no scan file" in app.output_text()
+
+    def test_no_open_logbook_is_reported_not_raised(self, qapp, folder):
+        from pystxmcontrol.gui.models.logbook_model import LogbookModel
+        app = _app(qapp, logbook_model=LogbookModel())
+        app._scan_line('@@LOGBOOK {"text": "t", "attach": "none"}')
+        assert "no logbook is open" in app.output_text()
+
+    def test_scan_snapshot_renders_a_stxm_file(self, monkeypatch, tmp_path):
+        import numpy as np
+        scan = tmp_path / "a_001.stxm"
+        scan.write_bytes(b"")
+        import pystxmcontrol.gui.data_browser_widget as dbw
+        monkeypatch.setattr(dbw, "_load_preview",
+                            lambda p: (np.arange(12.0).reshape(3, 4), "Image", "", 1.0))
+        qimg, meta, err = sa.logbook_snapshot("scan", str(scan))
+        assert err == "" and (qimg.width(), qimg.height()) == (4, 3)
+        assert meta == {"filename": "a_001.stxm", "scan_type": "Image"}

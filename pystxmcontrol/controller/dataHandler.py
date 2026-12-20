@@ -561,6 +561,8 @@ class dataHandler:
         if ccd is not None and hasattr(ccd, "reset_watchdog"):
             ccd.reset_watchdog()
         self.zmq_publisher.send_scan_start_event(scan, metadata)
+        #it takes some time for the ccd processor to arm for acquisition, so put in a sleep
+        time.sleep(1)
 
     def zmq_stop_event(self):
         """Send scan stop event via ZMQ publisher"""

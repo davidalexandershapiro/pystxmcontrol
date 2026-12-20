@@ -3,7 +3,8 @@
         "theme": "light",
         "icon": "als-logo.png",
         "font_scale": 0.85,
-        "scripts_dir": ""
+        "scripts_dir": "",
+        "tabs": ["acquisition", "browser", "analysis", "agent", "scripts"]
     },
     "server": {
         "allowedSubnets": ["127.0.0"],
