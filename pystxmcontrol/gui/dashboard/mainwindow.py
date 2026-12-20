@@ -48,7 +48,7 @@ from pystxmcontrol.gui.dashboard.favorites_bar import EnergyFavoritesBar
 from pystxmcontrol.gui.dashboard import tabs as dash_tabs
 from pystxmcontrol.gui.dashboard.scan_files import (
     instrument_identity, window_title, find_last_scan_file, load_last_scan,
-    read_scan_file, runtime_main_config,
+    read_line_scan, read_scan_file, runtime_main_config,
 )
 # Saved energy definitions: one definition of the preset format and of where presets
 # live, shared with the task agent and the MCP server so all three agree.
@@ -2791,6 +2791,8 @@ class MainWindowDashboard(QMainWindow):
             path = find_last_scan_file()
             if not path:
                 return
+            if self._resume_line_scan(path):
+                return
             loaded = load_last_scan(path)
             if loaded is None:
                 return
@@ -2813,6 +2815,112 @@ class MainWindowDashboard(QMainWindow):
                 subline=f"{int(arr.shape[1])} × {int(arr.shape[0])} px")
         except Exception as e:
             print(f"[dashboard] could not display last scan: {e}")
+
+    def _resume_line_scan(self, path):
+        """If the last scan was a Line Spectrum or a single-motor scan, resume it:
+        select that scan type, fill its fields from ``lastScan``, and show the file
+        the way the live scan showed it (energy × position streak, or a signal
+        curve).  Painting either as a sample image gives a one-row strip.
+
+        Returns False, changing nothing, for any other kind of scan."""
+        info = read_line_scan(path)
+        if info is None or not info.get("scan_type"):
+            return False
+        scan_type = info["scan_type"]
+        ls = self._scan_is_line_spectrum(scan_type)
+        single = (self._scan_is_motor(scan_type)
+                  and self._motor_axis_count(scan_type) == 1)
+        if not (ls or single) or self.scan_type.findText(scan_type) < 0:
+            return False
+
+        # Runs _on_scan_type: enters the take-over display and snapshots the
+        # sample view + Image regions, so switching back to Image restores them.
+        self.scan_type.setCurrentText(scan_type)
+        main_cfg = getattr(getattr(self.controller, 'client', None),
+                           'main_config', None) or {}
+        last = (main_cfg.get('lastScan') or {}).get(scan_type) or {}
+        region = next(iter((last.get('scan_regions') or {}).values()), None)
+        self._prefill_from_last_scan(scan_type, spatial=False)
+
+        self.image_area.clear_line()
+        self.image_area.clear_region_frames()
+        self._focus_view_fitted = False
+        data = info["data"]
+        if ls:
+            if region:
+                self._restore_line_geometry(region)
+            self.image_area.set_focus_display(True)
+            shown = self._place_line_spectrum_frame(
+                data, {'scan_region_index': 'Region1'})
+            subline = f"{data.shape[1]} points × {data.shape[0]} energies"
+        else:
+            if region:
+                self._restore_motor_axis(last, region)
+            shown = self._show_single_motor_file(info)
+            subline = f"{data.size} points"
+        if shown:
+            self._image_seeded = True
+            self._set_image_header(filename=os.path.basename(path), subline=subline)
+        self._refresh_scan_stats()
+        return True
+
+    def _restore_line_geometry(self, region):
+        """Set the line (centre, length, angle, points) from a Line Spectrum's
+        lastScan region.  The line is centred on Region 1, so its centre goes
+        there; the Image regions were already snapshotted by _on_scan_type."""
+        try:
+            n = max(1, int(region['xPoints']))
+            length = float(region['xRange'])
+            xc, yc = float(region['xCenter']), float(region['yCenter'])
+        except (KeyError, TypeError, ValueError):
+            return
+        dx = float(region.get('xStop', 0.0)) - float(region.get('xStart', 0.0))
+        dy = float(region.get('yStop', 0.0)) - float(region.get('yStart', 0.0))
+        angle = float(np.degrees(np.arctan2(dy, dx))) if (dx or dy) else 0.0
+        fr = self._ensure_focus_region()
+        fr.update(length=length or fr['length'], angle=angle, points=n)
+        if self._scan_regions:
+            self._scan_regions[0].update(xCenter=xc, yCenter=yc)
+        self._write_focus_fields()
+
+    def _restore_motor_axis(self, last, region):
+        """Set the single-motor axis (motor, centre, range, points) from lastScan."""
+        widgets = getattr(self, "_motor_axis_widgets", None)
+        if not widgets:
+            return
+        ax = widgets[0]
+        motor = last.get('x_motor')
+        if motor and ax["combo"].findText(motor) >= 0:
+            ax["combo"].blockSignals(True)      # its handler re-centres on the motor
+            ax["combo"].setCurrentText(motor)
+            ax["combo"].blockSignals(False)
+        try:
+            ax["center"].setText(f"{float(region['xCenter']):.3f}")
+            ax["range"].setText(f"{float(region['xRange']):g}")
+            ax["npts"].setText(str(max(1, int(region['xPoints']))))
+        except (KeyError, TypeError, ValueError):
+            return
+        self._on_motor_edit()
+
+    def _show_single_motor_file(self, info):
+        """Plot a saved single-motor scan as signal vs. the scanned axis.
+
+        An energy-motor scan stores one point per energy ((n_energies, 1)); any
+        other motor stores one row across its positions ((1, n_points))."""
+        data = info["data"]
+        if data.shape[0] > 1 and data.shape[1] == 1 and info.get("energies") is not None:
+            x, y, label = info["energies"], data[:, 0], "Energy (eV)"
+        else:
+            y = data[0]
+            pos = info.get("positions")
+            x = pos if pos is not None and pos.size == y.size else np.arange(y.size, dtype=float)
+            motor = info.get("motor") or ""
+            unit = self._motor_info.get(motor, {}).get("unit", "")
+            label = f"{motor} ({unit})" if unit else (motor or "position")
+        if not np.asarray(y).size:
+            return False
+        self.image_area.set_curve(x, y, x_label=label, y_label="signal")
+        return True
 
     # Only these drivers produce a plain 2-D raster that maps cleanly onto the
     # Acquisition view's image + spatial/energy region fields (Image and Spiral
@@ -3019,6 +3127,14 @@ class MainWindowDashboard(QMainWindow):
                 self._energy_regions = eregs
                 self._active_energy_region = 0
                 self._load_energy_region(0)
+                # Single-energy mode keeps its own dwell (scan_def.single_dwell),
+                # which the region fields above don't reach — seed it too, or a
+                # single-energy start runs at the default rather than the last
+                # scan's dwell.
+                self.scan_def.single_dwell = eregs[0]['dwell']
+                fld = getattr(self, '_single_dwell_field', None)
+                if fld is not None:
+                    fld.setText(f"{self.scan_def.single_dwell:g}")
 
             sample = last.get('sample')
             if sample and getattr(self, '_sample_field', None):

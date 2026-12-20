@@ -359,9 +359,24 @@ class DashboardImageViewer(QWidget):
 
         self.overlay = _MetadataOverlay(self.iv, logo_path=_ALS_LOGO)
 
+        # 1-D scans (a single-motor scan) are a curve, not an image: a plot
+        # shares the viewer's slot and is shown in place of the ImageView.
+        self.plot = pg.PlotWidget(parent=self)
+        self.plot.setBackground(C["plot_ground"])
+        self.plot.showGrid(x=True, y=True, alpha=0.15)
+        for ax in ("bottom", "left"):
+            self.plot.getAxis(ax).setPen(C["border"])
+            self.plot.getAxis(ax).setTextPen(C["text_faint"])
+        self.curve = self.plot.plot(
+            [], [], pen=pg.mkPen(C["accent"], width=1.6), symbol='o', symbolSize=4,
+            symbolPen=pg.mkPen(C["accent"]), symbolBrush=pg.mkBrush(C["accent"]))
+        self.plot.hide()
+        self.curve_mode = False
+
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.iv)
+        lay.addWidget(self.plot)
 
         # Cursor readout — throttled scene mouse hook (same pattern as the
         # classic browser's detail view).
@@ -370,11 +385,35 @@ class DashboardImageViewer(QWidget):
             slot=self._on_mouse_moved)
 
     # ── display ──────────────────────────────────────────────────────────────
+    def _set_curve_mode(self, on):
+        #: True while a 1-D curve is shown in place of the image.
+        self.curve_mode = bool(on)
+        self.plot.setVisible(on)
+        self.iv.setVisible(not on)
+
+    def view_item(self):
+        """The graphics item on screen — what a PNG export or logbook grab renders."""
+        return self.plot.getPlotItem() if self.curve_mode else self.iv.getView()
+
     def clear(self):
         self._clear_tiles()
         self.clear_roi_boxes()
         self.iv.clear()
+        self.curve.setData([], [])
+        self._set_curve_mode(False)
         self.overlay.set_visible(False)
+
+    def show_curve(self, x, y, x_label="position", y_label="signal"):
+        """Show a 1-D trace (a single-motor scan) as a plot of signal vs. axis."""
+        self._clear_tiles()
+        x = np.asarray(x, dtype=float).ravel()
+        y = np.asarray(y, dtype=float).ravel()
+        n = min(x.size, y.size)
+        self.curve.setData(x[:n], y[:n])
+        self.plot.setLabel("bottom", x_label)
+        self.plot.setLabel("left", y_label)
+        self.plot.enableAutoRange()
+        self._set_curve_mode(True)
 
     def _clear_tiles(self):
         for it in self._tile_items:
@@ -385,6 +424,7 @@ class DashboardImageViewer(QWidget):
                    aspect_locked=True):
         """Show a single 2-D frame positioned in physical (µm) coordinates."""
         self._clear_tiles()
+        self._set_curve_mode(False)
         self.iv.getView().setAspectLocked(aspect_locked)
         self.iv.setImage(_oriented(np.asarray(data2d, dtype=float)),
                          pos=pos, scale=scale, autoLevels=True)
@@ -394,6 +434,7 @@ class DashboardImageViewer(QWidget):
         """Show a 3-D stack (n_frames, y, x); the ImageView index selects the
         frame.  Returns the number of frames."""
         self._clear_tiles()
+        self._set_curve_mode(False)
         arr = np.asarray(data3d, dtype=float)
         self.iv.getView().setAspectLocked(aspect_locked)
         if pg.getConfigOption("imageAxisOrder") == "row-major":
@@ -409,6 +450,7 @@ class DashboardImageViewer(QWidget):
         ``(img_2d, x_scale, y_scale, (x0, y0), x_range)`` — the classic
         browser's tiled representation."""
         self._clear_tiles()
+        self._set_curve_mode(False)
         self.iv.clear()
         self.iv.getView().setAspectLocked(True)
         for img_2d, x_scale, y_scale, pos_i, _xr in tile_list:
@@ -1170,6 +1212,8 @@ class BrowserApp(QWidget):
                 float(xp.min()) if xp.size else 0.0,
                 float(yp.min()) if yp.size else 0.0)
 
+            motor = (_h5str(hf["entry0/default/motor_name_x"][()])
+                     if "entry0/default/motor_name_x" in hf else "")
             for det in instr.keys():
                 g = hf[f"entry0/instrument/{det}"]
                 if _h5str(g.attrs.get("type", b"")) != "photon":
@@ -1178,7 +1222,11 @@ class BrowserApp(QWidget):
                 if path not in hf:
                     continue
                 data = hf[path][()]
-                if self._is_spectrum:
+                curve = (None if self._is_spectrum
+                         else self._one_d_curve(data, xp, energies, motor))
+                if curve is not None:
+                    self._det_data[det] = curve
+                elif self._is_spectrum:
                     if data.ndim == 3:
                         d2 = data[:, 0, :]
                     elif data.ndim == 2:
@@ -1202,6 +1250,26 @@ class BrowserApp(QWidget):
                     ys = y_range / ny if ny and y_range > 0 else 1.0
                     self._det_data[det] = (data, xs, ys, x_range)
 
+    @staticmethod
+    def _one_d_curve(data, positions, energies, motor):
+        """``("curve", x, y, x_label)`` for a scan with a single row of points — a
+        single-motor scan — or None for anything that is an image.
+
+        A motor scan stores one row across its positions, (1, 1, n); one whose
+        motor is the energy stores one point per energy, (n_e, 1, 1)."""
+        arr = np.asarray(data, dtype=float)
+        if arr.ndim == 3 and arr.shape[1] == 1:
+            arr = arr[:, 0, :]
+        if arr.ndim != 2 or arr.size < 2:
+            return None
+        if arr.shape[0] == 1:
+            y = arr[0]
+            x = positions if positions.size == y.size else np.arange(y.size, dtype=float)
+            return ("curve", x, y, motor or "position")
+        if arr.shape[1] == 1 and energies.size == arr.shape[0]:
+            return ("curve", energies, arr[:, 0], "Energy (eV)")
+        return None
+
     def _on_detector_changed(self, index):
         if index < 0:
             return
@@ -1210,6 +1278,15 @@ class BrowserApp(QWidget):
         if det not in self._det_data:
             return
         aspect = not self._is_spectrum
+
+        entry = self._det_data[det]
+        # Image entries start with an array, so test the type before comparing.
+        if isinstance(entry, tuple) and entry and isinstance(entry[0], str) \
+                and entry[0] == "curve":
+            _, x, y, x_label = entry
+            self.viewer.show_curve(x, y, x_label=x_label, y_label=det)
+            self._set_frame_nav(1, 0)
+            return
 
         if self._is_tiled:
             tiles = self._det_data[det]
@@ -1502,7 +1579,7 @@ class BrowserApp(QWidget):
             return
         try:
             from pyqtgraph.exporters import ImageExporter
-            exporter = ImageExporter(self.viewer.iv.getView())
+            exporter = ImageExporter(self.viewer.view_item())
             exporter.export(path)
             self._status_lbl.setText(f"Saved {os.path.basename(path)}")
         except Exception as e:
@@ -1530,6 +1607,8 @@ class BrowserApp(QWidget):
 
     def _grab_view_image(self):
         """Grab the current viewer render as a QImage for the logbook."""
+        if self.viewer.curve_mode:
+            return self.viewer.plot.grab().toImage()
         try:
             return self.viewer.iv.getView().grab().toImage()
         except Exception:

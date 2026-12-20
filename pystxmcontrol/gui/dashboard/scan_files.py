@@ -168,6 +168,56 @@ def load_last_scan(path):
         return None
 
 
+def _h5_text(raw):
+    """A string field as writeNX stores it: possibly a length-1 array, possibly bytes."""
+    v = raw[0] if (hasattr(raw, "__len__") and not isinstance(raw, (bytes, str))
+                   and len(raw)) else raw
+    return v.decode() if isinstance(v, (bytes, np.bytes_)) else str(v)
+
+
+def read_line_scan(path):
+    """Read a one-line scan (Line Spectrum, Single Motor) for display at startup.
+
+    Returns a dict with ``scan_type`` (str or None), ``data`` (2-D,
+    ``(n_energies, n_points)`` — the file's ``(n_energies, 1, n_points)`` without its
+    single row), ``positions`` (1-D, the scanned axis), ``energies`` (1-D) and
+    ``motor`` (the scanned motor's name, or ""), or None if the file has no such
+    data.  The primary-frame readers above keep only the first energy, which for
+    these scans is a single row."""
+    try:
+        import h5py
+        with h5py.File(path, "r") as f:
+            base = next((b for b in ("entry0/default", "entry0/counter0")
+                         if b + "/data" in f), None)
+            if base is None:
+                return None
+            data = np.asarray(f[base + "/data"][()], dtype=float)
+            if data.ndim == 3:
+                if data.shape[1] != 1:
+                    return None
+                data = data[:, 0, :]
+            elif data.ndim == 1:
+                data = data[np.newaxis, :]
+            if data.ndim != 2 or not data.size:
+                return None
+
+            def read(name):
+                key = f"{base}/{name}"
+                return np.asarray(f[key][()], dtype=float).ravel() if key in f else None
+
+            return {
+                "scan_type": (_h5_text(f[base + "/stxm_scan_type"][()])
+                              if base + "/stxm_scan_type" in f else None),
+                "data": data,
+                "positions": read("sample_x"),
+                "energies": read("energy"),
+                "motor": (_h5_text(f[base + "/motor_name_x"][()])
+                          if base + "/motor_name_x" in f else ""),
+            }
+    except Exception:
+        return None
+
+
 def read_scan_file(path):
     """Read the metadata a loaded ``.stxm`` scan needs to seed the Acquisition view:
     scan type, primary 2-D frame, physical extent, energy list and dwell.
