@@ -36,7 +36,8 @@ class LogbookTools:
             attach: which image to embed (grayscale, autoscaled):
                 "scan"     — the most recent live scan image (default);
                 "computed" — the most recent image produced by a calculation tool, e.g. the
-                             two-energy elemental/difference map from count_element_particles
+                             two-energy elemental/difference map from calculate_element_map or
+                             count_element_particles
                              or the NNMF cluster map + spectra figure from analyze_energy_stack.
                              Use this to save a computed result, not a raw scan;
                 "file"     — an image file from disk, named by image_path. Use this for a
