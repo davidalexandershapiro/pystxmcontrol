@@ -83,6 +83,8 @@ class rotatingPiezo(motor):
         self._padMaximum = 5.0
         self._padMinimum = 0.4
         self.dim = 2
+        self._loaded_direction = "forward"     # as last passed to update_trajectory
+        self._loaded_include_return = False
         self.npositions = 0
         self.positions = (np.zeros(0), np.zeros(0))
 
@@ -268,6 +270,8 @@ class rotatingPiezo(motor):
         """
         ang = self.angle
         ctrl = self._piezo_controller
+        self._loaded_direction = direction
+        self._loaded_include_return = include_return
 
         if self.lineMode == 'arbitrary':
             u = np.asarray(self.trajectory_x_positions, dtype=float)
@@ -343,11 +347,38 @@ class rotatingPiezo(motor):
         u, v = stage_to_scan(x, y, self.angle)
         return u + offset[0], v + offset[1]
 
+    def _reanchor_line(self):
+        """Shift the loaded line onto the stage's current position before running it.
+
+        The image routine loads the line once per region, at the first line's v, and
+        then steps v with RotY between lines.  With no rotation that is harmless: the
+        line has no physical Y extent and the MCL runs it as a 1-D X waveform, leaving
+        Y where the move put it.  Rotated, the waveform drives physical Y as well, so a
+        line loaded at the first v would drag Y back there on every line.  Here the
+        line is moved, perpendicular to itself, by however far the stage now sits from
+        it, and reloaded.  A routine that places the stage on its line (focus, line
+        spectrum) has no offset, and nothing is reloaded.
+        """
+        (u0, v0), (u1, v1) = self.trajectory_start, self.trajectory_stop
+        length = math.hypot(u1 - u0, v1 - v0)
+        if length == 0:
+            return
+        nu, nv = -(v1 - v0) / length, (u1 - u0) / length   # unit normal to the line
+        u, v = self._scan_setpoint()
+        off = (u - u0) * nu + (v - v0) * nv
+        if abs(off) < 1e-4:                                  # 0.1 nm
+            return
+        self.trajectory_start = (u0 + off * nu, v0 + off * nv)
+        self.trajectory_stop = (u1 + off * nu, v1 + off * nv)
+        self.update_trajectory(direction=self._loaded_direction,
+                               include_return=self._loaded_include_return)
+
     def moveLine(self, **kwargs):
         """Run the loaded line; self.positions = measured (u, v) in the scan frame."""
         offset = kwargs.get("coarse_offset", (0., 0.))
         ctrl = self._piezo_controller
         if self.lineMode == 'continuous':
+            self._reanchor_line()
             if not self.simulation:
                 measured = ctrl.trigger_1d_waveform() if self.dim == 1 else ctrl.acquire_xy()
                 self.positions = self._measured_to_scan(measured, offset)

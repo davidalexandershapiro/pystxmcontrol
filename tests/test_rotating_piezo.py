@@ -33,6 +33,14 @@ class FakeMCL(mclController):
         ax = (self.ax1pos, self.ax2pos)
         return ax[self.getAxis('x') - 1], ax[self.getAxis('y') - 1]
 
+    def setup_1d_waveform(self, axis, npositions, dwell, positions):
+        self.totalpositions = np.asarray(positions, dtype=float)
+        return 0
+
+    def trigger_1d_waveform(self, axis='x'):
+        y = self.read(self.getAxis('y'))
+        return [self.totalpositions.copy(), np.ones(self.totalpositions.shape) * y]
+
 
 def make_pair(angle, controller=None, simulation=True):
     ctrl = controller or mclController(simulation=True)
@@ -116,6 +124,9 @@ def test_flyscan_line_rotated_and_read_back_in_scan_frame(angle):
     assert (m.xpad, m.ypad) == pytest.approx((m.pad, 0.0))
     assert m.trajectory_trigger == (-5.0, 2.0)
 
+    # As every scan routine does, put the stage on the line's padded start first.
+    m.moveTo(-5.0 - m.xpad)
+    rot["RotY"].moveTo(2.0)
     m.moveLine()
     u, v = m.positions
     assert np.allclose(v, 2.0)
@@ -127,3 +138,67 @@ def test_scan_routine_interface():
     assert rot["RotX"].decompose_range(-4.0, 6.0) == (1, 0.0, -4.0, 6.0)
     rot["RotX"].move_coarse_to_fine_range(-4.0, 6.0)  # no-op, must not raise
     assert rot["RotX"].coarsePos == 0.0
+
+
+def _run_image_lines(angle, line_vs, include_return=True):
+    """Drive the motors the way LinearImageScan does: the trajectory is loaded
+    once per region at the first line's v, then each line moves RotX to the
+    padded start, RotY to the line's v, and runs the line.  Returns the
+    scan-frame positions the stage was driven through on each line."""
+    ctrl = FakeMCL()
+    _, rot = make_pair(angle, controller=ctrl, simulation=False)
+    m, my = rot["RotX"], rot["RotY"]
+    m.trajectory_start, m.trajectory_stop = (-5.0, line_vs[0]), (5.0, line_vs[0])
+    m.trajectory_pixel_count, m.trajectory_pixel_dwell = 50, 1.0
+    m.lineMode = "continuous"
+    m.update_trajectory(include_return=include_return)
+    start_u = m.trajectory_start[0] - m.xpad
+    lines = []
+    for v in line_vs:
+        m.moveTo(start_u)
+        my.moveTo(v)
+        m.moveLine()
+        lines.append(m.positions)
+    return lines
+
+
+@pytest.mark.parametrize("include_return", [True, False])
+@pytest.mark.parametrize("angle", [0.2, 25.0, -60.0])
+def test_image_lines_are_driven_at_their_own_v(angle, include_return):
+    """Regression: the line waveform was loaded once per region, so at a
+    non-zero angle (where it drives physical Y too) every line was run at the
+    first line's v, displacing Y by a growing amount each line."""
+    line_vs = [-4.0, -2.0, 0.0, 2.0, 4.0]
+    for v_line, (u, v) in zip(line_vs, _run_image_lines(angle, line_vs, include_return)):
+        n = 50   # the scanned part of the waveform; the return follows it
+        assert np.allclose(v[:n], v_line, atol=1e-9), (v_line, v[:n].min(), v[:n].max())
+        assert u[0] < u[n - 1]
+
+
+def test_image_lines_at_angle_zero_unchanged():
+    """At angle 0 the line has no physical Y extent: the 1-D path, as before."""
+    line_vs = [-1.0, 0.0, 1.0]
+    for v_line, (u, v) in zip(line_vs, _run_image_lines(0.0, line_vs)):
+        assert np.allclose(v, v_line)
+
+
+@pytest.mark.parametrize("angle", [0.0, 25.0])
+def test_line_the_stage_is_on_is_not_reloaded(angle, monkeypatch):
+    """Focus and line-spectrum scans move the stage onto the padded start of
+    their (possibly angled) line before each run: the line must run as loaded."""
+    ctrl = FakeMCL()
+    _, rot = make_pair(angle, controller=ctrl, simulation=False)
+    m = rot["RotX"]
+    m.trajectory_start, m.trajectory_stop = (-3.0, -1.0), (4.0, 2.5)   # angled line
+    m.trajectory_pixel_count, m.trajectory_pixel_dwell = 40, 1.0
+    m.lineMode = "continuous"
+    m.update_trajectory(include_return=False)
+    m.moveTo(m.trajectory_start[0] - m.xpad)
+    rot["RotY"].moveTo(m.trajectory_start[1] - m.ypad)
+    calls = []
+    monkeypatch.setattr(ctrl, "setup_trajectory",
+                        lambda *a, **k: calls.append(a))
+    loaded = (m.trajectory_start, m.trajectory_stop)
+    m.moveLine()
+    assert calls == []
+    assert (m.trajectory_start, m.trajectory_stop) == loaded
