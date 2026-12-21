@@ -69,6 +69,20 @@ def region_scan_dict(r):
     }
 
 
+def dwells_from_last_scan(last):
+    """A :meth:`ScanDefinition.dwells` snapshot from a ``lastScan`` entry (the
+    server's record of the last scan of one type), or None if it has no energy
+    regions.  The Single dwell is the first region's."""
+    regions = (last or {}).get('energy_regions') or {}
+    try:
+        dwells = [float(r['dwell']) for r in regions.values() if 'dwell' in r]
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not dwells:
+        return None
+    return {'single': dwells[0], 'regions': dwells}
+
+
 def line_endpoints(xc, yc, length, angle_deg, n):
     """Endpoints of an ``n``-point scan line of ``length`` at ``angle_deg``,
     centred on ``(xc, yc)``.
@@ -221,6 +235,28 @@ class ScanDefinition:
         sm.set('single_energy', True)
         sm.set('energy_list', None)
         return e0
+
+    # ── dwell per scan type ─────────────────────────────────────────────
+    # Dwell depends on the kind of scan (an image is usually under 1 ms, a
+    # ptychography or motor scan 10 ms or more), so the window keeps one of
+    # these snapshots per scan type and puts it back when that type is chosen.
+    def dwells(self):
+        """Snapshot of every dwell the user can set: the Single dwell and each
+        energy region's."""
+        return {'single': float(self.single_dwell),
+                'regions': [float(r['dwell']) for r in self.energy_regions or []]}
+
+    def apply_dwells(self, saved):
+        """Put a :meth:`dwells` snapshot back.  Energy regions take their own
+        saved dwell by position; regions beyond the saved list take its last."""
+        if not saved:
+            return
+        if saved.get('single') is not None:
+            self.single_dwell = float(saved['single'])
+        regs = saved.get('regions') or []
+        if regs:
+            for i, r in enumerate(self.energy_regions or []):
+                r['dwell'] = float(regs[min(i, len(regs) - 1)])
 
     # ── focus / line geometry ───────────────────────────────────────────
     def ensure_focus_region(self, z_center=0.0):

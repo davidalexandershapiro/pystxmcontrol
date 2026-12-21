@@ -347,3 +347,90 @@ def test_a1_is_editable_only_in_staff_mode(dashboard, stored_password,
     dashboard._a1_field.setText("13.5")
     dashboard._a1_field.returnPressed.emit()
     assert sent == [("Energy", "A1", 13.5)]
+
+
+# ── dwell per scan type ─────────────────────────────────────────────────────
+
+def _set_single_dwell(win, value):
+    win._single_dwell_field.setText(f"{value}")
+    win._single_dwell_field.editingFinished.emit()
+
+
+def test_each_scan_type_keeps_its_own_dwell(dashboard):
+    """Image scans run well under 1 ms and motor scans at 10 ms or more, so a
+    dwell set for one type must not carry over to the other."""
+    dashboard.scan_type.setCurrentText("Image")
+    _set_single_dwell(dashboard, 0.5)
+    dashboard.scan_type.setCurrentText("Single Motor")
+    _set_single_dwell(dashboard, 20)
+    dashboard.scan_type.setCurrentText("Image")
+    assert dashboard._single_dwell_field.text() == "0.5"
+    assert dashboard.scan_def.single_dwell == 0.5
+    dashboard.scan_type.setCurrentText("Single Motor")
+    assert dashboard._single_dwell_field.text() == "20"
+    assert dashboard.scan_def.single_dwell == 20
+
+
+def test_region_dwells_follow_the_scan_type(dashboard):
+    dashboard._set_energy_mode(single=False)
+    dashboard.scan_type.setCurrentText("Image")
+    dashboard._energy_fields['dwell'].setText("0.8")
+    dashboard._energy_fields['dwell'].editingFinished.emit()
+    dashboard.scan_type.setCurrentText("Double Motor")
+    dashboard._energy_fields['dwell'].setText("12")
+    dashboard._energy_fields['dwell'].editingFinished.emit()
+    dashboard.scan_type.setCurrentText("Image")
+    assert dashboard._energy_fields['dwell'].text() == "0.8"
+    assert dashboard._energy_regions[0]['dwell'] == 0.8
+
+
+def test_first_visit_takes_the_last_scans_dwell(dashboard):
+    """A type not yet used this session starts from the dwell its last scan
+    ran with, which the server keeps in lastScan."""
+    dashboard.controller.client.main_config = {'lastScan': {'Double Motor': {
+        'energy_regions': {'EnergyRegion1': {'dwell': 15.0}}}}}
+    dashboard.scan_type.setCurrentText("Image")
+    _set_single_dwell(dashboard, 0.5)
+    dashboard.scan_type.setCurrentText("Double Motor")
+    assert dashboard.scan_def.single_dwell == 15.0
+    assert dashboard._single_dwell_field.text() == "15"
+
+
+def test_type_with_no_history_keeps_the_current_dwell(dashboard):
+    dashboard.scan_type.setCurrentText("Image")
+    _set_single_dwell(dashboard, 3)
+    dashboard.scan_type.setCurrentText("Focus")
+    assert dashboard.scan_def.single_dwell == 3
+
+
+def _overlaps(widgets):
+    rects = [w.geometry() for w in widgets]
+    return any(a.intersects(b) for i, a in enumerate(rects) for b in rects[i + 1:])
+
+
+def test_scan_option_checkboxes_spread_across_the_row(dashboard, qapp):
+    dashboard.resize(1700, 1000)
+    dashboard.show()
+    qapp.processEvents()
+    row = dashboard._scan_checks_row
+    boxes = list(dashboard._scan_checks.values())
+    assert row.columns == len(boxes)
+    assert not _overlaps(boxes)
+    # spread: the last box ends near the row's right edge, not packed left
+    assert boxes[-1].geometry().right() > row.width() - 40
+
+
+@pytest.mark.parametrize("width", [440, 380, 300, 200])
+def test_scan_option_checkboxes_wrap_instead_of_overlapping(qapp, width):
+    """A fixed-width column narrower than the labels (a wider font is enough)
+    must wrap the row, never overlap the boxes."""
+    from PySide6.QtWidgets import QCheckBox
+    from pystxmcontrol.gui.dashboard.widgets import SpreadRow
+    boxes = [QCheckBox(t) for t in ("autofocus", "show ROI", "tiled",
+                                    "defocus", "double exposure")]
+    row = SpreadRow(boxes)
+    row.resize(width, 200)
+    row.show()
+    qapp.processEvents()
+    assert not _overlaps(boxes)
+    assert all(b.width() >= b.sizeHint().width() for b in boxes) or row.columns == 1

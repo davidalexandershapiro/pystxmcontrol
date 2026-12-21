@@ -17,10 +17,10 @@ the ``role`` property and the object names set here.
 """
 
 from PySide6.QtWidgets import (
-    QFrame, QLabel, QLineEdit, QPushButton, QButtonGroup,
+    QFrame, QLabel, QLineEdit, QPushButton, QButtonGroup, QWidget,
     QVBoxLayout, QHBoxLayout, QGridLayout,
 )
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QSize
 
 from pystxmcontrol.gui.dashboard.theme import C
 
@@ -191,3 +191,81 @@ def style_plot(pw):
         pw.getAxis(ax).setPen(C["plot_axis"])
         pw.getAxis(ax).setTextPen(C["plot_text"])
     return pw
+
+
+class SpreadRow(QWidget):
+    """A row of small widgets (checkboxes) spread evenly across the available
+    width, which wraps onto more rows when one row would not fit.
+
+    A plain QHBoxLayout inside a fixed-width column overlaps its widgets once
+    their text is wider than the column (a wider font on another platform is
+    enough), so this lays them out in a grid whose column count follows the
+    width it is given."""
+
+    def __init__(self, widgets, spacing=12, parent=None):
+        super().__init__(parent)
+        self._widgets = list(widgets)
+        self._spacing = spacing
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setHorizontalSpacing(spacing)
+        self._grid.setVerticalSpacing(6)
+        self._columns = 0
+        self._arrange(len(self._widgets))
+
+    @property
+    def columns(self):
+        return self._columns
+
+    def _row_width(self, columns):
+        """Width a layout of ``columns`` columns needs: the widest widget of each
+        column, plus the spacing between them."""
+        hints = [w.sizeHint().width() for w in self._widgets]
+        cols = [max(hints[c::columns]) for c in range(columns)]
+        return sum(cols) + self._spacing * (columns - 1)
+
+    def _columns_for(self, width):
+        for columns in range(len(self._widgets), 1, -1):
+            if self._row_width(columns) <= width:
+                return columns
+        return 1
+
+    def _arrange(self, columns):
+        """Lay the widgets out in ``columns`` equal-stretch columns and size the
+        row for that many rows (fixed heights: the grid alone reports one row's
+        height to the parent layout, which then squeezes the row to nothing)."""
+        if not self._widgets:
+            return
+        if columns != self._columns:
+            self._columns = columns
+            for w in self._widgets:
+                self._grid.removeWidget(w)
+            for c in range(self._grid.columnCount()):
+                self._grid.setColumnStretch(c, 0)
+            for i, w in enumerate(self._widgets):
+                self._grid.addWidget(w, i // columns, i % columns)
+            for c in range(columns):
+                self._grid.setColumnStretch(c, 1)
+        rows = -(-len(self._widgets) // columns)
+        h = max(w.sizeHint().height() for w in self._widgets)
+        self.setFixedHeight(rows * h + (rows - 1) * self._grid.verticalSpacing())
+        # Never ask for more width than two rows need, so a fixed-width parent
+        # can always fit the row without overlap.
+        self.setMinimumWidth(self._row_width(-(-len(self._widgets) // 2)))
+
+    def _rearrange(self):
+        self._arrange(self._columns_for(self.width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._rearrange()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._rearrange()      # size hints are final once styled
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        from PySide6.QtCore import QEvent
+        if event.type() in (QEvent.StyleChange, QEvent.FontChange):
+            self._rearrange()

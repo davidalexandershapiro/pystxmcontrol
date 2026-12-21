@@ -38,8 +38,8 @@ from pystxmcontrol.gui.dashboard import motor_info as mi
 from pystxmcontrol.gui.dashboard import scan_stats
 from pystxmcontrol.gui.dashboard import staff_auth as auth
 from pystxmcontrol.gui.dashboard.scan_definition import (
-    ScanDefinition, energy_n, flat_scan, motor_scan_region, osa_focus_scan_region,
-    region_scan_dict,
+    ScanDefinition, dwells_from_last_scan, energy_n, flat_scan, motor_scan_region,
+    osa_focus_scan_region, region_scan_dict,
     resolve_daq_list,
 )
 from pystxmcontrol.gui.dashboard.detector_panel import DetectorPanel
@@ -89,6 +89,10 @@ class MainWindowDashboard(QMainWindow):
         # actions via cursor_position().  None until the user clicks.
         self._cursor_state = None
         self._cursor_um = None
+        # Dwell per scan type (see _swap_scan_type_dwell): the dwells last used
+        # with each type this session, and the type the dwell fields now hold.
+        self._dwells_by_type = {}
+        self._dwell_scan_type = None
 
         # Phase 1: optionally connect to the live server via MainController.
         # The client blocks in its constructor waiting for get_config, so we
@@ -442,6 +446,9 @@ class MainWindowDashboard(QMainWindow):
         was_current = self.view_stack.currentIndex() == 0
         self._image_seeded = False
         new = self._build_acquisition_view()
+        # The fresh dwell fields belong to the rebuilt combo's selection, whose
+        # names may differ from the old list (offline vs server scan types).
+        self._dwell_scan_type = self.scan_type.currentText()
         self.view_stack.insertWidget(0, new)   # old shifts to index 1
         self.view_stack.removeWidget(old)
         old.deleteLater()
@@ -886,8 +893,6 @@ class MainWindowDashboard(QMainWindow):
         self._last_image_scan_type = None    # combo returns here after a line scan
 
         # Checkboxes on their own row …
-        checks = QHBoxLayout()
-        checks.setSpacing(7)
         self._scan_checks = {}
         # The spectrum ROI is no longer a checkbox here — it is driven by the
         # Profile panel's Spectrum tab (see _switch_profile), which shows the ROI
@@ -898,12 +903,12 @@ class MainWindowDashboard(QMainWindow):
             cb = QCheckBox(name)
             cb.setChecked(on)
             cb.setCursor(Qt.PointingHandCursor)
-            checks.addWidget(cb)
             self._scan_checks[name] = cb
         self._scan_checks["show ROI"].toggled.connect(
             lambda _on: self._refresh_spatial_image())
-        checks.addStretch(1)
-        v.addLayout(checks)
+        # Spread across the panel; wraps to two rows if the labels don't fit.
+        self._scan_checks_row = dw.SpreadRow(self._scan_checks.values())
+        v.addWidget(self._scan_checks_row)
 
         # … and the region add/remove buttons on a row below (so neither is
         # squeezed by the other).
@@ -3125,6 +3130,12 @@ class MainWindowDashboard(QMainWindow):
 
             if not energy:
                 return
+            # The energy fields are about to hold this scan type's values: keep
+            # the dwells they hold now for the type they belong to.
+            if self._dwell_scan_type not in (None, scan_type):
+                cur = self._capture_dwells()
+                if cur is not None:
+                    self._dwells_by_type[self._dwell_scan_type] = cur
             eregs = []
             for e in (last.get('energy_regions') or {}).values():
                 start = float(e.get('start', 0.0)); stop = float(e.get('stop', 0.0))
@@ -3144,6 +3155,8 @@ class MainWindowDashboard(QMainWindow):
                 fld = getattr(self, '_single_dwell_field', None)
                 if fld is not None:
                     fld.setText(f"{self.scan_def.single_dwell:g}")
+                self._dwell_scan_type = scan_type
+                self._dwells_by_type[scan_type] = self.scan_def.dwells()
 
             sample = last.get('sample')
             if sample and getattr(self, '_sample_field', None):
@@ -4552,7 +4565,55 @@ class MainWindowDashboard(QMainWindow):
                     lambda w=w, k=key: dw.set_highlight(
                         w, "on" if k in (self._scan_groups_lit or ()) else ""))
 
+    def _last_scan_entry(self, scan_type):
+        """The server's ``lastScan`` record for ``scan_type``, or {}."""
+        client = getattr(self.controller, 'client', None)
+        main_cfg = getattr(client, 'main_config', None) or {}
+        return (main_cfg.get('lastScan') or {}).get(scan_type) or {}
+
+    def _capture_dwells(self):
+        """Read the dwell fields into the scan definition and return its dwell
+        snapshot (None before the energy controls exist)."""
+        if not getattr(self, '_energy_fields', None):
+            return None
+        self._read_single_dwell()
+        if self._energy_regions:
+            self._energy_regions[self._active_energy_region] = \
+                self._read_energy_fields()
+        return self.scan_def.dwells()
+
+    def _show_dwells(self):
+        """Put the scan definition's dwells back into the fields."""
+        fld = getattr(self, '_single_dwell_field', None)
+        if fld is not None:
+            fld.setText(f"{self.scan_def.single_dwell:g}")
+        if self._energy_regions:
+            self._energy_fields['dwell'].setText(
+                f"{self._energy_regions[self._active_energy_region]['dwell']:g}")
+
+    def _swap_scan_type_dwell(self, scan_type):
+        """Dwell is specific to the kind of scan (an image is usually under
+        1 ms, ptychography and motor scans 10 ms or more), so each scan type
+        keeps its own: remember the dwells the fields hold for the type they
+        belong to, then show the new type's — the ones last used with it this
+        session, else those of its last scan (``lastScan``), else leave them."""
+        owner = self._dwell_scan_type
+        if owner == scan_type:
+            return
+        current = self._capture_dwells()
+        if current is None:
+            return
+        if owner is not None:
+            self._dwells_by_type[owner] = current
+        self._dwell_scan_type = scan_type
+        saved = (self._dwells_by_type.get(scan_type)
+                 or dwells_from_last_scan(self._last_scan_entry(scan_type)))
+        if saved:
+            self.scan_def.apply_dwells(saved)
+            self._show_dwells()
+
     def _on_scan_type(self, text):
+        self._swap_scan_type_dwell(text)
         ptycho = "Ptycho" in text
         focus = self._scan_is_focus(text)
         ls = self._scan_is_line_spectrum(text)
