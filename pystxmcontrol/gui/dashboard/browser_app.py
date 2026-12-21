@@ -297,7 +297,7 @@ class BrowserTile(QFrame):
         border = C["ok"] if self._marked else (C["accent"] if sel else C["border"])
         self.setStyleSheet(
             f"QFrame#browserTile {{background:"
-            f"{'#131a20' if sel else C['panel_footer']};"
+            f"{C['tile_selected'] if sel else C['panel_footer']};"
             f"border:1px solid {border};"
             "border-radius:6px;}")
         self.name_lbl.setStyleSheet(
@@ -354,8 +354,8 @@ class DashboardImageViewer(QWidget):
         # and seed its gradient from the colormap pills.
         self.hist = self.iv.ui.histogram
         self.hist.setBackground(C["plot_ground"])
-        self.hist.axis.setPen(C["border"])
-        self.hist.axis.setTextPen(C["text_faint"])
+        self.hist.axis.setPen(C["plot_axis"])
+        self.hist.axis.setTextPen(C["plot_text"])
         self.hist.gradient.loadPreset(self._PRESET.get(cmap, "grey"))
 
         self.overlay = _MetadataOverlay(self.iv, logo_path=_ALS_LOGO)
@@ -366,11 +366,11 @@ class DashboardImageViewer(QWidget):
         self.plot.setBackground(C["plot_ground"])
         self.plot.showGrid(x=True, y=True, alpha=0.15)
         for ax in ("bottom", "left"):
-            self.plot.getAxis(ax).setPen(C["border"])
-            self.plot.getAxis(ax).setTextPen(C["text_faint"])
+            self.plot.getAxis(ax).setPen(C["plot_axis"])
+            self.plot.getAxis(ax).setTextPen(C["plot_text"])
         self.curve = self.plot.plot(
-            [], [], pen=pg.mkPen(C["accent"], width=1.6), symbol='o', symbolSize=4,
-            symbolPen=pg.mkPen(C["accent"]), symbolBrush=pg.mkBrush(C["accent"]))
+            [], [], pen=pg.mkPen(C["plot_accent"], width=1.6), symbol='o', symbolSize=4,
+            symbolPen=pg.mkPen(C["plot_accent"]), symbolBrush=pg.mkBrush(C["plot_accent"]))
         self.plot.hide()
         self.curve_mode = False
 
@@ -497,7 +497,7 @@ class DashboardImageViewer(QWidget):
         view.addItem(rect, ignoreBounds=True)
         self._roi_items.append(rect)
         if label:
-            text = pg.TextItem(label, color=C["canvas"], anchor=(0, 0),
+            text = pg.TextItem(label, color=C["on_bright"], anchor=(0, 0),
                                fill=pg.mkBrush(qcolor))
             text.setPos(x, y + h)       # top-left corner (y increases upward)
             view.addItem(text, ignoreBounds=True)

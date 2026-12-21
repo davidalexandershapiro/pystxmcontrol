@@ -23,11 +23,12 @@ from PySide6.QtWidgets import (
     QStackedWidget, QButtonGroup, QSizePolicy,
     QMessageBox, QFileDialog, QInputDialog, QMenu,
 )
-from PySide6.QtGui import QPixmap, QFont, QIntValidator, QCursor
+from PySide6.QtGui import QPixmap, QFont, QIntValidator, QCursor, QActionGroup
 from PySide6.QtCore import Qt, QTimer
 
 import pyqtgraph as pg
 
+from pystxmcontrol.gui.dashboard import theme as dash_theme
 from pystxmcontrol.gui.dashboard.theme import (
     C, build_stylesheet,
     mono_font, sans_font, TravelBar, ProgressBar, EnergyRegionStrip,
@@ -600,6 +601,14 @@ class MainWindowDashboard(QMainWindow):
         modew = QWidget()
         mv = QHBoxLayout(modew)
         mv.setContentsMargins(20, 0, 20, 0)
+        mv.setSpacing(8)
+        # Theme menu: the choice is saved and applied at the next start.
+        self.theme_btn = QPushButton("Theme")
+        self.theme_btn.setObjectName("modeToggle")
+        self.theme_btn.setCursor(Qt.PointingHandCursor)
+        self.theme_btn.setToolTip("Colour theme (applies the next time the dashboard starts)")
+        self.theme_btn.setMenu(self._build_theme_menu())
+        mv.addWidget(self.theme_btn)
         self.mode_btn = QPushButton("User mode")
         self.mode_btn.setObjectName("modeToggle")
         self.mode_btn.setCursor(Qt.PointingHandCursor)
@@ -1448,7 +1457,7 @@ class MainWindowDashboard(QMainWindow):
         rv.setContentsMargins(6, 12, 8, 12)
         rv.setSpacing(6)
         self.hist_lut = pg.HistogramLUTWidget()
-        self.hist_lut.setBackground(C["panel_footer"])
+        self.hist_lut.setBackground(C["hist_ground"])
         self.hist_lut.setImageItem(self.image_area.img)
         self.hist_lut.gradient.loadPreset("grey")
         # Keep the mosaic's secondary tiles in LUT/levels sync with the primary.
@@ -1458,8 +1467,8 @@ class MainWindowDashboard(QMainWindow):
             lambda _h: self.image_area.sync_lut_levels())
         for ax in ("axis",):
             try:
-                self.hist_lut.axis.setPen(C["border"])
-                self.hist_lut.axis.setTextPen(C["text_faint"])
+                self.hist_lut.axis.setPen(C["plot_axis"])
+                self.hist_lut.axis.setTextPen(C["plot_text"])
             except Exception:
                 pass
         rv.addWidget(self.hist_lut, 1)
@@ -1582,8 +1591,8 @@ class MainWindowDashboard(QMainWindow):
         pw.setLabel("left", "mean signal")
         self._spectrum_plot = pw
         self._spectrum_curve = pw.plot(
-            [], [], pen=pg.mkPen(C["accent"], width=2),
-            symbol='o', symbolSize=5, symbolBrush=C["accent"], symbolPen=None)
+            [], [], pen=pg.mkPen(C["plot_accent"], width=2),
+            symbol='o', symbolSize=5, symbolBrush=C["plot_accent"], symbolPen=None)
         return pw
 
     def _update_roi_spectrum(self):
@@ -4270,6 +4279,35 @@ class MainWindowDashboard(QMainWindow):
         if hasattr(self, "motor_layout"):
             self._repopulate_motors()
         self._update_begin_enabled()
+
+    def _build_theme_menu(self):
+        """Menu of the available themes, with the one to be used at the next
+        start checked."""
+        menu = QMenu(self)
+        group = QActionGroup(menu)
+        group.setExclusive(True)
+        saved = dash_theme.saved_theme()
+        for name, label in dash_theme.THEME_LABELS.items():
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(name == saved)
+            act.setData(name)
+            group.addAction(act)
+        group.triggered.connect(self._on_theme_chosen)
+        return menu
+
+    def _on_theme_chosen(self, action):
+        name = action.data()
+        dash_theme.save_theme(name)
+        label = dash_theme.THEME_LABELS.get(name, name)
+        if name == dash_theme.current_theme():
+            msg = f"The dashboard will keep using the {label} theme."
+        else:
+            msg = f"The {label} theme will be used the next time you start the dashboard."
+        if os.environ.get("PYSTXM_THEME"):
+            msg += ("\n\nNote: PYSTXM_THEME is set in this environment and "
+                    "overrides the saved choice.")
+        QMessageBox.information(self, "Theme", msg)
 
     def _mode_btn_menu(self, pos):
         menu = QMenu(self)

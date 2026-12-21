@@ -17,6 +17,9 @@ import pytest
 # Must be set before PySide6 imports a platform plugin: these tests run in CI and
 # over SSH, where there is no display.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# Build the dashboard in the default theme whatever a developer saved from the
+# header's Theme menu (the palette is read when the modules are imported).
+os.environ.setdefault("PYSTXM_THEME", "dark")
 
 pytest.importorskip("PySide6", reason="GUI tests need PySide6")
 pytest.importorskip("pyqtgraph", reason="the dashboard image area needs pyqtgraph")

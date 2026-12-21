@@ -52,10 +52,10 @@ from pystxmcontrol.gui.markdown_render import md_to_html, TABLE_STYLESHEET
 # for the task agent, amber for the hardware-side intelligence agent — matching
 # the conversation bubble speakers below; purple for Scripts-tab scripts.
 _AUTHOR = {
-    "human":        ("#7aa2d6", "You"),
+    "human":        (C["author_human"], "You"),
     "agent":        (C["accent"], "Agent"),
     "intelligence": (C["motion"], "Intelligence"),
-    "script":       ("#b48ee0", "Script"),
+    "script":       (C["author_script"], "Script"),
 }
 # Logbook filter label → author key it selects ("All" ⇒ everything).
 _LOG_FILTERS = [("All", None), ("You", "human"),
@@ -199,7 +199,7 @@ class DashboardLogbookPanel(QWidget):
         self._browser.setOpenLinks(False)
         self._browser.anchorClicked.connect(self._on_anchor_clicked)
         self._browser.setStyleSheet(
-            f"QTextBrowser{{background:{C['plot_ground']};border:none;"
+            f"QTextBrowser{{background:{C['doc_ground']};border:none;"
             f"color:{C['text_2']};font-size:13px;padding:6px 8px;}}")
         self._browser.document().setDefaultStyleSheet(TABLE_STYLESHEET)
         body.addWidget(self._browser, 1)
@@ -716,7 +716,7 @@ class AgentApp(QWidget):
     def _confirm_card(self, req_id, summary, details):
         card = QFrame()
         card.setObjectName("confirmCard")
-        card.setStyleSheet(f"QFrame#confirmCard{{background:#0b1116;"
+        card.setStyleSheet(f"QFrame#confirmCard{{background:{C['card_ground']};"
                            f"border:1px solid {C['accent_brdr']};border-radius:7px;}}")
         cv = QVBoxLayout(card)
         cv.setContentsMargins(0, 0, 0, 0)
@@ -831,11 +831,12 @@ class AgentApp(QWidget):
 
     # ── message bubble ────────────────────────────────────────────────────────
     def _bubble(self, speaker, html, meta, extra=None):
-        avatar = {"OP": ("#1d2833", C["text_muted"]), "TA": ("#0f2a2b", C["accent"]),
-                  "IA": ("#2a2113", C["motion"])}[speaker]
-        frame = {"OP": ("#161b21", "#2c3a48", C["text"]),
-                 "TA": ("#101820", "#22303c", C["text_2"]),
-                 "IA": ("#171410", "#3a2f1a", "#d8cbb3")}[speaker]
+        avatar = {"OP": (C["avatar_op"], C["text_muted"]),
+                  "TA": (C["avatar_ta"], C["accent"]),
+                  "IA": (C["avatar_ia"], C["motion"])}[speaker]
+        frame = {"OP": (C["bubble_op"], C["bubble_op_brdr"], C["text"]),
+                 "TA": (C["bubble_ta"], C["bubble_ta_brdr"], C["text_2"]),
+                 "IA": (C["bubble_ia"], C["bubble_ia_brdr"], C["bubble_ia_text"])}[speaker]
         max_w = 1440
 
         w = QWidget()
@@ -1025,7 +1026,7 @@ class AgentApp(QWidget):
     def _proposal_card(self, plan: dict):
         card = QFrame()
         card.setObjectName("proposalCard")
-        card.setStyleSheet(f"QFrame#proposalCard{{background:#0b1116;"
+        card.setStyleSheet(f"QFrame#proposalCard{{background:{C['card_ground']};"
                            f"border:1px solid {C['border_strong']};border-radius:7px;}}")
         cv = QVBoxLayout(card)
         cv.setContentsMargins(0, 0, 0, 0)

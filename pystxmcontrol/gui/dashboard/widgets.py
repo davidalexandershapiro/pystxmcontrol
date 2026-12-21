@@ -188,6 +188,6 @@ def style_plot(pw):
     pw.setBackground(C["plot_ground"])
     pw.showGrid(x=True, y=True, alpha=0.15)
     for ax in ("bottom", "left"):
-        pw.getAxis(ax).setPen(C["border"])
-        pw.getAxis(ax).setTextPen(C["text_faint"])
+        pw.getAxis(ax).setPen(C["plot_axis"])
+        pw.getAxis(ax).setTextPen(C["plot_text"])
     return pw

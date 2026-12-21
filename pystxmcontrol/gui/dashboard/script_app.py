@@ -56,7 +56,7 @@ _ICONS_DIR = os.path.join(os.path.dirname(__file__), "..", "icons")
 
 _EXTRA_QSS = f"""
     QPlainTextEdit#scriptEditor, QPlainTextEdit#scriptOutput, QPlainTextEdit#funcDoc {{
-        background: {C['plot_ground']}; color: {C['text']}; border: none;
+        background: {C['doc_ground']}; color: {C['text']}; border: none;
         selection-background-color: {C['accent_fill']};
     }}
     QTreeWidget {{
@@ -65,9 +65,9 @@ _EXTRA_QSS = f"""
     }}
     QTreeWidget::item {{ padding: 4px 6px; }}
     QTreeWidget::item:selected {{
-        background: {C['active_hi']}; color: #ffffff;
+        background: {C['active_hi']}; color: {C['text_hi']};
     }}
-    QTreeWidget::item:hover {{ background: #161b21; }}
+    QTreeWidget::item:hover {{ background: {C['button']}; }}
     QSplitter::handle {{ background: {C['canvas']}; }}
     QLabel#scriptBanner {{
         background: {C['panel_footer']}; color: {C['warn']};
@@ -117,12 +117,12 @@ class PythonHighlighter(QSyntaxHighlighter):
         super().__init__(document)
         self._rules = [
             (re.compile(r"\b(?:%s)\b" % "|".join(self.KEYWORDS)), _fmt(C["accent"], bold=True)),
-            (re.compile(r"\b(?:%s)\b(?=\s*\()" % "|".join(self.BUILTINS)), _fmt("#b9a3ff")),
+            (re.compile(r"\b(?:%s)\b(?=\s*\()" % "|".join(self.BUILTINS)), _fmt(C["syn_builtin"])),
             (re.compile(r"\b\d+(?:\.\d*)?(?:[eE][+-]?\d+)?\b"), _fmt(C["motion"])),
             (re.compile(r"(?<=\bdef\s)\w+|(?<=\bclass\s)\w+"), _fmt(C["text"], bold=True)),
             (re.compile(r"\bS\b(?=\.)"), _fmt(C["ok"])),
         ]
-        self._string = _fmt("#e2c08d")
+        self._string = _fmt(C["syn_string"])
         self._comment = _fmt(C["text_faint"], italic=True)
 
     def highlightBlock(self, text):
