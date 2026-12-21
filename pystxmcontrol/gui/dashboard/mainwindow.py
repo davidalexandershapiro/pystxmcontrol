@@ -525,7 +525,11 @@ class MainWindowDashboard(QMainWindow):
         logo = QLabel()
         px = QPixmap(os.path.join(_ICONS_DIR, "als-logo.png"))
         if not px.isNull():
-            logo.setPixmap(px.scaledToHeight(26, Qt.SmoothTransformation))
+            # The file is white on transparent; the header paints it in the
+            # theme's logo colour so it shows on the light theme too.  (The image
+            # overlays keep the white original: they sit on dark images.)
+            logo.setPixmap(dash_theme.tinted_pixmap(
+                px.scaledToHeight(26, Qt.SmoothTransformation), C["logo"]))
         bl.addWidget(logo)
         title_box = QVBoxLayout()
         title_box.setSpacing(1)

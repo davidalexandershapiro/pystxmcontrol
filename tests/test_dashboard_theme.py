@@ -170,3 +170,38 @@ def test_theme_menu_saves_choice(dashboard, temp_settings, monkeypatch):
     assert theme.saved_theme() == "grey"
     assert grey.isChecked()
     assert shown and "next time" in shown[0]
+
+
+# ── header logo ─────────────────────────────────────────────────────────────
+
+def _opaque_colours(pixmap):
+    img = pixmap.toImage()
+    return {img.pixelColor(x, y).name()
+            for y in range(img.height()) for x in range(img.width())
+            if img.pixelColor(x, y).alpha() == 255}
+
+
+def test_tinted_pixmap_recolours_and_keeps_the_shape(qapp):
+    from PySide6.QtGui import QPixmap, QPainter, QColor
+    from PySide6.QtCore import Qt
+    src = QPixmap(10, 10)
+    src.fill(Qt.transparent)
+    p = QPainter(src)
+    p.fillRect(2, 2, 4, 4, QColor("#ffffff"))
+    p.end()
+    out = theme.tinted_pixmap(src, "#26303a")
+    assert _opaque_colours(out) == {"#26303a"}
+    img = out.toImage()
+    assert img.pixelColor(0, 0).alpha() == 0          # background stays clear
+    assert img.pixelColor(3, 3).alpha() == 255
+
+
+def test_white_tint_returns_the_original(qapp):
+    from PySide6.QtGui import QPixmap
+    src = QPixmap(4, 4)
+    assert theme.tinted_pixmap(src, "#ffffff") is src
+
+
+def test_logo_reads_on_each_header():
+    for name, p in theme.PALETTES.items():
+        assert _contrast(p["logo"], p["panel"]) >= 4.5, name

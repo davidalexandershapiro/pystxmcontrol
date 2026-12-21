@@ -12,7 +12,7 @@ Mono, which are present and metrically reasonable.  If IBM Plex is ever
 installed the families below pick it up first.
 """
 
-from PySide6.QtGui import QColor, QPainter, QPen, QBrush, QFont
+from PySide6.QtGui import QColor, QPainter, QPen, QBrush, QFont, QPixmap
 from PySide6.QtCore import Qt, QRectF, Signal
 from PySide6.QtWidgets import QWidget
 
@@ -72,6 +72,7 @@ PALETTES = {
         "card_ground":  "#0b1116",  # agent confirm / proposal cards
         "tile_selected":"#131a20",  # selected Browser thumbnail
         "on_bright":    "#0b0d10",  # text on a bright ROI-colour fill
+        "logo":         "#ffffff",  # header logo (the file is white on clear)
         # agent conversation: author colours, bubbles and avatars
         "author_human": "#7aa2d6",
         "author_script":"#b48ee0",
@@ -137,6 +138,7 @@ PALETTES = {
         "card_ground":  "#e4e7ea",
         "tile_selected":"#e8ebee",
         "on_bright":    "#0b0d10",
+        "logo":         "#26303a",
         "author_human": "#2f5f9e",
         "author_script":"#6b44a8",
         "bubble_op":    "#e5e8eb", "bubble_op_brdr": "#8e99a4",
@@ -224,6 +226,23 @@ MONO = "'IBM Plex Mono', 'DejaVu Sans Mono', 'Liberation Mono', monospace"
 # Concrete family names for QFont (stylesheet families don't reach QPainter).
 SANS_FAMILY = "DejaVu Sans"
 MONO_FAMILY = "DejaVu Sans Mono"
+
+
+def tinted_pixmap(pixmap, color):
+    """``pixmap`` with every visible pixel painted ``color``, keeping its alpha.
+    For one-colour artwork such as the white-on-transparent facility logo, which
+    disappears on the light theme's header."""
+    if pixmap.isNull() or QColor(color) == QColor("#ffffff"):
+        return pixmap
+    out = QPixmap(pixmap.size())
+    out.setDevicePixelRatio(pixmap.devicePixelRatio())
+    out.fill(Qt.transparent)
+    p = QPainter(out)
+    p.drawPixmap(0, 0, pixmap)
+    p.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    p.fillRect(out.rect(), QColor(color))
+    p.end()
+    return out
 
 
 def mono_font(size_pt=10, weight=QFont.Normal):
