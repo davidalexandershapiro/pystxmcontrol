@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
 )
 from PySide6.QtCore import Qt, Signal, QUrl, QEvent, QTimer, QProcess, QMimeData
-from PySide6.QtGui import QFont, QImage
+from PySide6.QtGui import QFont, QImage, QTextDocument
 
 from pystxmcontrol.gui.dashboard.theme import C, build_stylesheet, mono_font, sans_font
 from pystxmcontrol.gui.logbook_snaps import snap_display_width, snap_resource
@@ -90,6 +90,19 @@ def _fmt_ts(ts: str) -> str:
         return datetime.fromisoformat(ts).strftime("%Y-%m-%d %H:%M")
     except (ValueError, TypeError):
         return ts or ""
+
+
+def _ideal_text_width(html, cap):
+    """Width (px) ``html`` takes on one line in a bubble's 13 px text, capped at
+    ``cap`` (beyond it the text wraps).  A word-wrapped QLabel reports only a
+    narrow preferred width, so this is what lets a short bubble hug its text."""
+    doc = QTextDocument()
+    font = sans_font(10)
+    font.setPixelSize(13)
+    doc.setDefaultFont(font)
+    doc.setDocumentMargin(0)
+    doc.setHtml(html)
+    return int(min(cap, max(40.0, doc.idealWidth() + 6)))
 
 
 def _mk_label(text, role=None, font=None, color=None):
@@ -839,6 +852,9 @@ class AgentApp(QWidget):
                  "IA": (C["bubble_ia"], C["bubble_ia_brdr"], C["bubble_ia_text"])}[speaker]
         max_w = 1440
 
+        # Chat layout: the operator's messages sit on the right (avatar outside
+        # the bubble's right edge), the agents' on the left.
+        mine = speaker == "OP"
         w = QWidget()
         g = QHBoxLayout(w)
         g.setContentsMargins(0, 0, 0, 0)
@@ -848,7 +864,8 @@ class AgentApp(QWidget):
         av.setAlignment(Qt.AlignCenter)
         av.setFont(mono_font(10, QFont.DemiBold))
         av.setStyleSheet(f"background:{avatar[0]};color:{avatar[1]};border-radius:5px;")
-        g.addWidget(av, 0, Qt.AlignTop)
+        if not mine:
+            g.addWidget(av, 0, Qt.AlignTop)
 
         col = QVBoxLayout()
         col.setSpacing(5)
@@ -875,7 +892,9 @@ class AgentApp(QWidget):
         # stretch below lets the bubble collapse to it — so max_w alone never widens
         # anything. Pin a minimum wrap column (~2× the old ~50-char hug width) so the
         # bubble opens up; max_w still caps long messages.
-        text.setMinimumWidth(700)
+        # The operator's own messages are usually short: hug the text (up to the
+        # same wrap column) so a one-liner is a small bubble, as in a chat app.
+        text.setMinimumWidth(_ideal_text_width(html, 700) if mine else 700)
         text.setMaximumWidth(max_w - 28)
         text.setStyleSheet(f"color:{frame[2]};background:transparent;font-size:13px;")
         bv.addWidget(text)
@@ -886,13 +905,22 @@ class AgentApp(QWidget):
         # stretch; an AlignTop on the content column would suppress QLabel wrap.
         brow = QHBoxLayout()
         brow.setContentsMargins(0, 0, 0, 0)
-        brow.addWidget(bubble)
-        brow.addStretch(1)
+        if mine:
+            brow.addStretch(1)
+            brow.addWidget(bubble)
+        else:
+            brow.addWidget(bubble)
+            brow.addStretch(1)
         col.addLayout(brow)
-        col.addWidget(_mk_label(meta, role="monoFaint"))
+        meta_lbl = _mk_label(meta, role="monoFaint")
+        if mine:
+            meta_lbl.setAlignment(Qt.AlignRight)
+        col.addWidget(meta_lbl)
         cw = QWidget()
         cw.setLayout(col)
         g.addWidget(cw, 1)
+        if mine:
+            g.addWidget(av, 0, Qt.AlignTop)
         return w
 
     # ── tool-activity trace block ─────────────────────────────────────────────

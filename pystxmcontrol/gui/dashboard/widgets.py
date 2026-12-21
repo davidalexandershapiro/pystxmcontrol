@@ -269,3 +269,62 @@ class SpreadRow(QWidget):
         from PySide6.QtCore import QEvent
         if event.type() in (QEvent.StyleChange, QEvent.FontChange):
             self._rearrange()
+
+
+class ElidedLabel(QLabel):
+    """A label that shortens its text with an ellipsis instead of widening its
+    parent: it asks for its full width when there is room, but its minimum is a
+    few characters.  The full text is in the tooltip.
+
+    Use it for text that varies with data (file names, timestamps) in a row of
+    fixed controls: a plain QLabel's minimum width is its whole text, so a long
+    value pushes the layout, and a top-level window, wider."""
+
+    def __init__(self, text="", mode=Qt.ElideRight, min_chars=8, parent=None):
+        super().__init__(parent)
+        self._full = ""
+        self._mode = mode
+        self._min_chars = min_chars
+        self.setText(text)
+
+    def setText(self, text):
+        self._full = "" if text is None else str(text)
+        self.setToolTip(self._full)
+        self._refit()
+        self.updateGeometry()
+
+    def text(self):
+        return self._full
+
+    def _refit(self):
+        shown = self.fontMetrics().elidedText(self._full, self._mode, max(0, self.width()))
+        QLabel.setText(self, shown)
+
+    def sizeHint(self):
+        h = super().sizeHint()
+        return QSize(self.fontMetrics().horizontalAdvance(self._full) + 2, h.height())
+
+    def minimumSizeHint(self):
+        """Room for ``min_chars`` characters plus the ellipsis (just the ellipsis
+        at 0), taken from the end that ``mode`` keeps."""
+        h = super().minimumSizeHint()
+        n = self._min_chars
+        if len(self._full) <= n:
+            kept = self._full
+        elif self._mode == Qt.ElideLeft:
+            kept = "…" + (self._full[-n:] if n else "")
+        else:
+            kept = self._full[:n] + "…"
+        return QSize(self.fontMetrics().horizontalAdvance(kept) + 2, h.height())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._refit()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        from PySide6.QtCore import QEvent
+        if event.type() in (QEvent.StyleChange, QEvent.FontChange):
+            self._refit()
+            self.updateGeometry()
+

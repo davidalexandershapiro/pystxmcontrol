@@ -562,7 +562,11 @@ def build_stylesheet():
     QScrollBar::handle:vertical {{ background: {C['border_strong']};
         border-radius: 5px; min-height: 24px; }}
     QScrollBar::handle:vertical:hover {{ background: {C['scroll_hover']}; }}
-    QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+    QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 0; }}
+    QScrollBar::handle:horizontal {{ background: {C['border_strong']};
+        border-radius: 5px; min-width: 24px; }}
+    QScrollBar::handle:horizontal:hover {{ background: {C['scroll_hover']}; }}
+    QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
     QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 
     /* ── segmented well container ─────────────────────────── */

@@ -62,6 +62,7 @@ from pystxmcontrol.gui.data_browser_widget import (
     _ptycho_crop, _crop_object,
 )
 from pystxmcontrol.utils.thumbnail_cache import ThumbnailCache
+from pystxmcontrol.gui.dashboard.widgets import ElidedLabel
 
 # Distinct box colours cycled across the ROI-map overlay, tuned for the dark
 # plot ground.
@@ -746,18 +747,34 @@ class BrowserApp(QWidget):
         cl.setContentsMargins(0, 0, 0, 0)
         cl.setSpacing(0)
 
-        # toolbar: filename + subline + detector combo + cmap pills + buttons
+        # header: a title line (filename + subline) over the toolbar (detector
+        # combo + cmap pills + buttons).  The title has a line of its own because
+        # the toolbar fills the row: sharing it, the name was squeezed to nothing
+        # or, as a plain label, pushed the window wider than the screen.
         tb = QFrame()
         tb.setObjectName("cardHeader")
-        tl = QHBoxLayout(tb)
-        tl.setContentsMargins(14, 10, 14, 10)
-        tl.setSpacing(14)
-        self._fn_lbl = _mk_label("—", role="value")
+        hv = QVBoxLayout(tb)
+        hv.setContentsMargins(14, 10, 14, 10)
+        hv.setSpacing(8)
+        title = QHBoxLayout()
+        title.setSpacing(14)
+        # File name and scan description vary with the file: elide them rather
+        # than let a long one widen the header (and with it the main window).
+        # Their minimum is just the ellipsis, so opening a file never raises the
+        # layout's minimum width; with room they show in full.  The file name is
+        # cut from the left, keeping the scan number.
+        self._fn_lbl = ElidedLabel("—", mode=Qt.ElideLeft, min_chars=0)
+        self._fn_lbl.setProperty("role", "value")
         self._fn_lbl.setFont(mono_font(16, QFont.DemiBold))
-        tl.addWidget(self._fn_lbl)
-        self._sub_lbl = _mk_label("", font=sans_font(10), color=C["text_dim"])
-        tl.addWidget(self._sub_lbl)
-        tl.addStretch(1)
+        title.addWidget(self._fn_lbl)
+        self._sub_lbl = ElidedLabel("", min_chars=0)
+        self._sub_lbl.setFont(sans_font(10))
+        self._sub_lbl.setStyleSheet(f"color:{C['text_dim']};background:transparent;")
+        title.addWidget(self._sub_lbl, 1)
+        hv.addLayout(title)
+        tl = QHBoxLayout()
+        tl.setSpacing(14)
+        hv.addLayout(tl)
         self._det_combo = QComboBox()
         self._det_combo.setCursor(Qt.PointingHandCursor)
         self._det_combo.setVisible(False)

@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QFrame, QLabel, QPushButton, QComboBox, QLineEdit,
     QCheckBox, QVBoxLayout, QHBoxLayout, QGridLayout, QScrollArea,
     QStackedWidget, QButtonGroup, QSizePolicy,
-    QMessageBox, QFileDialog, QInputDialog, QMenu,
+    QMessageBox, QFileDialog, QInputDialog, QMenu, QApplication,
 )
 from PySide6.QtGui import QPixmap, QFont, QIntValidator, QCursor, QActionGroup
 from PySide6.QtCore import Qt, QTimer
@@ -125,8 +125,16 @@ class MainWindowDashboard(QMainWindow):
         if not self._daq_info:
             self._daq_info = self._load_daq_info()
 
+        # Everything sits in a scroll area, so the window is never forced wider or
+        # taller than the screen: on a screen smaller than the layout's minimum
+        # (the header alone needs ~1500 px) the content scrolls instead.
         root = QWidget()
-        self.setCentralWidget(root)
+        self._root_scroll = QScrollArea()
+        self._root_scroll.setObjectName("rootScroll")
+        self._root_scroll.setWidgetResizable(True)
+        self._root_scroll.setFrameShape(QFrame.NoFrame)
+        self._root_scroll.setWidget(root)
+        self.setCentralWidget(self._root_scroll)
         outer = QVBoxLayout(root)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
@@ -193,7 +201,15 @@ class MainWindowDashboard(QMainWindow):
         # list, gate the Begin button on proposal selection.
         self._apply_mode()
 
-        self.resize(2000, 1200)
+        self.resize(*self._fit_to_screen(2000, 1200))
+
+    def _fit_to_screen(self, width, height):
+        """(width, height) clamped to the available area of the window's screen."""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return width, height
+        avail = screen.availableGeometry()
+        return min(width, avail.width()), min(height, avail.height())
 
     def closeEvent(self, event):
         # A running script is a child process driving the instrument: ask before
