@@ -55,7 +55,7 @@ class LogbookModel(QObject):
             folder: str | None = None) -> int:
         """Add an entry. ``folder`` overrides/sets the active folder (the browser derives it
         per selected file). ``snap_qimage`` is optional for a text-only/agent note. ``author``
-        is "human", "agent", or "intelligence" for relevance/trust weighting."""
+        is "human", "agent", "intelligence" or "script" for relevance/trust weighting."""
         if folder and folder != self._folder:
             self._folder = folder
         if not self._folder:

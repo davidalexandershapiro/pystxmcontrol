@@ -12,7 +12,7 @@ Mono, which are present and metrically reasonable.  If IBM Plex is ever
 installed the families below pick it up first.
 """
 
-from PySide6.QtGui import QColor, QPainter, QPen, QBrush, QFont
+from PySide6.QtGui import QColor, QPainter, QPen, QBrush, QFont, QPixmap
 from PySide6.QtCore import Qt, QRectF, Signal
 from PySide6.QtWidgets import QWidget
 
@@ -20,33 +20,204 @@ import numpy as np
 
 
 # ── Color tokens (README §"Design tokens") ─────────────────────────────────
-C = {
-    "canvas":       "#0b0d10",  # window background
-    "panel":        "#12161b",  # cards, header
-    "panel_footer": "#0f1317",  # card footers, right rail
-    "well":         "#0d1116",  # inputs, segmented-control wells
-    "plot_ground":  "#07090b",  # image area, plot backgrounds
-    "border":       "#22282f",  # card + panel borders
-    "border_strong":"#2c3a48",  # interactive control borders
-    "separator":    "#191e24",  # list rows
-    "text":         "#e6ebef",  # values, headings
-    "text_2":       "#cbd5dd",  # button labels
-    "text_muted":   "#a8b3bd",  # panel headings, inactive tabs
-    "text_dim":     "#9aa6b1",  # field labels
-    "text_faint":   "#76828e",  # metadata, log
-    "accent":       "#5fd4d6",  # active state, ROI, progress, spectrum
-    "accent_fill":  "#144e50",  # begin-scan fill
-    "accent_brdr":  "#2b7b7d",  # begin-scan border
-    "ok":           "#8ee06a",  # shutter open, counter trace, healthy
-    "motion":       "#ffc45e",  # motors in motion
-    "warn":         "#ffc45e",
-    "alert":        "#ff6b5e",  # live dot
-    "alert_text":   "#ff9a90",  # destructive text
-    "alert_fill":   "#2a1618",  # destructive fill
-    "alert_brdr":   "#5c2a2c",  # destructive border
-    "inactive_bar": "#3c4a58",  # settled motor travel bars
-    "active_hi":    "#1d2833",  # active pill / tab bg
+# Every theme defines the same token names.  ``C`` is the active theme's table:
+# widgets read it while they are built, so the theme is chosen once, before the
+# window is created (see ``set_theme`` and ``saved_theme``), and a change takes
+# effect at the next start.
+#
+# The plot_* / hist_ground tokens colour the image and plot areas, which stay
+# dark in every theme: colormaps, ROI outlines and data traces read best on a
+# dark ground.  doc_ground is the background of text documents and editors
+# (script editor, logbook), which follow the theme.
+PALETTES = {
+    "dark": {
+        "canvas":       "#0b0d10",  # window background
+        "panel":        "#12161b",  # cards, header
+        "panel_footer": "#0f1317",  # card footers, right rail
+        "well":         "#0d1116",  # inputs, segmented-control wells
+        "plot_ground":  "#07090b",  # image area, plot backgrounds
+        "doc_ground":   "#07090b",  # script editor, logbook, document views
+        "border":       "#22282f",  # card + panel borders
+        "border_strong":"#2c3a48",  # interactive control borders
+        "border_hover": "#40566b",  # hovered header toggle
+        "separator":    "#191e24",  # list rows
+        "button":       "#161b21",  # push-button fill, hovered nav tab
+        "text":         "#e6ebef",  # values, headings
+        "text_2":       "#cbd5dd",  # button labels
+        "text_muted":   "#a8b3bd",  # panel headings, inactive tabs
+        "text_dim":     "#9aa6b1",  # field labels
+        "text_faint":   "#76828e",  # metadata, log
+        "text_hi":      "#ffffff",  # hovered / checked control labels
+        "accent":       "#5fd4d6",  # active state, ROI, progress, spectrum
+        "accent_text":  "#d6fbfc",  # label on the accent fill
+        "accent_fill":  "#144e50",  # begin-scan fill
+        "accent_brdr":  "#2b7b7d",  # begin-scan border
+        "accent_dim":   "#3c7a7c",  # inactive energy-region ticks
+        "ok":           "#8ee06a",  # shutter open, counter trace, healthy
+        "motion":       "#ffc45e",  # motors in motion
+        "warn":         "#ffc45e",
+        "alert":        "#ff6b5e",  # live dot
+        "alert_text":   "#ff9a90",  # destructive text
+        "alert_text_hi":"#ffb8b0",  # hovered destructive text
+        "alert_fill":   "#2a1618",  # destructive fill
+        "alert_fill_hi":"#3a1c1f",  # hovered destructive fill
+        "alert_brdr":   "#5c2a2c",  # destructive border
+        "reject_brdr":  "#3a2830",  # proposal-card reject outline
+        "reject_brdr_hi":"#7d3b3b",
+        "reject_text":  "#e08b8b",
+        "reject_text_hi":"#ffb4b4",
+        "inactive_bar": "#3c4a58",  # settled motor travel bars
+        "active_hi":    "#1d2833",  # active pill / tab bg
+        "scroll_hover": "#3a4b5c",  # hovered scrollbar handle
+        "card_ground":  "#0b1116",  # agent confirm / proposal cards
+        "tile_selected":"#131a20",  # selected Browser thumbnail
+        "on_bright":    "#0b0d10",  # text on a bright ROI-colour fill
+        "logo":         "#ffffff",  # header logo (the file is white on clear)
+        # agent conversation: author colours, bubbles and avatars
+        "author_human": "#7aa2d6",
+        "author_script":"#b48ee0",
+        "bubble_op":    "#161b21", "bubble_op_brdr": "#2c3a48",
+        "bubble_ta":    "#101820", "bubble_ta_brdr": "#22303c",
+        "bubble_ia":    "#171410", "bubble_ia_brdr": "#3a2f1a",
+        "bubble_ia_text":"#d8cbb3",
+        "avatar_op":    "#1d2833", "avatar_ta": "#0f2a2b", "avatar_ia": "#2a2113",
+        # script-editor syntax colours not taken from the tokens above
+        "syn_builtin":  "#b9a3ff",
+        "syn_string":   "#e2c08d",
+        # image and plot areas (dark in every theme)
+        "hist_ground":  "#0f1317",  # histogram / LUT rails beside images
+        "plot_axis":    "#22282f",
+        "plot_text":    "#76828e",
+        "plot_accent":  "#5fd4d6",
+        "plot_ok":      "#8ee06a",
+        "plot_motion":  "#ffc45e",
+        "plot_curve":   "#cbd5dd",
+    },
+    # Soft grey: a light theme without bright white.  Text tokens are chosen to
+    # pass WCAG 4.5:1 against "panel"; accents are darker versions of the dark
+    # theme's so they read on grey.
+    "grey": {
+        "canvas":       "#cdd2d7",
+        "panel":        "#dce0e4",
+        "panel_footer": "#d3d8dd",
+        "well":         "#eaedf0",
+        "plot_ground":  "#151a20",
+        "doc_ground":   "#eef0f2",
+        "border":       "#b4bcc4",
+        "border_strong":"#8e99a4",
+        "border_hover": "#6f7c89",
+        "separator":    "#c7cdd3",
+        "button":       "#e5e8eb",
+        "text":         "#151b21",
+        "text_2":       "#26303a",
+        "text_muted":   "#3f4a55",
+        "text_dim":     "#47525d",
+        "text_faint":   "#525d68",
+        "text_hi":      "#0b1015",
+        "accent":       "#0a6668",
+        "accent_text":  "#064e50",
+        "accent_fill":  "#bfe0e1",
+        "accent_brdr":  "#3d9597",
+        "accent_dim":   "#6aa9ab",
+        "ok":           "#2c6e17",
+        "motion":       "#7d5200",
+        "warn":         "#7d5200",
+        "alert":        "#c2382b",
+        "alert_text":   "#9c2418",
+        "alert_text_hi":"#7a1910",
+        "alert_fill":   "#f1d7d4",
+        "alert_fill_hi":"#e8c4c0",
+        "alert_brdr":   "#d49a93",
+        "reject_brdr":  "#d4a5a5",
+        "reject_brdr_hi":"#b3605a",
+        "reject_text":  "#9c2418",
+        "reject_text_hi":"#7a1910",
+        "inactive_bar": "#99a4af",
+        "active_hi":    "#c3cbd3",
+        "scroll_hover": "#76828e",
+        "card_ground":  "#e4e7ea",
+        "tile_selected":"#e8ebee",
+        "on_bright":    "#0b0d10",
+        "logo":         "#26303a",
+        "author_human": "#2f5f9e",
+        "author_script":"#6b44a8",
+        "bubble_op":    "#e5e8eb", "bubble_op_brdr": "#8e99a4",
+        "bubble_ta":    "#d9e6e7", "bubble_ta_brdr": "#9fbfc1",
+        "bubble_ia":    "#ece4d4", "bubble_ia_brdr": "#c9b48a",
+        "bubble_ia_text":"#3b2f17",
+        "avatar_op":    "#c3cbd3", "avatar_ta": "#bfe0e1", "avatar_ia": "#ecdcb8",
+        "syn_builtin":  "#5b3fa8",
+        "syn_string":   "#7a5513",
+        "hist_ground":  "#151a20",
+        "plot_axis":    "#3a434d",
+        "plot_text":    "#8a96a2",
+        "plot_accent":  "#5fd4d6",
+        "plot_ok":      "#8ee06a",
+        "plot_motion":  "#ffc45e",
+        "plot_curve":   "#cbd5dd",
+    },
 }
+
+THEME_LABELS = {"dark": "Dark", "grey": "Soft grey"}
+DEFAULT_THEME = "dark"
+
+# QSettings location of the saved choice (per OS user, outside the repo configs).
+_SETTINGS_ORG = "pystxmcontrol"
+_SETTINGS_APP = "dashboard"
+_SETTINGS_KEY = "theme"
+
+C = dict(PALETTES[DEFAULT_THEME])
+_current = DEFAULT_THEME
+
+
+def current_theme():
+    """Name of the theme ``C`` currently holds."""
+    return _current
+
+
+def set_theme(name):
+    """Load theme ``name`` into ``C`` in place, so every module that imported
+    ``C`` sees it.  Call before the window (and modules that read ``C`` at import
+    time, such as ``mainwindow``) are built: existing widgets keep their colours.
+    Unknown names fall back to the default.  Returns the theme applied."""
+    global _current
+    if name not in PALETTES:
+        name = DEFAULT_THEME
+    C.clear()
+    C.update(PALETTES[name])
+    _current = name
+    return name
+
+
+def _settings():
+    from PySide6.QtCore import QSettings
+    return QSettings(_SETTINGS_ORG, _SETTINGS_APP)
+
+
+def saved_theme():
+    """The theme to start with: $PYSTXM_THEME if set, else the saved choice,
+    else the default."""
+    import os
+    name = os.environ.get("PYSTXM_THEME")
+    if not name:
+        try:
+            name = _settings().value(_SETTINGS_KEY, DEFAULT_THEME)
+        except Exception:
+            name = DEFAULT_THEME
+    return name if name in PALETTES else DEFAULT_THEME
+
+
+def save_theme(name):
+    """Remember ``name`` for the next start (does not change ``C``)."""
+    if name not in PALETTES:
+        raise ValueError(f"unknown theme {name!r}")
+    s = _settings()
+    s.setValue(_SETTINGS_KEY, name)
+    s.sync()
+
+
+# Apply the saved theme on import, before any dashboard module reads C.
+set_theme(saved_theme())
 
 # Font families, most-preferred first.
 SANS = "'IBM Plex Sans', 'DejaVu Sans', 'Noto Sans', 'Liberation Sans', sans-serif"
@@ -55,6 +226,23 @@ MONO = "'IBM Plex Mono', 'DejaVu Sans Mono', 'Liberation Mono', monospace"
 # Concrete family names for QFont (stylesheet families don't reach QPainter).
 SANS_FAMILY = "DejaVu Sans"
 MONO_FAMILY = "DejaVu Sans Mono"
+
+
+def tinted_pixmap(pixmap, color):
+    """``pixmap`` with every visible pixel painted ``color``, keeping its alpha.
+    For one-colour artwork such as the white-on-transparent facility logo, which
+    disappears on the light theme's header."""
+    if pixmap.isNull() or QColor(color) == QColor("#ffffff"):
+        return pixmap
+    out = QPixmap(pixmap.size())
+    out.setDevicePixelRatio(pixmap.devicePixelRatio())
+    out.fill(Qt.transparent)
+    p = QPainter(out)
+    p.drawPixmap(0, 0, pixmap)
+    p.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    p.fillRect(out.rect(), QColor(color))
+    p.end()
+    return out
 
 
 def mono_font(size_pt=10, weight=QFont.Normal):
@@ -90,6 +278,12 @@ def build_stylesheet():
         font-family: {SANS};
         font-size: 13px;
     }}
+    /* Labels and checkboxes sit on whatever card they are in; without this
+       they paint the canvas colour behind their text (a visible box on cards,
+       above all in the light theme).  A widget's own stylesheet still wins. */
+    QLabel, QCheckBox {{ background: transparent; }}
+    /* The header's sections are plain QWidgets: let the header fill show. */
+    QFrame#header > QWidget {{ background: transparent; }}
     QToolTip {{
         background: {C['panel']}; color: {C['text']};
         border: 1px solid {C['border_strong']};
@@ -159,7 +353,7 @@ def build_stylesheet():
     }}
     QFrame#groupSep[highlight="flash"] QLabel[role="fieldLabel"],
     QFrame#groupSep[highlight="flash"] QLabel[role="axisLabel"] {{
-        color: #d6fbfc; font-weight: 600;
+        color: {C['accent_text']}; font-weight: 600;
     }}
 
     /* ── labels ───────────────────────────────────────────── */
@@ -242,14 +436,14 @@ def build_stylesheet():
 
     /* ── buttons ──────────────────────────────────────────── */
     QPushButton {{
-        background: #161b21;
+        background: {C['button']};
         border: 1px solid {C['border_strong']};
         border-radius: 5px;
         padding: 6px 11px;
         color: {C['text_2']};
         font-weight: 500; font-size: 12px;
     }}
-    QPushButton:hover {{ border: 1px solid {C['accent']}; color: #ffffff; }}
+    QPushButton:hover {{ border: 1px solid {C['accent']}; color: {C['text_hi']}; }}
     QPushButton:pressed {{ background: {C['active_hi']}; }}
     QPushButton:disabled {{
         background: {C['panel_footer']};
@@ -260,17 +454,17 @@ def build_stylesheet():
     QPushButton#beginScan {{
         background: {C['accent_fill']};
         border: 1px solid {C['accent_brdr']};
-        color: #d6fbfc;
+        color: {C['accent_text']};
         border-radius: 6px; padding: 11px; font-size: 13px; font-weight: 600;
     }}
-    QPushButton#beginScan:hover {{ border: 1px solid {C['accent']}; color: #ffffff; }}
+    QPushButton#beginScan:hover {{ border: 1px solid {C['accent']}; color: {C['text_hi']}; }}
     QPushButton#cancelScan {{
         background: {C['alert_fill']};
         border: 1px solid {C['alert_brdr']};
         color: {C['alert_text']};
         border-radius: 6px; padding: 11px; font-size: 13px; font-weight: 600;
     }}
-    QPushButton#cancelScan:hover {{ background: #3a1c1f; color: #ffb8b0; }}
+    QPushButton#cancelScan:hover {{ background: {C['alert_fill_hi']}; color: {C['alert_text_hi']}; }}
     /* The id rules above outrank QPushButton:disabled, so restate it for them. */
     QPushButton#beginScan:disabled, QPushButton#cancelScan:disabled,
     QPushButton#stopAll:disabled {{
@@ -284,7 +478,7 @@ def build_stylesheet():
         color: {C['alert_text']};
         font-weight: 600;
     }}
-    QPushButton#stopAll:hover {{ background: #3a1c1f; color: #ffb8b0;
+    QPushButton#stopAll:hover {{ background: {C['alert_fill_hi']}; color: {C['alert_text_hi']};
                                  border: 1px solid {C['alert_brdr']}; }}
     QPushButton[role="jog"] {{
         font-family: {MONO}; padding: 5px 0; font-size: 13px;
@@ -292,11 +486,11 @@ def build_stylesheet():
 
     /* proposal-card reject (destructive, outline) */
     QPushButton#rejectBtn {{
-        background: transparent; border: 1px solid #3a2830;
-        color: #e08b8b;
+        background: transparent; border: 1px solid {C['reject_brdr']};
+        color: {C['reject_text']};
         border-radius: 6px; padding: 8px 16px; font-weight: 500;
     }}
-    QPushButton#rejectBtn:hover {{ border: 1px solid #7d3b3b; color: #ffb4b4; }}
+    QPushButton#rejectBtn:hover {{ border: 1px solid {C['reject_brdr_hi']}; color: {C['reject_text_hi']}; }}
 
     /* segmented-control pill buttons (checkable) */
     QPushButton[role="pill"] {{
@@ -311,7 +505,7 @@ def build_stylesheet():
     QPushButton[role="pill"]:checked {{
         background: {C['active_hi']};
         border: 1px solid {C['border_strong']};
-        color: #ffffff;
+        color: {C['text_hi']};
     }}
 
     /* app-nav tab buttons in header */
@@ -320,7 +514,7 @@ def build_stylesheet():
         border-radius: 5px; padding: 7px 16px;
         color: {C['text_muted']}; font-size: 13px; font-weight: 500;
     }}
-    QPushButton[role="navtab"]:hover {{ background: #161b21; color: {C['text']}; }}
+    QPushButton[role="navtab"]:hover {{ background: {C['button']}; color: {C['text']}; }}
     QPushButton[role="navtab"]:checked {{
         background: {C['active_hi']}; border: 1px solid {C['border_strong']};
         color: {C['text']};
@@ -337,7 +531,7 @@ def build_stylesheet():
     QPushButton[role="subtab"]:checked {{
         background: {C['active_hi']};
         border-bottom: 2px solid {C['accent']};
-        color: #ffffff;
+        color: {C['text_hi']};
     }}
 
     QPushButton[role="preset"] {{ padding: 6px 10px; font-size: 11px; }}
@@ -348,7 +542,7 @@ def build_stylesheet():
         background: {C['active_hi']}; border: 1px solid {C['border_strong']};
         color: {C['text_2']}; border-radius: 5px; padding: 6px 13px; font-size: 12px;
     }}
-    QPushButton#modeToggle:hover {{ border: 1px solid #40566b; color: {C['text']}; }}
+    QPushButton#modeToggle:hover {{ border: 1px solid {C['border_hover']}; color: {C['text']}; }}
 
     /* ── checkboxes ───────────────────────────────────────── */
     QCheckBox {{ color: {C['text_2']}; font-size: 12px; spacing: 6px; }}
@@ -367,8 +561,12 @@ def build_stylesheet():
     QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0; }}
     QScrollBar::handle:vertical {{ background: {C['border_strong']};
         border-radius: 5px; min-height: 24px; }}
-    QScrollBar::handle:vertical:hover {{ background: #3a4b5c; }}
-    QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+    QScrollBar::handle:vertical:hover {{ background: {C['scroll_hover']}; }}
+    QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 0; }}
+    QScrollBar::handle:horizontal {{ background: {C['border_strong']};
+        border-radius: 5px; min-width: 24px; }}
+    QScrollBar::handle:horizontal:hover {{ background: {C['scroll_hover']}; }}
+    QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
     QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 
     /* ── segmented well container ─────────────────────────── */
@@ -521,7 +719,7 @@ class EnergyRegionStrip(QWidget):
             band = QColor(C["accent"])
             band.setAlphaF(0.14 if r.get("active") else 0.06)
             p.fillRect(QRectF(x0, 2, x1 - x0, h - 4), band)
-            tick = QColor(C["accent"] if r.get("active") else "#3c7a7c")
+            tick = QColor(C["accent"] if r.get("active") else C["accent_dim"])
             p.setPen(QPen(tick, 2))
             n = max(1, r["n"])
             for i in range(n):

@@ -396,11 +396,18 @@ class AgentInterface:
         if self.provider == "anthropic":
             msg = client.messages.create(
                 model=self.model,
-                max_tokens=256,
+                # Thinking (on by default for some models) counts against
+                # max_tokens, so leave room for the answer after it.
+                max_tokens=1024,
                 system=_SYSTEM_PROMPT,
                 messages=[{"role": "user", "content": prompt}],
             )
-            return msg.content[0].text
+            # The response may lead with thinking blocks (no .text); keep only
+            # the text blocks.
+            return "".join(
+                block.text for block in msg.content
+                if getattr(block, "type", None) == "text"
+            )
         else:
             msg = client.chat.completions.create(
                 model=self.model,
@@ -421,6 +428,8 @@ class AgentInterface:
             response_text = await loop.run_in_executor(None, self._call_api, prompt)
         except Exception as exc:
             response_text = f"[Agent unavailable: {exc}]"
+        if not response_text:
+            response_text = "[Agent returned no answer text]"
 
         result = {
             "type": "intelligence_suggestion",

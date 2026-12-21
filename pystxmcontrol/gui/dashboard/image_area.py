@@ -562,12 +562,12 @@ class ImageArea(QWidget):
         self.plot_item = pg.PlotItem()
         self.plot_item.showGrid(x=True, y=True, alpha=0.15)
         for ax in ("bottom", "left"):
-            self.plot_item.getAxis(ax).setPen(C["border"])
-            self.plot_item.getAxis(ax).setTextPen(C["text_faint"])
+            self.plot_item.getAxis(ax).setPen(C["plot_axis"])
+            self.plot_item.getAxis(ax).setTextPen(C["plot_text"])
         self.plot_curve = self.plot_item.plot(
-            [], [], pen=pg.mkPen(C["accent"], width=1.6),
+            [], [], pen=pg.mkPen(C["plot_accent"], width=1.6),
             symbol='o', symbolSize=4,
-            symbolPen=pg.mkPen(C["accent"]), symbolBrush=pg.mkBrush(C["accent"]))
+            symbolPen=pg.mkPen(C["plot_accent"]), symbolBrush=pg.mkBrush(C["plot_accent"]))
 
     def set_plot_mode(self, on):
         """Swap the image ViewBox for a 1-D curve plot (single-motor scans) and

@@ -56,7 +56,7 @@ _ICONS_DIR = os.path.join(os.path.dirname(__file__), "..", "icons")
 
 _EXTRA_QSS = f"""
     QPlainTextEdit#scriptEditor, QPlainTextEdit#scriptOutput, QPlainTextEdit#funcDoc {{
-        background: {C['plot_ground']}; color: {C['text']}; border: none;
+        background: {C['doc_ground']}; color: {C['text']}; border: none;
         selection-background-color: {C['accent_fill']};
     }}
     QTreeWidget {{
@@ -65,9 +65,9 @@ _EXTRA_QSS = f"""
     }}
     QTreeWidget::item {{ padding: 4px 6px; }}
     QTreeWidget::item:selected {{
-        background: {C['active_hi']}; color: #ffffff;
+        background: {C['active_hi']}; color: {C['text_hi']};
     }}
-    QTreeWidget::item:hover {{ background: #161b21; }}
+    QTreeWidget::item:hover {{ background: {C['button']}; }}
     QSplitter::handle {{ background: {C['canvas']}; }}
     QLabel#scriptBanner {{
         background: {C['panel_footer']}; color: {C['warn']};
@@ -117,12 +117,12 @@ class PythonHighlighter(QSyntaxHighlighter):
         super().__init__(document)
         self._rules = [
             (re.compile(r"\b(?:%s)\b" % "|".join(self.KEYWORDS)), _fmt(C["accent"], bold=True)),
-            (re.compile(r"\b(?:%s)\b(?=\s*\()" % "|".join(self.BUILTINS)), _fmt("#b9a3ff")),
+            (re.compile(r"\b(?:%s)\b(?=\s*\()" % "|".join(self.BUILTINS)), _fmt(C["syn_builtin"])),
             (re.compile(r"\b\d+(?:\.\d*)?(?:[eE][+-]?\d+)?\b"), _fmt(C["motion"])),
             (re.compile(r"(?<=\bdef\s)\w+|(?<=\bclass\s)\w+"), _fmt(C["text"], bold=True)),
             (re.compile(r"\bS\b(?=\.)"), _fmt(C["ok"])),
         ]
-        self._string = _fmt("#e2c08d")
+        self._string = _fmt(C["syn_string"])
         self._comment = _fmt(C["text_faint"], italic=True)
 
     def highlightBlock(self, text):
@@ -346,6 +346,36 @@ class CodeEditor(QPlainTextEdit):
         super().keyPressEvent(e)
 
 
+def logbook_snapshot(attach, path):
+    """``(qimage, meta, error)`` for a script logbook entry.
+
+    *attach* "scan" renders the first detector image of the .stxm file *path* (as the
+    browser's thumbnails do); "file" loads the image file *path*; "none" gives no
+    image.  On failure qimage is None and error says why.
+    """
+    if attach == "none" or not path:
+        return None, {}, ""
+    meta = {"filename": os.path.basename(path)}
+    if attach == "file":
+        from pystxmcontrol.agent_tools.rendering import RenderTools
+        qimg, err = RenderTools._qimage_from_file(path)
+        return qimg, meta, err
+    if not os.path.isfile(path):
+        return None, {}, f"no scan file at {path}"
+    try:
+        from pystxmcontrol.gui.data_browser_widget import _load_preview
+        from pystxmcontrol.agent_tools.rendering import RenderTools
+        arr, scan_type, _start, _x_range = _load_preview(path)
+    except Exception as e:
+        return None, {}, f"could not read {os.path.basename(path)} ({e})"
+    if scan_type:
+        meta["scan_type"] = scan_type
+    qimg = RenderTools._array_to_qimage(arr) if arr is not None else None
+    if qimg is None:
+        return None, meta, f"{os.path.basename(path)} has no image to attach"
+    return qimg, meta, ""
+
+
 # ════════════════════════════════════════════════════════════════════════════
 #  The tab
 # ════════════════════════════════════════════════════════════════════════════
@@ -354,7 +384,8 @@ class ScriptApp(QWidget):
 
     :param controller: the dashboard's MainController, or None.  Used for the server
         address and the motor list in the Functions drawer.
-    :param logbook_model: accepted for symmetry with the other apps (not used yet).
+    :param logbook_model: the shared LogbookModel; a script's ``S.log(...)`` adds its
+        entries there (to whichever logbook is open).
     :param scan_definition_provider: callable returning the Acquisition tab's current
         scan as a flat ScanModel dict (or None), for the "New STXM scan definition"
         snippet.  Without one the snippet uses the defaults.
@@ -1426,6 +1457,37 @@ class ScriptApp(QWidget):
         path = lib.scan_finished_file(line)
         if path:
             self.scan_file_finished.emit(path)
+        request = lib.logbook_request(line)
+        if request is not None:
+            self._add_logbook_entry(request)
+
+    def _add_logbook_entry(self, request):
+        """Add a script's ``S.log(...)`` entry to the open logbook.  Problems are
+        reported in the output pane; the script itself carries on regardless."""
+        if "error" in request:
+            self._append(f"Logbook: {request['error']}; not added.\n", "err")
+            return
+        model = self.logbook_model
+        if model is None:
+            self._append("Logbook: not available (no server connection); "
+                         "entry not added.\n", "err")
+            return
+        if not getattr(model, "folder", None):
+            self._append("Logbook: no logbook is open (Agent tab → New/Open); "
+                         "entry not added.\n", "err")
+            return
+        qimg, meta, error = logbook_snapshot(request["attach"], request["file"])
+        if error:
+            self._append(f"Logbook: {error}; entry added without the image.\n", "err")
+        try:
+            model.add(snap_qimage=qimg, meta=meta, text=request["text"],
+                      author="script")
+        except Exception as e:
+            self._append(f"Logbook: could not add the entry: {e}\n", "err")
+            return
+        what = f" with {meta['filename']}" if qimg is not None else ""
+        self._append(f"Logbook: entry added to {os.path.basename(model.folder)}"
+                     f"{what}.\n", "info")
 
     def _on_finished(self, exit_code, exit_status):
         p = self._process

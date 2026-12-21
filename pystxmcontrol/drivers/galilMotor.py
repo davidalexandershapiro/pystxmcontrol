@@ -47,6 +47,8 @@ class galilMotor(motor):
         self.moving = False
         self.velocity = None
         self._controller_position = 0.0  # encoder counts, used for simulation mode
+        self._stop_requested = False
+        self._last_approach = None  # direction of the last motion, for backlash
 
     def _checkConnection(self):
         """
@@ -119,6 +121,7 @@ class galilMotor(motor):
 
         self.axis = axis
         self.simulation = self.config.get("simulation", True) if self.config else True
+        self._last_approach = None
 
         if not self.simulation:
             if not self._checkConnection():
@@ -180,6 +183,10 @@ class galilMotor(motor):
         """
         Move the motor to an absolute position (user units), blocking until complete.
 
+        If backlash correction is enabled in the config (see motor.backlashOvershoot),
+        the motor first overshoots past the target by the backlash step, then moves to
+        the target, so it always makes its final approach from the same side.
+
         Args:
             position: Target position in user units
             **kwargs: May contain "speed" (user units/second) to override the slew speed
@@ -191,24 +198,46 @@ class galilMotor(motor):
             return 0.0
 
         if self.checkLimits(position):
-            counts = (position - self.config["offset"]) / self.config["units"]
-            if not self.simulation:
-                if not self._checkConnection():
+            self._stop_requested = False
+            start = self.getPos()
+            overshoot = self.backlashOvershoot(start, position)
+            if overshoot is not None:
+                if not self._moveToOnce(overshoot, start, **kwargs) or self._stop_requested:
                     return self.getPos()
-                speed = kwargs.get("speed", self.velocity)
-                speed_counts = abs(speed / self.config["units"]) if speed else None
-                self.moving = True
-                self.err, retStr = self.controller.moveTo(
-                    self.axis, counts, speed=speed_counts,
-                    timeout=self.config.get("timeout", 30.0))
-                self.moving = False
-                if self.err != 0:
-                    print(f"Error in moveTo for {self.axis}: {retStr}")
-            else:
-                self.controller.moving = True
-                self._controller_position = counts
-                self.controller.moving = False
+                start = overshoot
+            self._moveToOnce(position, start, **kwargs)
         return self.getPos()
+
+    def _moveToOnce(self, position, start, **kwargs):
+        """
+        Move straight from start to position (user units), with no backlash
+        correction, and remember the direction of the motion.
+
+        Returns:
+            bool: True if the move completed without error
+        """
+        counts = (position - self.config["offset"]) / self.config["units"]
+        if not self.simulation:
+            if not self._checkConnection():
+                self.recordApproach(start, position, ok=False)
+                return False
+            speed = kwargs.get("speed", self.velocity)
+            speed_counts = abs(speed / self.config["units"]) if speed else None
+            self.moving = True
+            self.err, retStr = self.controller.moveTo(
+                self.axis, counts, speed=speed_counts,
+                timeout=self.config.get("timeout", 30.0))
+            self.moving = False
+            if self.err != 0:
+                print(f"Error in moveTo for {self.axis}: {retStr}")
+                self.recordApproach(start, position, ok=False)
+                return False
+        else:
+            self.controller.moving = True
+            self._controller_position = counts
+            self.controller.moving = False
+        self.recordApproach(start, position)
+        return True
 
     def moveBy(self, step, **kwargs):
         """
@@ -226,6 +255,7 @@ class galilMotor(motor):
 
         pos = self.getPos()
         if self.checkLimits(pos + step):
+            self._stop_requested = False
             counts = step / self.config["units"]
             if not self.simulation:
                 if not self._checkConnection():
@@ -239,14 +269,20 @@ class galilMotor(motor):
                 self.moving = False
                 if self.err != 0:
                     print(f"Error in moveBy for {self.axis}: {retStr}")
+                self.recordApproach(pos, pos + step, ok=(self.err == 0))
             else:
                 self._controller_position = self._controller_position + counts
+                self.recordApproach(pos, pos + step)
         return self.getPos()
 
     def stop(self):
         """
         Stop motion on this axis immediately.
         """
+        # Keep a backlash-corrected moveTo from starting its final leg, and
+        # forget the last direction so the next moveTo overshoots.
+        self._stop_requested = True
+        self._last_approach = None
         if not self._checkAxis() or not self._checkConnection():
             return
         self.err, self.returnedStr = self.controller.abortMove(self.axis)
@@ -275,6 +311,7 @@ class galilMotor(motor):
         Returns:
             bool: True if disable successful
         """
+        self._last_approach = None  # the axis can drift with the servo off
         if self.simulation:
             return True
         if not self._checkAxis() or not self._checkConnection():
@@ -289,6 +326,7 @@ class galilMotor(motor):
         Returns:
             bool: True if homing successful
         """
+        self._last_approach = None  # homing ends in an unknown direction
         if self.simulation:
             return True
         if not self._checkAxis() or not self._checkConnection():

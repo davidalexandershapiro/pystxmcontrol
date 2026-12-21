@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
 )
 from PySide6.QtCore import Qt, Signal, QUrl, QEvent, QTimer, QProcess, QMimeData
-from PySide6.QtGui import QFont, QImage
+from PySide6.QtGui import QFont, QImage, QTextDocument
 
 from pystxmcontrol.gui.dashboard.theme import C, build_stylesheet, mono_font, sans_font
 from pystxmcontrol.gui.logbook_snaps import snap_display_width, snap_resource
@@ -50,15 +50,17 @@ from pystxmcontrol.gui.markdown_render import md_to_html, TABLE_STYLESHEET
 # ── author → (accent colour, friendly label) on the dashboard palette ────────
 # Blue for the operator (no blue in the token table, so a soft one), teal accent
 # for the task agent, amber for the hardware-side intelligence agent — matching
-# the conversation bubble speakers below.
+# the conversation bubble speakers below; purple for Scripts-tab scripts.
 _AUTHOR = {
-    "human":        ("#7aa2d6", "You"),
+    "human":        (C["author_human"], "You"),
     "agent":        (C["accent"], "Agent"),
     "intelligence": (C["motion"], "Intelligence"),
+    "script":       (C["author_script"], "Script"),
 }
 # Logbook filter label → author key it selects ("All" ⇒ everything).
 _LOG_FILTERS = [("All", None), ("You", "human"),
-                ("Agent", "agent"), ("Intelligence", "intelligence")]
+                ("Agent", "agent"), ("Intelligence", "intelligence"),
+                ("Script", "script")]
 
 # Image file extensions accepted when dragging external files onto the logbook.
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff",
@@ -88,6 +90,19 @@ def _fmt_ts(ts: str) -> str:
         return datetime.fromisoformat(ts).strftime("%Y-%m-%d %H:%M")
     except (ValueError, TypeError):
         return ts or ""
+
+
+def _ideal_text_width(html, cap):
+    """Width (px) ``html`` takes on one line in a bubble's 13 px text, capped at
+    ``cap`` (beyond it the text wraps).  A word-wrapped QLabel reports only a
+    narrow preferred width, so this is what lets a short bubble hug its text."""
+    doc = QTextDocument()
+    font = sans_font(10)
+    font.setPixelSize(13)
+    doc.setDefaultFont(font)
+    doc.setDocumentMargin(0)
+    doc.setHtml(html)
+    return int(min(cap, max(40.0, doc.idealWidth() + 6)))
 
 
 def _mk_label(text, role=None, font=None, color=None):
@@ -197,7 +212,7 @@ class DashboardLogbookPanel(QWidget):
         self._browser.setOpenLinks(False)
         self._browser.anchorClicked.connect(self._on_anchor_clicked)
         self._browser.setStyleSheet(
-            f"QTextBrowser{{background:{C['plot_ground']};border:none;"
+            f"QTextBrowser{{background:{C['doc_ground']};border:none;"
             f"color:{C['text_2']};font-size:13px;padding:6px 8px;}}")
         self._browser.document().setDefaultStyleSheet(TABLE_STYLESHEET)
         body.addWidget(self._browser, 1)
@@ -714,7 +729,7 @@ class AgentApp(QWidget):
     def _confirm_card(self, req_id, summary, details):
         card = QFrame()
         card.setObjectName("confirmCard")
-        card.setStyleSheet(f"QFrame#confirmCard{{background:#0b1116;"
+        card.setStyleSheet(f"QFrame#confirmCard{{background:{C['card_ground']};"
                            f"border:1px solid {C['accent_brdr']};border-radius:7px;}}")
         cv = QVBoxLayout(card)
         cv.setContentsMargins(0, 0, 0, 0)
@@ -829,13 +844,17 @@ class AgentApp(QWidget):
 
     # ── message bubble ────────────────────────────────────────────────────────
     def _bubble(self, speaker, html, meta, extra=None):
-        avatar = {"OP": ("#1d2833", C["text_muted"]), "TA": ("#0f2a2b", C["accent"]),
-                  "IA": ("#2a2113", C["motion"])}[speaker]
-        frame = {"OP": ("#161b21", "#2c3a48", C["text"]),
-                 "TA": ("#101820", "#22303c", C["text_2"]),
-                 "IA": ("#171410", "#3a2f1a", "#d8cbb3")}[speaker]
+        avatar = {"OP": (C["avatar_op"], C["text_muted"]),
+                  "TA": (C["avatar_ta"], C["accent"]),
+                  "IA": (C["avatar_ia"], C["motion"])}[speaker]
+        frame = {"OP": (C["bubble_op"], C["bubble_op_brdr"], C["text"]),
+                 "TA": (C["bubble_ta"], C["bubble_ta_brdr"], C["text_2"]),
+                 "IA": (C["bubble_ia"], C["bubble_ia_brdr"], C["bubble_ia_text"])}[speaker]
         max_w = 1440
 
+        # Chat layout: the operator's messages sit on the right (avatar outside
+        # the bubble's right edge), the agents' on the left.
+        mine = speaker == "OP"
         w = QWidget()
         g = QHBoxLayout(w)
         g.setContentsMargins(0, 0, 0, 0)
@@ -845,7 +864,8 @@ class AgentApp(QWidget):
         av.setAlignment(Qt.AlignCenter)
         av.setFont(mono_font(10, QFont.DemiBold))
         av.setStyleSheet(f"background:{avatar[0]};color:{avatar[1]};border-radius:5px;")
-        g.addWidget(av, 0, Qt.AlignTop)
+        if not mine:
+            g.addWidget(av, 0, Qt.AlignTop)
 
         col = QVBoxLayout()
         col.setSpacing(5)
@@ -872,7 +892,9 @@ class AgentApp(QWidget):
         # stretch below lets the bubble collapse to it — so max_w alone never widens
         # anything. Pin a minimum wrap column (~2× the old ~50-char hug width) so the
         # bubble opens up; max_w still caps long messages.
-        text.setMinimumWidth(700)
+        # The operator's own messages are usually short: hug the text (up to the
+        # same wrap column) so a one-liner is a small bubble, as in a chat app.
+        text.setMinimumWidth(_ideal_text_width(html, 700) if mine else 700)
         text.setMaximumWidth(max_w - 28)
         text.setStyleSheet(f"color:{frame[2]};background:transparent;font-size:13px;")
         bv.addWidget(text)
@@ -883,13 +905,22 @@ class AgentApp(QWidget):
         # stretch; an AlignTop on the content column would suppress QLabel wrap.
         brow = QHBoxLayout()
         brow.setContentsMargins(0, 0, 0, 0)
-        brow.addWidget(bubble)
-        brow.addStretch(1)
+        if mine:
+            brow.addStretch(1)
+            brow.addWidget(bubble)
+        else:
+            brow.addWidget(bubble)
+            brow.addStretch(1)
         col.addLayout(brow)
-        col.addWidget(_mk_label(meta, role="monoFaint"))
+        meta_lbl = _mk_label(meta, role="monoFaint")
+        if mine:
+            meta_lbl.setAlignment(Qt.AlignRight)
+        col.addWidget(meta_lbl)
         cw = QWidget()
         cw.setLayout(col)
         g.addWidget(cw, 1)
+        if mine:
+            g.addWidget(av, 0, Qt.AlignTop)
         return w
 
     # ── tool-activity trace block ─────────────────────────────────────────────
@@ -1023,7 +1054,7 @@ class AgentApp(QWidget):
     def _proposal_card(self, plan: dict):
         card = QFrame()
         card.setObjectName("proposalCard")
-        card.setStyleSheet(f"QFrame#proposalCard{{background:#0b1116;"
+        card.setStyleSheet(f"QFrame#proposalCard{{background:{C['card_ground']};"
                            f"border:1px solid {C['border_strong']};border-radius:7px;}}")
         cv = QVBoxLayout(card)
         cv.setContentsMargins(0, 0, 0, 0)

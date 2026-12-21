@@ -416,3 +416,54 @@ def test_flat_scan_in_single_mode_is_one_energy():
     assert (out['energy_start'], out['energy_stop'], out['energy_points'],
             out['dwell']) == (712.5, 712.5, 1, 4.0)
     assert 'energy_regions' not in out
+
+
+# ── dwell per scan type ─────────────────────────────────────────────────────
+
+from pystxmcontrol.gui.dashboard.scan_definition import (  # noqa: E402
+    ScanDefinition as _SD, dwells_from_last_scan,
+)
+
+
+def _regions(*dwells):
+    return [{'start': 700.0 + i, 'stop': 701.0 + i, 'step': 0.5, 'dwell': d, 'n': 3}
+            for i, d in enumerate(dwells)]
+
+
+def test_dwells_snapshot_holds_single_and_every_region():
+    sd = _SD(energy_regions=_regions(1.0, 4.0), single_dwell=0.5)
+    assert sd.dwells() == {'single': 0.5, 'regions': [1.0, 4.0]}
+
+
+def test_apply_dwells_restores_by_position():
+    sd = _SD(energy_regions=_regions(1.0, 1.0), single_dwell=1.0)
+    sd.apply_dwells({'single': 10.0, 'regions': [12.0, 15.0]})
+    assert sd.single_dwell == 10.0
+    assert [r['dwell'] for r in sd.energy_regions] == [12.0, 15.0]
+
+
+def test_apply_dwells_extends_the_last_to_extra_regions():
+    sd = _SD(energy_regions=_regions(1.0, 1.0, 1.0))
+    sd.apply_dwells({'single': 10.0, 'regions': [12.0]})
+    assert [r['dwell'] for r in sd.energy_regions] == [12.0, 12.0, 12.0]
+
+
+def test_apply_dwells_leaves_the_rest_of_the_region_alone():
+    sd = _SD(energy_regions=_regions(1.0))
+    before = dict(sd.energy_regions[0])
+    sd.apply_dwells({'single': 3.0, 'regions': [3.0]})
+    after = sd.energy_regions[0]
+    assert {k: v for k, v in after.items() if k != 'dwell'} == \
+        {k: v for k, v in before.items() if k != 'dwell'}
+
+
+def test_dwells_from_last_scan():
+    last = {'energy_regions': {'EnergyRegion1': {'dwell': 15.0, 'start': 700},
+                               'EnergyRegion2': {'dwell': 20.0, 'start': 710}}}
+    assert dwells_from_last_scan(last) == {'single': 15.0, 'regions': [15.0, 20.0]}
+
+
+@pytest.mark.parametrize("last", [None, {}, {'energy_regions': {}},
+                                  {'energy_regions': 'junk'}])
+def test_dwells_from_last_scan_without_regions_is_none(last):
+    assert dwells_from_last_scan(last) is None

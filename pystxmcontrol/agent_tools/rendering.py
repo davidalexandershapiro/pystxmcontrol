@@ -134,6 +134,10 @@ class RenderTools:
             log.warning("[ToolSet] _render_nmf_figure failed: %s", e)
             return None
 
+    # Cycled per region box in _render_particle_map; bright enough to read on a gray map.
+    _MAP_BOX_COLORS = ["#ff5252", "#ffd740", "#69f0ae", "#40c4ff",
+                       "#e040fb", "#ffab40", "#b2ff59", "#64ffda"]
+
     def _render_particle_map(self, image, regions, extent, title=None):
         """Render a background image with a numbered box around each found particle region,
         to a QImage for a logbook snapshot.  Uses matplotlib's Agg canvas directly (no pyplot,

@@ -20,10 +20,10 @@ def no_dialogs(monkeypatch):
 
 
 def test_scripts_tab_is_mounted(dashboard):
-    i = dashboard._SCRIPTS_VIEW
+    i = dashboard._tab_index["scripts"]
     assert dashboard.nav_grp.button(i).text() == "Scripts"
     assert dashboard.view_stack.widget(i) is dashboard.script_app
-    dashboard._go_view(i)
+    dashboard._go_view("scripts")
     assert dashboard.view_stack.currentIndex() == i
 
 
@@ -47,14 +47,14 @@ def test_a_running_script_locks_acquisition(dashboard):
     assert not begin.isEnabled()
     assert not preview.isEnabled()
     assert "script" in begin.toolTip().lower()
-    assert dashboard.nav_grp.button(dashboard._SCRIPTS_VIEW).text().endswith("●")
+    assert dashboard.nav_grp.button(dashboard._tab_index["scripts"]).text().endswith("●")
     # Proposal/mode changes re-run the gate; it must stay locked.
     dashboard._update_begin_enabled()
     assert not begin.isEnabled()
 
     dashboard.script_app.run_state_changed.emit(False)
     assert (begin.isEnabled(), preview.isEnabled()) == before
-    assert dashboard.nav_grp.button(dashboard._SCRIPTS_VIEW).text() == "Scripts"
+    assert dashboard.nav_grp.button(dashboard._tab_index["scripts"]).text() == "Scripts"
 
 
 def test_scan_definition_comes_from_the_acquisition_fields(dashboard):

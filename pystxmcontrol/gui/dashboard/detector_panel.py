@@ -207,13 +207,13 @@ class DetectorPanel(QWidget):
         # Contrast control: the same draggable levels + gradient editor the main
         # image uses, bound directly to this detector's ImageItem.
         hist = pg.HistogramLUTWidget()
-        hist.setBackground(C["panel_footer"])
+        hist.setBackground(C["hist_ground"])
         hist.setImageItem(img)
         hist.gradient.loadPreset("inferno")
         hist.setFixedWidth(120)
         try:
-            hist.axis.setPen(C["border"])
-            hist.axis.setTextPen(C["text_faint"])
+            hist.axis.setPen(C["plot_axis"])
+            hist.axis.setTextPen(C["plot_text"])
         except Exception:
             pass
         h.addWidget(hist)
@@ -270,8 +270,8 @@ class DetectorPanel(QWidget):
         pi.getAxis("top").setStyle(showValues=False)
         pi.getAxis("right").setStyle(showValues=False)
         for ax in ("left", "bottom", "top", "right"):
-            pi.getAxis(ax).setPen(C["border"])
-            pi.getAxis(ax).setTextPen(C["text_faint"])
+            pi.getAxis(ax).setPen(C["plot_axis"])
+            pi.getAxis(ax).setTextPen(C["plot_text"])
         # showGrid(y=True) grids BOTH horizontal axes, so every grid line was
         # drawn twice — once by the left axis, once by the right — compositing
         # to about double the alpha asked for.  One is enough.
@@ -285,13 +285,13 @@ class DetectorPanel(QWidget):
 
         if dtype == "spectrum":
             e, od = _spectrum()
-            curve = plot.plot(e, od, pen=pg.mkPen(C["ok"], width=1.4))
+            curve = plot.plot(e, od, pen=pg.mkPen(C["plot_ok"], width=1.4))
             plot.setLabel("bottom", cfg.get("x label", "Energy (eV)"))
             trace = None
         else:
             trace = self._PLACEHOLDER_LEVEL * (1 + (np.random.default_rng(4).random(
                 self._PLACEHOLDER_POINTS) - .5) * .004)
-            curve = plot.plot(trace, pen=pg.mkPen(C["ok"], width=1.4))
+            curve = plot.plot(trace, pen=pg.mkPen(C["plot_ok"], width=1.4))
         v.addWidget(plot, 1)
 
         self._det_pages[key] = {

@@ -75,8 +75,8 @@ class MotorPanelWindow(QDialog):
         pi.getAxis("top").setStyle(showValues=False)
         pi.getAxis("right").setStyle(showValues=False)
         for ax in ("left", "bottom", "top", "right"):
-            pi.getAxis(ax).setPen(C["border"])
-            pi.getAxis(ax).setTextPen(C["text_faint"])
+            pi.getAxis(ax).setPen(C["plot_axis"])
+            pi.getAxis(ax).setTextPen(C["plot_text"])
         return pw
 
     # ── UI construction ─────────────────────────────────────────────────────
@@ -167,7 +167,7 @@ class MotorPanelWindow(QDialog):
         self.livePlot = self._style_plot(pg.PlotWidget())
         self.livePlot.setLabel("bottom", "Elapsed time", units="s")
         self.liveCurve = self.livePlot.plot(
-            pen=pg.mkPen(C["accent"], width=2))
+            pen=pg.mkPen(C["plot_accent"], width=2))
         v.addWidget(self.livePlot, 1)
         v.addLayout(self._zoom_controls(self.livePlot))
         return w
@@ -199,7 +199,7 @@ class MotorPanelWindow(QDialog):
             pg.PlotWidget(axisItems={"bottom": pg.DateAxisItem()}))
         self.histPlot.setLabel("bottom", "Time of day")
         self.histCurve = self.histPlot.plot(
-            pen=pg.mkPen(C["motion"], width=1),
+            pen=pg.mkPen(C["plot_motion"], width=1),
             symbol="o", symbolSize=4,
             symbolBrush=pg.mkBrush(255, 196, 94, 180), symbolPen=None)
 
@@ -207,14 +207,14 @@ class MotorPanelWindow(QDialog):
         self._offsetVB = pg.ViewBox()
         self.histPlot.scene().addItem(self._offsetVB)
         self._offsetAxis = pg.AxisItem("right")
-        self._offsetAxis.setLabel("Offset", color=C["ok"])
+        self._offsetAxis.setLabel("Offset", color=C["plot_ok"])
         self._offsetAxis.setPen(C["border"])
         self._offsetAxis.setTextPen(C["text_faint"])
         self.histPlot.plotItem.layout.addItem(self._offsetAxis, 2, 3)
         self._offsetAxis.linkToView(self._offsetVB)
         self._offsetVB.setXLink(self.histPlot.plotItem)
         self._offsetCurve = pg.PlotDataItem(
-            pen=pg.mkPen(C["ok"], width=1),
+            pen=pg.mkPen(C["plot_ok"], width=1),
             symbol="t", symbolSize=5,
             symbolBrush=pg.mkBrush(142, 224, 106, 180), symbolPen=None)
         self._offsetVB.addItem(self._offsetCurve)
@@ -306,7 +306,7 @@ class MotorPanelWindow(QDialog):
         self.histPlot.setLabel("left", left)
         self.histCurve.setData([], [])
         self._offsetCurve.setData([], [])
-        self._offsetAxis.setLabel(f"{motor_name} offset", color=C["ok"])
+        self._offsetAxis.setLabel(f"{motor_name} offset", color=C["plot_ok"])
         self.histStatus.setText("")
         self.posUnit.setText(unit)
 

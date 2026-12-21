@@ -84,8 +84,43 @@ class Analysis2Widget(QtWidgets.QWidget):
         controller.live_data_ready.connect(self.ui.a2_stack_viewer.recv_live_data)
 
     def load_file(self, filepath: str):
-        """Load a .stxm file directly — called by the browser when a file is selected."""
+        """Load a file sent from the browser ("Send to Analysis").
+
+        A Line Spectrum scan goes to the Line Spectrum tab, which is the only view that
+        can use it: as a stack it is n_energies frames one pixel tall.  Anything else is
+        loaded as a stack.
+        """
+        if self._is_line_spectrum_file(filepath):
+            if self._ls_load_path(filepath):
+                self.ui.a2_workflowTabs.setCurrentWidget(self.ui.a2_tab_metadata)
+            return
         self.ui.a2_stack_viewer.receiveStack(filepath)
+
+    @staticmethod
+    def _is_line_spectrum_file(filepath: str) -> bool:
+        """True for a .stxm file whose recorded scan type is a line spectrum.
+
+        Reads only the scan-type field, so a large stack costs no extra read."""
+        if not str(filepath).lower().endswith(".stxm"):
+            return False
+        import h5py
+        try:
+            with h5py.File(filepath, "r") as f:
+                for path in ("entry0/default/stxm_scan_type",
+                             "entry0/counter0/stxm_scan_type"):
+                    if path in f:
+                        val = np.asarray(f[path][()]).ravel()
+                        val = val[0] if val.size else ""
+                        if isinstance(val, (bytes, np.bytes_)):
+                            val = val.decode()
+                        return "spectrum" in str(val).lower()
+        except Exception:
+            return False
+        return False
+
+    def _ls_tab_active(self) -> bool:
+        tab = self.ui.a2_workflowTabs.currentWidget()
+        return tab is not None and tab.objectName() == "a2_tab_metadata"
 
     # ── Theme ─────────────────────────────────────────────────────────────────
 
@@ -855,6 +890,11 @@ class Analysis2Widget(QtWidgets.QWidget):
 
         viewport = self.ui.a2_imageView.ui.graphicsView.viewport()
         if obj is not viewport:
+            return super().eventFilter(obj, event)
+        # Freehand ROIs belong to the stack view.  The filter stays installed while
+        # "Draw ROI" is checked, so on the Line Spectrum tab it must step aside or it
+        # swallows the drags meant for the spectrum's region selector.
+        if self._ls_tab_active() and not self._a2_drawing:
             return super().eventFilter(obj, event)
 
         et = event.type()
@@ -2086,6 +2126,9 @@ class Analysis2Widget(QtWidgets.QWidget):
     def _on_a2_add_to_log(self):
         """Show the Add-to-Log dialog and append the chosen items to the logbook."""
         import os
+        if self._ls_tab_active():
+            self._ls_add_to_log()
+            return
         sv = self.ui.a2_stack_viewer
         if not sv.haveStack:
             QtWidgets.QMessageBox.warning(self, "No Data", "Load a stack before logging.")
@@ -2206,9 +2249,34 @@ class Analysis2Widget(QtWidgets.QWidget):
         painter.end()
         return composite
 
-    def _add_image_to_logbook(self, composite, meta, comment="", detail_text=""):
-        """Route a composite image to the active logbook, else the file's day folder.
+    @staticmethod
+    def _composite_horizontal(qimages, height: int = 600):
+        """Place QImages left-to-right on a white background, each scaled to *height*.
 
+        A common height makes the panels read at the same size whatever aspect each
+        view was exported at. Returns None if nothing to composite.
+        """
+        parts = [q for q in qimages if q is not None and not q.isNull()]
+        if not parts:
+            return None
+        parts = [p if p.height() == height else
+                 p.scaledToHeight(height, QtCore.Qt.SmoothTransformation) for p in parts]
+        composite = QtGui.QImage(sum(p.width() for p in parts), height,
+                                 QtGui.QImage.Format_RGB32)
+        composite.fill(QtGui.QColor("white"))
+        painter = QtGui.QPainter(composite)
+        x = 0
+        for p in parts:
+            painter.drawImage(x, 0, p)
+            x += p.width()
+        painter.end()
+        return composite
+
+    def _add_image_to_logbook(self, composite, meta, comment="", detail_text="",
+                              data_file=None):
+        """Route a composite image to the active logbook, else the data file's day folder.
+
+        *data_file* names that file; it defaults to the loaded stack's.
         Returns the logbook folder. Raises on failure (callers report it).
         """
         model = getattr(self, "logbook_model", None)
@@ -2216,7 +2284,7 @@ class Analysis2Widget(QtWidgets.QWidget):
             model.add(composite, meta, comment, detail_text, author="human")
             return model.folder
         from pystxmcontrol.utils.logbook import add_entry
-        folder = os.path.dirname(self.ui.a2_stack_viewer.stack.fileName)
+        folder = os.path.dirname(data_file or self.ui.a2_stack_viewer.stack.fileName)
         add_entry(folder, composite, meta, comment, detail_text)
         return folder
 
@@ -3051,6 +3119,7 @@ class Analysis2Widget(QtWidgets.QWidget):
         self._ls_data     = None   # (n_spatial, n_energies) raw counts
         self._ls_energies = None   # (n_energies,)
         self._ls_i0       = None   # (n_energies,) I0 spectrum
+        self._ls_file     = None   # path of the loaded line scan
         self._ls_roi      = None   # pg.LinearRegionItem added to imageView when tab active
 
         # dedicated spectrum curve (hidden until LS tab active)
@@ -3069,19 +3138,25 @@ class Analysis2Widget(QtWidgets.QWidget):
         )
         if not filepath:
             return
+        self._ls_load_path(filepath)
+
+    def _ls_load_path(self, filepath) -> bool:
+        """Load a Line Spectrum .stxm file into the tab.  Returns False, after telling
+        the user why, when the file cannot be read or is not a line spectrum."""
         try:
             data, energies, scan_type = self._ls_read_stxm(filepath)
         except Exception as exc:
             QtWidgets.QMessageBox.critical(self, "Load Error", f"Could not read file:\n{exc}")
-            return
+            return False
         if "spectrum" not in scan_type.lower():
             QtWidgets.QMessageBox.warning(
                 self, "Wrong Scan Type",
                 f"Expected a Line Spectrum scan but got: '{scan_type}'\n\nFile not loaded."
             )
-            return
+            return False
         self._ls_data     = data
         self._ls_energies = energies
+        self._ls_file     = filepath
         self._ls_i0       = None
         self._ls_od_cb.blockSignals(True)
         self._ls_od_cb.setChecked(False)
@@ -3093,9 +3168,9 @@ class Analysis2Widget(QtWidgets.QWidget):
         self._ls_i0_cb.blockSignals(False)
         self._ls_save_btn.setEnabled(True)
         # Refresh immediately if the LS tab is already visible
-        current = self.ui.a2_workflowTabs.currentWidget()
-        if current and current.objectName() == 'a2_tab_metadata':
+        if self._ls_tab_active():
             self._ls_show()
+        return True
 
     def _ls_read_stxm(self, filepath):
         """Read a .stxm file; return (data, energies, scan_type).
@@ -3203,10 +3278,14 @@ class Analysis2Widget(QtWidgets.QWidget):
         self._ls_update_spectrum()
 
     def _ls_hide(self):
-        """Remove the LS ROI and hide the LS spectrum curve."""
+        """Remove the LS ROI and hide the LS spectrum curve.  If the line spectrum was
+        on screen, put the stack's frames back in the shared image view."""
+        was_shown = self._ls_roi is not None
         self._ls_remove_roi()
         if self._ls_curve is not None:
             self._ls_curve.setVisible(False)
+        if was_shown and self.ui.a2_stack_viewer.haveStack:
+            self._a2_refresh_image_view()
 
     def _ls_remove_roi(self):
         if self._ls_roi is not None:
@@ -3333,6 +3412,82 @@ class Analysis2Widget(QtWidgets.QWidget):
             )
         except Exception as exc:
             QtWidgets.QMessageBox.critical(self, "Save Error", f"Could not save:\n{exc}")
+
+    def _ls_render_image_panel(self, width: int = 1000):
+        """The line-spectrum image with its row selection, cropped to the image.
+
+        The view box is usually far taller or wider than the image (the view keeps the
+        pixel aspect), so exporting it whole yields a small image adrift in background.
+        Export the view box, then cut out the image item's footprint.
+        """
+        view = self.ui.a2_imageView.getView()
+        full = self._render_log_view(view, width=width)
+        vb_rect = view.sceneBoundingRect()
+        img_rect = self.ui.a2_imageView.getImageItem().sceneBoundingRect() & vb_rect
+        if full.isNull() or vb_rect.width() <= 0 or img_rect.isEmpty():
+            return full
+        sx = full.width() / vb_rect.width()
+        sy = full.height() / vb_rect.height()
+        crop = QtCore.QRect(int((img_rect.left() - vb_rect.left()) * sx),
+                            int((img_rect.top() - vb_rect.top()) * sy),
+                            max(1, int(img_rect.width() * sx)),
+                            max(1, int(img_rect.height() * sy)))
+        return full.copy(crop & full.rect())
+
+    def _ls_add_to_log(self):
+        """Log the line-spectrum image (with its row selection) beside the spectrum plot."""
+        if self._ls_data is None:
+            QtWidgets.QMessageBox.warning(self, "No Data",
+                                          "Load a Line Spectrum scan before logging.")
+            return
+
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Add to Log")
+        dlg.setMinimumWidth(320)
+        layout = QtWidgets.QVBoxLayout(dlg)
+        cb_meta = QtWidgets.QCheckBox("Metadata", checked=True)
+        layout.addWidget(cb_meta)
+        layout.addWidget(QtWidgets.QLabel("Comment:"))
+        comment_edit = QtWidgets.QLineEdit()
+        layout.addWidget(comment_edit)
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+
+        name = os.path.basename(self._ls_file or "") or "line spectrum"
+        od = self._ls_od_cb.isChecked() and self._ls_i0 is not None
+        detail_text = ""
+        if cb_meta.isChecked():
+            e = self._ls_energies
+            lines = [f"File: {name}",
+                     f"Energies: {len(e)}  ({e[0]:.2f} – {e[-1]:.2f} eV)",
+                     f"Line points: {self._ls_data.shape[0]}",
+                     f"Display: {'Optical density' if od else 'Counts'}"]
+            sl = self._ls_get_roi_slice()
+            if sl is not None:
+                lines.append(f"Spectrum rows: {sl[0]}–{sl[1] - 1}")
+            detail_text = "\n".join(lines)
+
+        try:
+            QtWidgets.QApplication.processEvents()   # flush deferred autorange before export
+            img_q = self._ls_render_image_panel()
+            spec_q = self._render_log_view(self.ui.a2_spectrumPlot.getPlotItem())
+            composite = self._composite_horizontal([img_q, spec_q])
+            meta = {"filename": name, "scan_type": "Line Spectrum"}
+            folder = self._add_image_to_logbook(composite, meta, comment_edit.text(),
+                                                detail_text, data_file=self._ls_file)
+            QtWidgets.QMessageBox.information(
+                self, "Logbook updated",
+                f"Entry added.\n\nLogbook: {os.path.join(folder, 'logbook.pdf')}")
+        except Exception as exc:
+            import traceback
+            QtWidgets.QMessageBox.critical(
+                self, "Logbook error",
+                f"Could not add to logbook:\n{exc}\n\n{traceback.format_exc()}")
 
     # ── end Line Spectrum tab ─────────────────────────────────────────────────
 

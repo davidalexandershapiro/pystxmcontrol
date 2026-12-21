@@ -221,8 +221,8 @@ class _ColMajorImageView(ImageView):
         self.getView().setBackgroundColor(C["plot_ground"])
         hist = self.ui.histogram
         hist.setBackground(C["plot_ground"])
-        hist.axis.setPen(C["border"])
-        hist.axis.setTextPen(C["text_faint"])
+        hist.axis.setPen(C["plot_axis"])
+        hist.axis.setTextPen(C["plot_text"])
         # Style the built-in frame (time) slider row.
         self.ui.roiPlot.setBackground(C["plot_ground"])
 
@@ -672,7 +672,7 @@ class AnalysisApp(Analysis2Widget):
     }}
     QTabBar::tab:hover {{ color: {C['text']}; }}
     QTabBar::tab:selected {{
-        color: #ffffff;
+        color: {C['text_hi']};
         border-bottom: 2px solid {C['accent']};
     }}
     QProgressBar {{
@@ -717,15 +717,15 @@ class AnalysisApp(Analysis2Widget):
         plot = self.ui.a2_spectrumPlot
         pi = plot.getPlotItem()
         plot.setBackground(C["plot_ground"])
-        axis_pen = pg.mkPen(C["border"])
-        text_pen = pg.mkPen(C["text_faint"])
+        axis_pen = pg.mkPen(C["plot_axis"])
+        text_pen = pg.mkPen(C["plot_text"])
         for axis in ("left", "bottom", "top", "right"):
             pi.getAxis(axis).setPen(axis_pen)
             pi.getAxis(axis).setTextPen(text_pen)
         # The hover-spectrum curve is created black by the base; make it visible
         # on the dark ground.
         if hasattr(self, "_a2_spec_curve"):
-            self._a2_spec_curve.setPen(pg.mkPen(C["text_2"], width=1))
+            self._a2_spec_curve.setPen(pg.mkPen(C["plot_curve"], width=1))
         shift_pi = self.ui.a2_regShiftPlot.getPlotItem()
         for axis in ("left", "bottom", "right"):
             shift_pi.getAxis(axis).setPen(axis_pen)

@@ -15,6 +15,7 @@
 """
 
 import inspect
+import json
 import os
 import re
 import sys
@@ -237,6 +238,7 @@ def script_environment(base_env, host, port):
     env = dict(base_env)
     env[scripter_module.HOST_ENV] = str(host)
     env[scripter_module.PORT_ENV] = str(port)
+    env[scripter_module.LOGBOOK_ENV] = "1"   # this launcher handles scripter.log()
     env["PYTHONUNBUFFERED"] = "1"
     return env
 
@@ -282,6 +284,31 @@ def scan_finished_file(line):
     return rest or None
 
 
+def logbook_request(line):
+    """The request a scripter ``log()`` output line carries, else None.
+
+    A dict with "text", "attach" ("none"/"scan"/"file") and, unless "none", "file".
+    A malformed request comes back as ``{"error": ...}`` so the caller can say so.
+    """
+    prefix = scripter_module.LOGBOOK
+    line = line.strip()
+    if not line.startswith(prefix):
+        return None
+    try:
+        req = json.loads(line[len(prefix):])
+    except ValueError as e:
+        return {"error": f"unreadable logbook request ({e})"}
+    if not isinstance(req, dict) or not str(req.get("text") or "").strip():
+        return {"error": "logbook request has no text"}
+    attach = req.get("attach") or "none"
+    if attach not in scripter_module.LOGBOOK_ATTACH:
+        return {"error": f"unknown logbook attach {attach!r}"}
+    if attach != "none" and not req.get("file"):
+        return {"error": f"logbook attach {attach!r} names no file"}
+    return {"text": str(req["text"]).strip(), "attach": attach,
+            "file": req.get("file") if attach != "none" else None}
+
+
 # ── the Functions drawer ────────────────────────────────────────────────────
 @dataclass
 class Entry:
@@ -314,6 +341,8 @@ _METHOD_SNIPPETS = {
         "    [(0.0, 5.0, 0.0, 5.0), (10.0, 15.0, 0.0, 5.0)],\n"
         "    pixel_size=0.05)"),
     "send": 'reply = S.send({"command": "getStatus"})',
+    "log": ('S.log("Scan done", attach="scan")   '
+            '# attach: "none", "scan" (last scan, or file=) or "file" (file=image)'),
 }
 
 
