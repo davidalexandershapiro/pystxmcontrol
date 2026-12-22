@@ -548,14 +548,16 @@ class ImageArea(QWidget):
             self._match_primary(item)
 
     # ── focus-display mode ───────────────────────────────────────────────
-    def set_focus_display(self, on):
+    def set_focus_display(self, on, lock_aspect=False):
         """Switch the viewer between the sample image (aspect-locked square µm)
-        and a focus streak (position-along-line vs ZonePlateZ, aspect free)."""
+        and a scan with axes of its own.  A streak (position-along-line vs
+        ZonePlateZ or energy) has unlike axes, so its aspect is free; a scan of two
+        motors in the same unit passes *lock_aspect* to keep its true proportions."""
         on = bool(on)
+        self.vb.setAspectLocked(not on or lock_aspect)
         if on == self._focus_display:
             return
         self._focus_display = on
-        self.vb.setAspectLocked(not on)
         # The scale bar assumes an isotropic µm axis; meaningless on a Z streak.
         self.meta_bar.setVisible(not on)
         self.clear_crosshair()
@@ -678,6 +680,21 @@ class ImageArea(QWidget):
         ev.accept()
         self.set_crosshair(payload["x"], payload["y"])
         self.cursor_changed.emit(payload)
+
+    def shift_origin(self, dx, dy):
+        """Relabel the displayed data so the point (dx, dy) becomes (0, 0), for a
+        change of motor offset: the picture and view stay put, their coordinates
+        move.  Drops the crosshair, whose coordinates no longer apply."""
+        for key, rect in self._region_rects.items():
+            self._region_rects[key] = rect.translated(-dx, -dy)
+            self._region_images[key].setRect(self._region_rects[key])
+        if self._primary_rect is not None:
+            self._primary_rect = self._primary_rect.translated(-dx, -dy)
+            self.img.setRect(self._primary_rect)
+        (x0, x1), (y0, y1) = self.vb.viewRange()
+        self.vb.setRange(xRange=(x0 - dx, x1 - dx), yRange=(y0 - dy, y1 - dy),
+                         padding=0)
+        self.clear_crosshair()
 
     def set_crosshair(self, x, y):
         """Show the crosshair at physical µm (x, y) and record it as the current

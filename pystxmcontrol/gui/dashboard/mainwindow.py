@@ -89,6 +89,9 @@ class MainWindowDashboard(QMainWindow):
         # actions via cursor_position().  None until the user clicks.
         self._cursor_state = None
         self._cursor_um = None
+        # The live scan whose data is on screen: {"scan_type", "x_motor", "y_motor"},
+        # or None (nothing yet, or a file, whose motor offsets may since have changed).
+        self._shown_scan = None
         # Dwell per scan type (see _swap_scan_type_dwell): the dwells last used
         # with each type this session, and the type the dwell fields now hold.
         self._dwells_by_type = {}
@@ -909,6 +912,7 @@ class MainWindowDashboard(QMainWindow):
         # Spectrum), so leaving it can drop the (distant) streak and put the sample
         # image back.
         self._pre_focus_snapshot = None      # ImageArea frame snapshot
+        self._pre_focus_shown_scan = None    # the _shown_scan that goes with it
         self._pre_focus_regions = None       # (regions, active, spectrum) tuple
         self._last_image_scan_type = None    # combo returns here after a line scan
 
@@ -1545,6 +1549,11 @@ class MainWindowDashboard(QMainWindow):
         fbtn = self._cursor_action_btns["Focus to cursor"]
         fbtn.clicked.connect(self._on_focus_to_cursor)
         fbtn.setEnabled(False)
+        self._cursor_action_btns["Move to cursor"].clicked.connect(
+            self._on_move_to_cursor)
+        self._cursor_action_btns["Set cursor to 0"].clicked.connect(
+            self._on_set_cursor_to_zero)
+        self._update_cursor_actions()
         cl.addWidget(footer)
         return card
 
@@ -1836,11 +1845,145 @@ class MainWindowDashboard(QMainWindow):
             fbtn.setEnabled(bool(in_focus_streak and payload is not None
                                  and self.controller is not None
                                  and not self._scanning))
+        self._update_cursor_actions()
 
     def cursor_position(self):
         """The currently selected cursor point as an ``(x, y)`` tuple in physical
         µm (sample coordinates), or ``None`` if no point has been clicked yet."""
         return getattr(self, "_cursor_um", None)
+
+    # ── move to cursor / set cursor to 0 ─────────────────────────────────
+    # Button name -> the scan.json flag that enables it for a scan type.
+    _CURSOR_FLAGS = {"Move to cursor": "move_to_cursor",
+                     "Set cursor to 0": "set_cursor_to_zero"}
+
+    def _set_shown_scan(self, scan_type, x_motor, y_motor):
+        """Record the live scan now being drawn, whose motors the cursor buttons act
+        on (the motor dropdowns may be changed after it), and drop the old cursor."""
+        self._shown_scan = {"scan_type": scan_type, "x_motor": x_motor,
+                            "y_motor": y_motor}
+        self._clear_cursor()
+
+    def _clear_cursor(self):
+        self._cursor_state = self._cursor_um = None
+        if hasattr(self, "image_area"):
+            self.image_area.clear_crosshair()
+        for lbl in getattr(self, "_cursor_readout", {}).values():
+            lbl.setText("—")
+        self._update_cursor_actions()
+
+    def _cursor_action_blocked(self, name):
+        """Why the cursor button *name* cannot be used now, or "" if it can."""
+        shown = self._shown_scan
+        if self.controller is None:
+            return "Not connected to the server."
+        if self._scanning or self.controller.scanning:
+            return "Wait for the scan to finish."
+        if self._script_running:
+            return "A script is running."
+        if shown is None:
+            return "Run a scan first (a file loaded from disk does not count)."
+        if not (self._scan_cfg(shown["scan_type"]) or {}).get(self._CURSOR_FLAGS[name]):
+            return (f"Not enabled for {shown['scan_type']} scans "
+                    f"(\"{self._CURSOR_FLAGS[name]}\" in scan.json).")
+        motors = (shown["x_motor"], shown["y_motor"])
+        info = self.controller.get_motor_model().get('motor_info', {}) or {}
+        missing = [m for m in motors if m not in info]
+        if missing:
+            return f"Unknown motor: {missing[0] or 'none'}."
+        if name == "Set cursor to 0":
+            # Scans work out a derived motor's position from its axes and skip its own
+            # offset, so an offset there would make moves and scans disagree.
+            derived = [m for m in motors if info[m].get("type") == "derived"]
+            if derived:
+                return (f"{derived[0]} is a derived motor: scans do not use its "
+                        f"offset, so it cannot be zeroed here.")
+        if self.cursor_position() is None or \
+                getattr(self.image_area, "_cursor_pt", None) is None:
+            return "Click a point on the image first."
+        return ""
+
+    def _update_cursor_actions(self):
+        """Enable Move to cursor / Set cursor to 0 as the state allows; the tooltip
+        says what a click would do, or why not."""
+        what = {"Move to cursor": "Move the scanned motors to the clicked point.",
+                "Set cursor to 0": "Change the motor offsets so the clicked point "
+                                   "becomes 0, 0."}
+        for name in self._CURSOR_FLAGS:
+            btn = getattr(self, "_cursor_action_btns", {}).get(name)
+            if btn is not None:
+                why = self._cursor_action_blocked(name)
+                btn.setEnabled(not why)
+                btn.setToolTip(why or what[name])
+
+    def _cursor_targets(self, name):
+        """``[(motor, clicked position), ...]`` for *name*, or None (saying why)."""
+        why = self._cursor_action_blocked(name)
+        if why:
+            if self.controller is not None:
+                self.controller.error_occurred.emit(f"{name}: {why}")
+            self._update_cursor_actions()
+            return None
+        x, y = self.cursor_position()
+        return [(self._shown_scan["x_motor"], round(float(x), 3)),
+                (self._shown_scan["y_motor"], round(float(y), 3))]
+
+    def _on_move_to_cursor(self):
+        """Move the displayed scan's two motors to the clicked point."""
+        targets = self._cursor_targets("Move to cursor")
+        if targets is None:
+            return
+        c = self.controller
+        # Check both first, so a bad one does not leave only the other moved.
+        for motor, pos in targets:
+            if not c.get_motor_model().is_scan_position_valid(motor, pos):
+                c.error_occurred.emit(
+                    f"Move to cursor: {pos:g} is out of range for {motor}; "
+                    f"nothing was moved.")
+                return
+        for motor, pos in targets:
+            c.move_motor(motor, pos)
+
+    def _on_set_cursor_to_zero(self):
+        """After confirmation, shift the two motors' offsets so the clicked point
+        reads 0, 0, and relabel the displayed image to match."""
+        targets = self._cursor_targets("Set cursor to 0")
+        if targets is None:
+            return
+        c = self.controller
+        info = c.get_motor_model().get('motor_info', {}) or {}
+        changes = []
+        for motor, pos in targets:
+            old = float(info[motor].get("offset", 0.0) or 0.0)
+            changes.append((motor, pos, old, round(old - pos, 3)))
+        lines = "\n".join(f"{m}: {p:g} becomes 0   (offset {old:g} → {new:g})"
+                          for m, p, old, new in changes)
+        reply = QMessageBox.question(
+            self, "Set cursor to 0",
+            f"Set the clicked point to zero?\n\n{lines}\n\n"
+            f"The motors do not move. Saved positions and the software limits of "
+            f"these motors will refer to the new zero.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        if self._cursor_action_blocked("Set cursor to 0"):
+            c.error_occurred.emit("Set cursor to 0: a scan started meanwhile; "
+                                  "nothing was changed.")
+            return
+        for motor, _, _, new in changes:
+            c.handle_motor_config_change(motor, "offset", new)
+        # The picture and the scan centres are in the old coordinates: shift them too.
+        self.image_area.shift_origin(changes[0][1], changes[1][1])
+        shift = {m: p for m, p, _, _ in changes}
+        for ax in getattr(self, "_motor_axis_widgets", None) or []:
+            motor = ax["combo"].currentText()
+            if motor in shift:
+                try:
+                    ax["center"].setText(f"{float(ax['center'].text()) - shift[motor]:.3f}")
+                except ValueError:
+                    pass
+        self._clear_cursor()
 
     def _on_focus_to_cursor(self):
         """Calibrate focus from the ZonePlateZ position the user clicked on a
@@ -2382,6 +2525,7 @@ class MainWindowDashboard(QMainWindow):
 
     def _on_script_run_state(self, running):
         self._script_running = bool(running)
+        self._update_cursor_actions()
         index = self._tab_index.get("scripts")
         b = self.nav_grp.button(index) if index is not None else None
         if b is not None:
@@ -2490,11 +2634,17 @@ class MainWindowDashboard(QMainWindow):
             # Line Spectrum: position-along-line × energy; double-motor scan:
             # its own motor coordinates).  The first frame fits the view to it.
             self.image_area.clear_line()
-            self.image_area.set_focus_display(True)
+            self.image_area.set_focus_display(
+                True, lock_aspect=self._motor_axes_share_unit())
             self._focus_view_fitted = False
+        sm = c.get_scan_model()
+        self._set_shown_scan(self.scan_type.currentText(), sm.get('x_motor'),
+                             sm.get('y_motor'))
         if not c.start_scan():
+            self._shown_scan = None
             self._show_scan_error("The scan could not be started — check the "
                                   "scan definition.")
+        self._update_cursor_actions()
         # start_scan / cancel_scan emit scan_state_changed → _set_scanning keeps
         # the Begin/Cancel button in sync with the controller's real state.
 
@@ -2520,7 +2670,10 @@ class MainWindowDashboard(QMainWindow):
         sm.set('loop_scan', False)
         sm.set('loop_points', 1)
         self.image_area.clear_region_frames()
+        self._set_shown_scan(self.scan_type.currentText(), sm.get('x_motor'),
+                             sm.get('y_motor'))
         if not c.start_scan(preview=True):
+            self._shown_scan = None
             self._show_scan_error("The preview could not be started — check the "
                                   "scan definition.")
 
@@ -3031,6 +3184,8 @@ class MainWindowDashboard(QMainWindow):
             self._write_spatial_fields(r)
         # Force a fresh auto-level: set_primary_frame only levels the first frame,
         # but a loaded file replaces whatever was shown and needs its own contrast.
+        self._shown_scan = None
+        self._clear_cursor()
         self.image_area._primary_seeded = False
         self.image_area.set_primary_frame(frame)
         self._image_seeded = True
@@ -4276,6 +4431,7 @@ class MainWindowDashboard(QMainWindow):
         # Enabled state: always active as Cancel while scanning; when idle it is
         # gated by mode + proposal (User mode needs a proposal selected).
         self._update_begin_enabled()
+        self._update_cursor_actions()
         # A finished scan releases its final energy into the ROI spectrum (during
         # the scan the last energy is the in-progress one and so is held back).
         if was_scanning and not self._scanning:
@@ -4303,6 +4459,9 @@ class MainWindowDashboard(QMainWindow):
         image-like scans (a spatial grid over energy regions): the line-scan (Focus /
         Line Spectrum) and motor-scan views carry their own field layouts and are
         left alone."""
+        last = ((getattr(self.controller.client, "main_config", None) or {})
+                .get("lastScan") or {}).get(scan_type) or {}
+        self._set_shown_scan(scan_type, last.get("x_motor"), last.get("y_motor"))
         self._set_scanning(True)
         if not (self._scan_is_focus(scan_type)
                 or self._scan_is_line_spectrum(scan_type)
@@ -4592,6 +4751,15 @@ class MainWindowDashboard(QMainWindow):
         energy_motor = (self._scan_cfg(text) or {}).get('energy_motor', 'Energy')
         return widgets[0]['combo'].currentText() == energy_motor
 
+    def _motor_axes_share_unit(self):
+        """True for a two-motor scan whose motors have the same unit, so its image has
+        real proportions to keep (unlike, say, energy against a slit)."""
+        if not getattr(self, "_motor_scan_mode", False) or self._motor_axes != 2:
+            return False
+        units = [self._motor_info.get(ax["combo"].currentText(), {}).get("unit")
+                 for ax in self._motor_axis_widgets[:2]]
+        return bool(units[0]) and units[0] == units[1]
+
     def _motor_axis_count(self, text):
         """1 for a single-motor scan, 2 for a double-motor scan."""
         sc = self._scan_cfg(text)
@@ -4771,10 +4939,12 @@ class MainWindowDashboard(QMainWindow):
                 if self._pre_focus_snapshot is not None:
                     self.image_area.restore(self._pre_focus_snapshot)
                     self._image_seeded = True
+                self._shown_scan = self._pre_focus_shown_scan
             # Entering a take-over mode: snapshot the sample image + region model
             # so leaving can restore it exactly.  Skip when already in one.
             if not was_takeover and hasattr(self, "image_area"):
                 self._pre_focus_snapshot = self.image_area.snapshot()
+                self._pre_focus_shown_scan = self._shown_scan
                 self._pre_focus_regions = (
                     [dict(r) for r in self._scan_regions],
                     self._active_region,
@@ -4850,6 +5020,9 @@ class MainWindowDashboard(QMainWindow):
             if had_takeover and self._pre_focus_snapshot is not None:
                 self.image_area.restore(self._pre_focus_snapshot)
                 self._image_seeded = True
+            if had_takeover:
+                self._shown_scan = self._pre_focus_shown_scan
+                self._clear_cursor()
         # Undo any line-drag edits to the region model.
         if self._pre_focus_regions is not None:
             regs, active, spec = self._pre_focus_regions

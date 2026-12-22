@@ -11,7 +11,9 @@
     "mode": "continuousLine",
     "trigger_mode": "line",
     "display": true,
-    "tiled": true
+    "tiled": true,
+    "move_to_cursor": true,
+    "set_cursor_to_zero": false
   },
   "Focus": {
     "index": 1,
@@ -59,7 +61,9 @@
     "driver": "double_motor_scan",
     "daq_list": "default",
     "mode": "point",
-    "display": true
+    "display": true,
+    "move_to_cursor": true,
+    "set_cursor_to_zero": false
   },
   "OSA Image": {
     "index": 5,
@@ -70,7 +74,9 @@
     "driver": "double_motor_scan",
     "daq_list": "default",
     "mode": "continuousLine",
-    "display": true
+    "display": true,
+    "move_to_cursor": true,
+    "set_cursor_to_zero": true
   }, 
   "OSA Focus": {
     "index": 6,
