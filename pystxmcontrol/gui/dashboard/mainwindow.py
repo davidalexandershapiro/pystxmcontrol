@@ -944,6 +944,14 @@ class MainWindowDashboard(QMainWindow):
         self._del_region_btn.clicked.connect(self._remove_spatial_region)
         btns.addWidget(self._del_region_btn)
         btns.addStretch(1)
+        self._roi_to_view_btn = QPushButton("ROI to view")
+        self._roi_to_view_btn.setProperty("role", "small")
+        self._roi_to_view_btn.setToolTip(
+            "Move the active region into the current field of view, as a centred "
+            "square 80% of the view's shorter side. Points are kept, so Step "
+            "changes.")
+        self._roi_to_view_btn.clicked.connect(self._snap_roi_to_view)
+        btns.addWidget(self._roi_to_view_btn)
         v.addLayout(btns)
         v.addStretch(1)
         return page
@@ -1438,6 +1446,8 @@ class MainWindowDashboard(QMainWindow):
         tl.addWidget(fn)
         self._image_subline_lbl = dw.label("—",
                                               font=sans_font(10), color=C["text_dim"])
+        # Clip this line in a narrow window rather than widen the whole dashboard.
+        self._image_subline_lbl.setMinimumWidth(1)
         tl.addWidget(self._image_subline_lbl)
         tl.addStretch(1)
         cmap_well, self.cmap_btns = dw.segmented(["gray", "viridis", "inferno"], 0)
@@ -1445,6 +1455,12 @@ class MainWindowDashboard(QMainWindow):
             b.clicked.connect(lambda _=False, n=("gray", "viridis", "inferno")[i]:
                               self._set_cmap(n))
         tl.addWidget(cmap_well)
+        self._view_to_roi_btn = QPushButton("Zoom to ROI")
+        self._view_to_roi_btn.setProperty("role", "small")
+        self._view_to_roi_btn.setToolTip(
+            "Centre and zoom the image on the active scan region.")
+        self._view_to_roi_btn.clicked.connect(self._snap_view_to_roi)
+        tl.addWidget(self._view_to_roi_btn)
         load_btn = QPushButton("Load scan"); load_btn.setProperty("role", "small")
         load_btn.clicked.connect(self._on_load_scan)
         tl.addWidget(load_btn)
@@ -1465,6 +1481,7 @@ class MainWindowDashboard(QMainWindow):
         self.image_area.line_moving.connect(self._on_line_moving)
         self.image_area.line_moved.connect(self._on_line_moved)
         self.image_area.cursor_changed.connect(self._on_cursor)
+        self.image_area.display_mode_changed.connect(self._update_snap_buttons)
         bl.addWidget(self.image_area, 1)
         # Region model was built in _spatial_page (col1, earlier); paint it now
         # that the image exists.
@@ -3578,6 +3595,7 @@ class MainWindowDashboard(QMainWindow):
             self._del_region_btn.setEnabled(
                 not self._takes_over_image()
                 and len(self._scan_regions) > 1)
+        self._update_snap_buttons()
         if self._is_line_scan():
             self.image_area.sync_regions([])
             self._refresh_focus_line()
@@ -3597,6 +3615,62 @@ class MainWindowDashboard(QMainWindow):
         if fit:
             self._fit_fov()
         self.image_area.sync_regions(self._spatial_region_list() if show else [])
+
+    # ── snapping the view and the ROI to each other ──────────────────────
+    SNAP_FILL = 0.8     # fraction of the view the ROI spans after either snap
+
+    def _can_snap(self):
+        """True when a region (or scan line) and the view share sample µm: not in
+        a motor / OSA focus scan, nor while a streak or 1-D plot is displayed."""
+        return (self.image_area.shows_sample()
+                and (self._is_line_scan() or not self._takes_over_image()))
+
+    def _update_snap_buttons(self):
+        on = self._can_snap()
+        self._view_to_roi_btn.setEnabled(on)
+        self._roi_to_view_btn.setEnabled(on)
+
+    def _snap_view_to_roi(self):
+        """Centre and zoom the view on the active region (or the scan line), so a
+        small box far from the current view can be found."""
+        if not self._can_snap():
+            return
+        if self._is_line_scan():
+            xc, yc = self._line_center()
+            w = h = self._ensure_focus_region()['length']
+        else:
+            reg = self._active_region_dict()
+            if reg is None:
+                return
+            xc, yc = reg['xCenter'], reg['yCenter']
+            w, h = reg['xRange'], reg['yRange']
+            # Zooming to a hidden box would show nothing to find.
+            self._scan_checks['show ROI'].setChecked(True)
+        # The floor keeps a zero-size region from collapsing the view.
+        self.image_area.set_view(xc, yc, max(abs(w), 1e-3) / self.SNAP_FILL,
+                                 max(abs(h), 1e-3) / self.SNAP_FILL)
+
+    def _snap_roi_to_view(self):
+        """Bring the active region into the current view: a centred square, sized
+        from the view's shorter side so it fits a rectangular view.  A scan line
+        is centred and given that length, keeping its angle.  The view itself
+        stays put, so this does not refit the FOV as a typed edit does."""
+        if not self._can_snap():
+            return
+        xc, yc, w, h = self.image_area.visible_view()
+        side = min(w, h) * self.SNAP_FILL
+        if side <= 0:
+            return
+        if self._is_line_scan():
+            self._on_line_moving(xc, yc, side, self._ensure_focus_region()['angle'])
+        else:
+            if self._active_region_dict() is None:
+                return
+            self._scan_checks['show ROI'].setChecked(True)
+            self._on_roi_moving(str(self._active_region), xc, yc, side, side)
+        self._refresh_spatial_image()
+        self._refresh_image_meta()
+        self._refresh_scan_stats()
 
     # ── image ROI → model (graphical editing) ────────────────────────────
     def _key_to_target(self, key):

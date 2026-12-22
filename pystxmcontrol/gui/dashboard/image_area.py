@@ -92,6 +92,7 @@ class ImageArea(QWidget):
     # Focus / line-spectrum scan line: (xCenter, yCenter, length, angle°) in µm.
     line_moving = Signal(float, float, float, float)
     line_moved = Signal(float, float, float, float)
+    display_mode_changed = Signal()     # entered/left the streak or 1-D plot display
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -276,6 +277,11 @@ class ImageArea(QWidget):
         self.vb.setRange(
             QRectF(xc - width / 2.0, yc - height / 2.0, width, height),
             padding=0)
+
+    def visible_view(self):
+        """The field-of-view on screen now as ``(xc, yc, width, height)`` µm."""
+        (x0, x1), (y0, y1) = self.vb.viewRange()
+        return ((x0 + x1) / 2.0, (y0 + y1) / 2.0, abs(x1 - x0), abs(y1 - y0))
 
     # ── live scan data (per-region mosaic) ───────────────────────────────
     def set_primary_frame(self, data):
@@ -553,6 +559,12 @@ class ImageArea(QWidget):
         # The scale bar assumes an isotropic µm axis; meaningless on a Z streak.
         self.meta_bar.setVisible(not on)
         self.clear_crosshair()
+        self.display_mode_changed.emit()
+
+    def shows_sample(self):
+        """True while the view is in sample µm — not a Z/energy streak or a 1-D
+        plot, whose axes have nothing to do with where a scan region sits."""
+        return not (self._focus_display or self._plot_mode)
 
     # ── 1-D plot mode (single-motor scans) ───────────────────────────────
     def _ensure_plot_item(self):
@@ -586,6 +598,7 @@ class ImageArea(QWidget):
             self.glw.removeItem(self.plot_item)
             self.glw.addItem(self.vb, 0, 0)
             self.meta_bar.setVisible(True)
+        self.display_mode_changed.emit()
 
     def set_curve(self, x, y, x_label="", y_label="signal"):
         """Draw a 1-D trace (single-motor scan).  Enters plot mode if needed."""
