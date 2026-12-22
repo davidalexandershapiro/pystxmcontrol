@@ -374,6 +374,12 @@ class ClientInstrument:
             raise TrackingError(f"{path} holds no image data")
         return np.asarray(image)
 
+    def last_scans(self) -> list[dict]:
+        """The last scan of each type the server ran, Image first (its scan dicts)."""
+        self.client.get_config()
+        last = (getattr(self.client, "main_config", None) or {}).get("lastScan") or {}
+        return [last[k] for k in sorted(last, key=lambda k: k != "Image")]
+
     def energy(self) -> float:
         return self.position("Energy")
 

@@ -235,8 +235,22 @@ within 0.05 eV), before the first ZonePlateZ move. This is why multi-energy
 
 ### 1. Anchors
 
-Measure each anchor by hand at the start. The task-agent tools planned for this step
-don't exist yet.
+`scripts/measure_orbit_anchors.py` measures them automatically (`AnchorSession` in
+`controller/orbit_anchor.py`). The orbit is refitted after every anchor, and GY with it:
+the other samples' GY is only the starting value, which the sample's own anchors correct
+as they reach higher tilt (`refine_GY`). A GY passed explicitly is held fixed.
+
+- **Image shapes.** `search_range`, `search_points`, `fine_range` and `fine_points` take
+  an `(x, y)` pair, or one number for a square. A tall, narrow search image suits the
+  orbit, which moves the sample in Y.
+- **Sample not in view.** More search images are taken above and below the prediction,
+  20 % overlapping, up to `max_search_images` (7). If that fails, `session.reach(angle)`
+  measures up to `max_extra` (2) anchors partway there, which refits the orbit, and tries
+  again.
+- **Your own estimate.** `session.measure(angle, start={"coarse_y": …})` searches from
+  there instead of from the prediction.
+
+To measure anchors by hand instead:
 
 1. At about 0°, find the sample in a large STXM image, centre it with the fine Y piezo
    at 0 (`SampleY = CoarseY`), **focus**, and note CoarseR, CoarseY, SampleX and

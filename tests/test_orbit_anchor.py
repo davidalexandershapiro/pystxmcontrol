@@ -5,10 +5,14 @@ import pytest
 
 from pystxmcontrol.controller.orbit_anchor import (FOCUS_EDGE, FOCUS_FOUND, FOCUS_NONE,
                                                    AnchorConfig, AnchorError, AnchorSession,
+                                                   SampleNotFound,
                                                    best_focus, focus_positions,
-                                                   focus_sharpness, measure_anchor)
+                                                   focus_sharpness, image_shape,
+                                                   mask_shift,
+                                                   measure_anchor, parked_scan_centre)
 from pystxmcontrol.controller.orbit_database import OrbitDatabase
 from pystxmcontrol.controller.scan_conversion import build_scan_region
+from pystxmcontrol.utils.rotation import orbit
 from pystxmcontrol.utils.tomo_sample import TomoSample
 
 A0, A1, BASE = 1986.38, 13.28, -19501.4
@@ -29,7 +33,7 @@ class SimInstrument:
         self.rng = np.random.default_rng(seed)
         self.pos = {"CoarseR": 0.0, "CoarseY": 0.0, "SampleX": 0.0,
                     "ZonePlateZ": self.zp_calibration(700.0), "Energy": 700.0}
-        self.data, self.scans = {}, []
+        self.data, self.scans, self.last = {}, [], []
         sample.set_focus_reference(A0, A1, BASE)
 
     def move(self, motor, pos):
@@ -51,6 +55,9 @@ class SimInstrument:
 
     def cancel(self):
         pass
+
+    def last_scans(self):
+        return self.last
 
     def _counts(self, x, fine_y, zp, dwell):
         od = self.sample.optical_depth(*self.sample.beam(x, fine_y), self.pos["CoarseR"],
@@ -182,13 +189,86 @@ def test_focus_outside_the_first_range_is_searched_for(sample, z_error):
     assert res.zone_plate_z == pytest.approx(z, abs=1.0)
 
 
+@pytest.mark.parametrize("seed", [0, 7])
+def test_a_blurred_start_is_centred_roughly_then_exactly(sample, seed):
+    # 64 µm out of focus, noise keeps the first centring from settling within 0.2 µm.
+    inst = SimInstrument(sample, seed=seed)
+    y, x, z = _truth(sample, 20.0)
+    cfg = AnchorConfig(energy=E, search_range=(12.0, 20.0), focus_range=100.0, focus_steps=51)
+    res = measure_anchor(inst, cfg, angle=20.0, log_fn=quiet,
+                         start={"coarse_y": 0.0, "sample_x": 0.0, "zone_plate_z": z + 64.0})
+    assert res.coarse_y == pytest.approx(y, abs=0.3)
+    assert res.zone_plate_z == pytest.approx(z, abs=1.0)
+
+
 def test_missing_sample_raises(sample):
     inst = SimInstrument(sample)
     y, x, z = _truth(sample, 0.0)
-    with pytest.raises(AnchorError, match="sample not found"):
-        measure_anchor(inst, AnchorConfig(energy=E, search_range=8.0), angle=0.0,
+    with pytest.raises(SampleNotFound, match="not found in 3 search image"):
+        measure_anchor(inst, AnchorConfig(energy=E, search_range=8.0, max_search_images=3),
+                       angle=0.0,
                        start={"coarse_y": y + 40.0, "sample_x": x, "zone_plate_z": z},
                        log_fn=quiet)
+    assert len(inst.scans) == 3                          # the limit holds...
+    assert inst.position("CoarseY") == pytest.approx(y + 40.0)      # ...and CoarseY is back
+
+
+# ----------------------------------------------------------------------
+# image shapes and the search
+# ----------------------------------------------------------------------
+
+def test_noise_specks_do_not_move_the_centre():
+    od = 0.01 * np.random.default_rng(0).standard_normal((80, 80))
+    od[60:76, 40:60] += 1.0                              # the sample, near the top edge
+    od[2:5, 2:5] += 1.0                                  # a speck
+    dy, dx = mask_shift(od, xstep=0.25, ystep=0.5, cfg=AnchorConfig(energy=E))
+    assert dy == pytest.approx((67.5 - 39.5) * 0.5)
+    assert dx == pytest.approx((49.5 - 39.5) * 0.25)
+
+
+def test_image_shape_takes_numbers_and_pairs():
+    assert image_shape(30.0, 120) == ((30.0, 30.0), (120, 120))
+    assert image_shape((10.0, 40.0), (50, 100)) == ((10.0, 40.0), (50, 100))
+    assert image_shape((10.0, 40.0), 160) == ((10.0, 40.0), (40, 160))   # square pixels
+    with pytest.raises(ValueError):
+        AnchorConfig(energy=E, search_range=(10.0, 20.0, 30.0))
+    with pytest.raises(ValueError):
+        AnchorConfig(energy=E, fine_range=(0.0, 12.0))
+
+
+def test_an_uncertain_prediction_only_makes_the_search_image_taller():
+    cfg = AnchorConfig(energy=E, search_range=(10.0, 40.0), search_points=(40, 160))
+    assert cfg.search_shape(60.0) == ((10.0, 60.0), (40, 240))
+    assert cfg.search_shape(20.0) == ((10.0, 40.0), (40, 160))
+
+
+@pytest.mark.parametrize("y_error", [55.0, -80.0])
+def test_a_sample_outside_the_field_is_searched_for(sample, y_error):
+    inst = SimInstrument(sample)
+    y, x, z = _truth(sample, 60.0)
+    cfg = AnchorConfig(energy=E, search_range=(12.0, 30.0), search_points=(48, 120))
+    res = measure_anchor(inst, cfg, angle=60.0, log_fn=quiet,
+                         start={"coarse_y": y + y_error, "sample_x": x + 1.5,
+                                "zone_plate_z": z})
+    assert res.coarse_y == pytest.approx(y, abs=0.3)
+    assert res.sample_x == pytest.approx(x, abs=0.3)
+    first = inst.scans[0]
+    assert (first["x_range"], first["y_range"]) == (12.0, 30.0)
+    assert (first["x_points"], first["y_points"]) == (48, 120)
+
+
+def test_centring_from_a_tall_image_allows_for_the_tilt(sample):
+    # At 70° a CoarseY µm moves the image under half a µm: taking it as 1 would leave a
+    # sample 17 µm up outside the 12 µm centring image.
+    inst = SimInstrument(sample)
+    y, x, z = _truth(sample, 70.0)
+    gain = sample.cfg["coarse_y_gain"] * np.cos(sample.phi(70.0))
+    res = measure_anchor(inst, AnchorConfig(energy=E, search_range=(12.0, 40.0)),
+                         angle=70.0, log_fn=quiet,
+                         start={"coarse_y": y - 17.0 / gain, "sample_x": x,
+                                "zone_plate_z": z})
+    assert res.coarse_y == pytest.approx(y, abs=0.3)
+    assert sum(s["y_range"] == 40.0 for s in inst.scans) == 1
 
 
 # ----------------------------------------------------------------------
@@ -239,3 +319,119 @@ def test_session_without_create_refuses_an_unknown_label(sample, tmp_path):
         AnchorSession(None, "missing", energy=E, log_fn=quiet, create=False,
                       instrument=SimInstrument(sample), db=KeywordOnlyDB(db))
     assert db.list_samples() == []
+
+
+# ----------------------------------------------------------------------
+# keeping the sample in view to high tilt
+# ----------------------------------------------------------------------
+
+def _seed_anchors(db, sid, sample, angles, y_scale=1.0):
+    """Anchors on the true orbit (CoarseY stretched by *y_scale*, for a wrong GY)."""
+    for a in angles:
+        y, x, z = _truth(sample, a)
+        db.add_point(sid, a, y * y_scale, x, z, energy=E, zp_calibration=A0 - A1 * E)
+
+
+def _session(sample, db, **kwargs):
+    inst = SimInstrument(sample)
+    inst.move("Energy", E)
+    return AnchorSession(None, "sim", energy=E, log_fn=quiet, instrument=inst,
+                         db=KeywordOnlyDB(db), **kwargs)
+
+
+def test_a_wrong_history_GY_is_corrected_by_the_samples_own_anchors(sample, tmp_path):
+    db = OrbitDatabase(db_path=str(tmp_path / "orbits.db"))
+    _seed_anchors(db, db.create_sample("other"), sample, range(-40, 41, 10), y_scale=1.2)
+    s = _session(sample, db)
+    assert s.GY() > 1.1                                  # no anchors yet: the history's
+    _seed_anchors(db, s.sample_id, sample, range(-40, 41, 10))
+    assert s.GY() == pytest.approx(sample.truth_fit()[0], abs=0.03)
+    for angle in (-60.0, 60.0):
+        assert s.predict(angle)["coarse_y"] == pytest.approx(_truth(sample, angle)[0], abs=2.0)
+    s._GY = 1.1                                          # one given explicitly is kept
+    assert s.GY() == 1.1
+
+
+def test_history_without_enough_tilt_does_not_set_GY(sample, tmp_path):
+    db = OrbitDatabase(db_path=str(tmp_path / "orbits.db"))
+    _seed_anchors(db, db.create_sample("short"), sample, (-10, 0, 10), y_scale=1.3)
+    assert _session(sample, db).GY() == orbit.DEFAULT_GY
+
+
+def test_measure_from_a_given_start(sample, tmp_path):
+    db = OrbitDatabase(db_path=str(tmp_path / "orbits.db"))
+    s = _session(sample, db)
+    _seed_anchors(db, s.sample_id, sample, (-10, 0, 10))
+    y, _, _ = _truth(sample, 30.0)
+    res = s.measure(30.0, start={"coarse_y": y + 1.0})
+    assert res.start["coarse_y"] == y + 1.0
+    assert res.start["sample_x"] == pytest.approx(s.predict(30.0)["sample_x"], abs=0.5)
+    with pytest.raises(ValueError, match="unknown start"):
+        s.measure(30.0, start={"CoarseY": 1.0})
+
+
+def test_reach_takes_an_anchor_partway_when_the_sample_is_not_found(sample, tmp_path):
+    db = OrbitDatabase(db_path=str(tmp_path / "orbits.db"))
+    s = _session(sample, db, search_range=(12.0, 20.0), max_search_images=1,
+                 focus_range=100.0, focus_steps=51, max_focus_search=200.0)
+    y, x, z = _truth(sample, 0.0)
+    for motor, pos in (("CoarseY", y), ("SampleX", x), ("ZonePlateZ", z)):
+        s.inst.move(motor, pos)
+    _seed_anchors(db, s.sample_id, sample, (0,))
+    # One anchor at 0° puts 40° 45 µm away; partway anchors lead there.
+    with pytest.raises(SampleNotFound):
+        s.reach(40.0, max_extra=0)
+    found = s.reach(40.0, max_extra=2)
+    assert len(found) > 1 and found[-1].angle == 40.0
+    assert found[-1].coarse_y == pytest.approx(_truth(sample, 40.0)[0], abs=0.3)
+
+
+# ----------------------------------------------------------------------
+# where the first anchor starts
+# ----------------------------------------------------------------------
+
+def _after_scan(inst, xc, yc, xr, nx):
+    """Leave *inst* as a scan does: SampleX 0.4 µm before the start of the last line."""
+    region = build_scan_region(xc, xr, nx, yc, 40.0, 160)
+    inst.last = [{"x_motor": "SampleX", "y_motor": "SampleY",
+                  "scan_regions": {"Region1": region}}]
+    inst.move("SampleX", region["xStart"] - 0.4)
+
+
+def test_the_first_anchor_starts_at_the_last_scans_centre_not_where_it_parked(sample):
+    inst = SimInstrument(sample)
+    y, x, z = _truth(sample, 0.0)
+    inst.move("Energy", E)
+    inst.move("ZonePlateZ", z)
+    _after_scan(inst, 0.0, 0.5, 10.0, 40)
+    assert inst.position("SampleX") == pytest.approx(-5.275)
+    cfg = AnchorConfig(energy=E, search_range=(10.0, 40.0), search_points=(40, 160))
+    measure_anchor(inst, cfg, angle=0.0, log_fn=quiet)
+    assert (inst.scans[0]["x_center"], inst.scans[0]["y_center"]) == (0.0, 0.5)
+
+
+def test_motors_moved_since_the_last_scan_are_used(sample):
+    inst = SimInstrument(sample)
+    _after_scan(inst, 20.0, 0.0, 10.0, 40)
+    assert parked_scan_centre(inst, AnchorConfig(energy=E)) == (20.0, 0.0)
+    inst.move("SampleX", 0.0)
+    assert parked_scan_centre(inst, AnchorConfig(energy=E)) is None
+
+
+def test_automatic_angles_alternate_sides(sample, tmp_path):
+    db = OrbitDatabase(db_path=str(tmp_path / "orbits.db"))
+    s = _session(sample, db)
+    taken = []
+    while (angle := s.suggest_next(step=10.0, limit=80.0)) is not None:
+        taken.append(angle)
+        _seed_anchors(db, s.sample_id, sample, (angle + 0.004 * (-1) ** len(taken),))
+        reach = [max(0.0, max(taken)), max(0.0, -min(taken))]
+        assert abs(reach[0] - reach[1]) < 10.1       # never more than a step apart
+    assert min(taken) < -69.0 and max(taken) > 69.0
+
+
+def test_automatic_angles_catch_up_a_side_left_behind(sample, tmp_path):
+    db = OrbitDatabase(db_path=str(tmp_path / "orbits.db"))
+    s = _session(sample, db)
+    _seed_anchors(db, s.sample_id, sample, (-40, -30, -20, -10, 0, 10))
+    assert s.suggest_next(step=10.0) == 20.0

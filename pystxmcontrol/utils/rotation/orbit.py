@@ -35,6 +35,13 @@ SMALL_TERMS_MIN_SPAN_DEG = 40.0
 # prediction uncertainty: leaving them out biases predictions away from the anchors.
 SMALL_TERMS_PRIOR_UM = 5.0
 
+# How far GY may be from its starting value (1 sigma), and how far anchors scatter about
+# the model (centring and focus errors, stage runout), when a sample's own anchors
+# refine GY (:func:`refine_GY`).
+GY_PRIOR_SIGMA = 0.1
+ANCHOR_SIGMA_Y_UM = 0.5
+ANCHOR_SIGMA_Z_UM = 1.5
+
 
 def basis(angle_deg, scale: float = DEFAULT_SCALE):
     """``(sec(phi), tan(phi))`` with phi = scale * angle, angle in encoder degrees."""
@@ -210,6 +217,35 @@ def auto_small_terms(angles) -> bool:
     angles = np.asarray(angles, float)
     return (angles.size >= SMALL_TERMS_MIN_ANCHORS
             and float(np.ptp(angles)) >= SMALL_TERMS_MIN_SPAN_DEG)
+
+
+def refine_GY(angles, Y, Z, GY0: float = DEFAULT_GY, prior_sigma: float = GY_PRIOR_SIGMA,
+              scale: float = DEFAULT_SCALE):
+    """``(GY, sigma)`` from one sample's own anchors, starting from *GY0* ± *prior_sigma*.
+
+    CoarseY's secant gives GY*P and ZonePlateZ's tangent gives P, so once the anchors
+    reach enough tilt they fix GY themselves.  Until then the prior holds it: near zero
+    tilt the answer is GY0 and the sigma is *prior_sigma*.  DY/DZ are fitted with their
+    own prior, so no minimum number of anchors is needed.
+    """
+    angles, Y, Z = (np.asarray(v, float) for v in (angles, Y, Z))
+    if angles.size < 2:
+        return float(GY0), float(prior_sigma)
+    sec, tan = basis(angles, scale)
+
+    def resid(p):
+        AY, AZ, P, GY, DY, DZ = p
+        return np.concatenate([
+            (Y - (AY + GY * P * sec + DY * tan)) / ANCHOR_SIGMA_Y_UM,
+            (Z - (AZ - P * tan + DZ * sec)) / ANCHOR_SIGMA_Z_UM,
+            [(GY - GY0) / prior_sigma, DY / SMALL_TERMS_PRIOR_UM,
+             DZ / SMALL_TERMS_PRIOR_UM]])
+
+    P0 = -np.polyfit(tan, Z, 1)[0] if np.ptp(tan) > 0 else 0.0
+    sol = least_squares(resid, [Y.mean() - GY0 * P0, Z.mean(), P0, GY0, 0.0, 0.0],
+                        x_scale=[100.0, 100.0, 100.0, 0.1, 5.0, 5.0])
+    cov = np.linalg.pinv(sol.jac.T @ sol.jac)
+    return float(sol.x[3]), float(np.sqrt(cov[3, 3]))
 
 
 def fit_from_anchors(angles, Y, X, Z, GY: float, use_small_terms: bool | None = None,
