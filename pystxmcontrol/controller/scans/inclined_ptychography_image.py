@@ -219,6 +219,13 @@ async def inclined_ptychography_image(scan, dataHandler, controller, queue):
         loopMotorPos = getLoopMotorPositions(scan)
     print('Done with get loop motor positions')
 
+    # Defocus once, before currentZonePlateZ is read, so the defocus is folded
+    # into refocus_offset and survives the per-energy absolute ZonePlateZ moves.
+    if scan["defocus"]:
+        step = energies[0] / 700. * 15.
+        print("Defocusing zone plate by %.4f microns" % step)
+        controller.motors["ZonePlateZ"]["motor"].moveBy(step=step)
+
     currentZonePlateZ = controller.motors['ZonePlateZ']['motor'].getPos()
 
     for energy in energies:
@@ -259,38 +266,35 @@ async def inclined_ptychography_image(scan, dataHandler, controller, queue):
                                               controller.motors['ZonePlateZ']['motor'].calibratedPosition +
                                               scanInfo['refocus_offset'])
 
-            if scan["defocus"]:
-                step = energies[0] / 700. * 15.
-                print("Defocusing zone plate by %.4f microns" % step)
-                controller.motors["ZonePlateZ"]["motor"].moveBy(step=step)
-            scanMeta = {"header": dataHandler.currentScanID}
+            scan_metadata = {"header": dataHandler.currentScanID}
             for key in controller.main_config.keys():
-                scanMeta[key] = controller.main_config[key]
-            scanMeta["repetition"] = 1
-            scanMeta["defocus"] = scan["defocus"]
-            scanMeta["isDoubleExp"] = int(scan["doubleExposure"])
-            scanMeta["pos_x"] = scan["scan_regions"][scanRegion]["xCenter"]
-            scanMeta["pos_y"] = scan["scan_regions"][scanRegion]["yCenter"]
-            scanMeta["step_size_x"] = scan["scan_regions"][scanRegion]["xStep"]
-            scanMeta["step_size_y"] = scan["scan_regions"][scanRegion]["yStep"]
-            scanMeta["num_pixels_x"] = scan["scan_regions"][scanRegion]["xPoints"]
-            scanMeta["num_pixels_y"] = scan["scan_regions"][scanRegion]["yPoints"]
-            scanMeta["background_pixels_x"] = 5
-            scanMeta["background_pixels_y"] = 5
-            scanMeta["dwell1"] = dwell1
-            scanMeta["dwell2"] = dwell2
-            scanMeta["energy"] = energy
-            scanMeta["energyIndex"] = energyIndex  # ABE - I added this and the following line
-            scanMeta["scanRegion"] = j
-            scanMeta["dark_num_x"] = 0 #assumes external software triggered for acquisition and bg subtraction
-            scanMeta["dark_num_y"] = 0
-            scanMeta["exp_num_x"] = scanMeta["num_pixels_x"]
-            scanMeta["exp_num_y"] = scanMeta["num_pixels_y"]
-            scanMeta["exp_step_x"] = scanMeta["step_size_x"]
-            scanMeta["exp_step_y"] = scanMeta["step_size_y"]
-            scanMeta["double_exposure"] = bool(scanMeta["isDoubleExp"])
-            scanMeta["exp_num_total"] = scanMeta["exp_num_x"] * scanMeta["exp_num_y"] * (
-                        2 - int(not (scanMeta["double_exposure"])))
+                scan_metadata[key] = controller.main_config[key]
+            scan_metadata["repetition"] = 1
+            scan_metadata["defocus"] = scan["defocus"]
+            scan_metadata["defocus_um"] = step if scan["defocus"] else 0.0
+            scan_metadata["isDoubleExp"] = int(scan["doubleExposure"])
+            scan_metadata["pos_x"] = scan["scan_regions"][scanRegion]["xCenter"]
+            scan_metadata["pos_y"] = scan["scan_regions"][scanRegion]["yCenter"]
+            scan_metadata["step_size_x"] = scan["scan_regions"][scanRegion]["xStep"]
+            scan_metadata["step_size_y"] = scan["scan_regions"][scanRegion]["yStep"]
+            scan_metadata["num_pixels_x"] = scan["scan_regions"][scanRegion]["xPoints"]
+            scan_metadata["num_pixels_y"] = scan["scan_regions"][scanRegion]["yPoints"]
+            scan_metadata["background_pixels_x"] = 5
+            scan_metadata["background_pixels_y"] = 5
+            scan_metadata["dwell1"] = dwell1
+            scan_metadata["dwell2"] = dwell2
+            scan_metadata["energy"] = energy
+            scan_metadata["energyIndex"] = energyIndex  # ABE - I added this and the following line
+            scan_metadata["scanRegion"] = j
+            scan_metadata["dark_num_x"] = 0 #assumes external software triggered for acquisition and bg subtraction
+            scan_metadata["dark_num_y"] = 0
+            scan_metadata["exp_num_x"] = scan_metadata["num_pixels_x"]
+            scan_metadata["exp_num_y"] = scan_metadata["num_pixels_y"]
+            scan_metadata["exp_step_x"] = scan_metadata["step_size_x"]
+            scan_metadata["exp_step_y"] = scan_metadata["step_size_y"]
+            scan_metadata["double_exposure"] = bool(scan_metadata["isDoubleExp"])
+            scan_metadata["exp_num_total"] = scan_metadata["exp_num_x"] * scan_metadata["exp_num_y"] * (
+                        2 - int(not (scan_metadata["double_exposure"])))
             xp, yp = np.meshgrid(xPos[j], yPos[j])
             xp, yp = xp.flatten(), yp.flatten()
             xStart,xStop = xp.min(),xp.max()
@@ -305,9 +309,9 @@ async def inclined_ptychography_image(scan, dataHandler, controller, queue):
             controller.motors[scan["y_motor"]]["motor"].move_coarse_to_fine_range(yStart,yStop)
 
             if scan["randomize"]:
-                xp = xp + (np.random.rand(len(xp)) - 0.5) * scanMeta["step_size_x"] / 2.
-                yp = yp + (np.random.rand(len(yp)) - 0.5) * scanMeta["step_size_y"] / 2.
-            scanMeta["translations"] = [pos for pos in zip(yp, xp)]
+                xp = xp + (np.random.rand(len(xp)) - 0.5) * scan_metadata["step_size_x"] / 2.
+                yp = yp + (np.random.rand(len(yp)) - 0.5) * scan_metadata["step_size_y"] / 2.
+            scan_metadata["translations"] = [pos for pos in zip(yp, xp)]
 
             # NOTE Dayne EDIT 2025-02-11-1045: Define the ZonePlateZ values here
             #           2025-02-11-1310: The code is written within the comment block
@@ -343,16 +347,16 @@ async def inclined_ptychography_image(scan, dataHandler, controller, queue):
             print('Ok nothing broke (yet)')
             ## END DAYNE EDIT
 
-            scanMeta["n_repeats"] = scan["n_repeats"]
+            scan_metadata["n_repeats"] = scan["n_repeats"]
             #remove the asyncio.event so it can be serialized in the output file
             scan_copy = {k: v for k, v in scan.items() if k != "synch_event"}
-            scanMeta["scan"] = scan_copy
+            scan_metadata["scan"] = scan_copy
 
             ##add ptychography metadata to main scanInfo for sending to Abe's processes
-            # scanInfo["ptychoMeta"] = scanMeta # ABE - I remove this, and only send it with the start event
+            # scanInfo["ptychoMeta"] = scan_metadata # ABE - I remove this, and only send it with the start event
             # I also moved the start event to here, so that we can have the full scan metadata dictionary to send
-            # dataHandler.zmq_start_event(scan, metadata=scanMeta)
-            dataHandler.zmq_send({'event': 'start', 'data': scan, 'metadata': scanMeta})
+            # dataHandler.zmq_start_event(scan, metadata=scan_metadata)
+            dataHandler.zmq_send({'event': 'start', 'data': scan, 'metadata': scan_metadata})
 
             await asyncio.sleep(0.1)
             scanInfo["scanRegion"] = scanRegion
@@ -399,7 +403,7 @@ async def inclined_ptychography_image(scan, dataHandler, controller, queue):
                 # need to wait here until all the data has gone through the pipe
                 pass
             print("Scan region complete, saving data...")
-            dataHandler.ptychodata.addDict(scanMeta, "metadata")  # stuff needed by the preprocessor
+            dataHandler.ptychodata.addDict(scan_metadata, "metadata")  # stuff needed by the preprocessor
             dataHandler.ptychodata.saveRegion(0)
             dataHandler.ptychodata.close()
             dataHandler.data.end_time = str(datetime.datetime.now())

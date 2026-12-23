@@ -239,6 +239,17 @@ class SpiralPtychographyScan(BaseScan):
             daq_list = scanInfo["daq_list"],
         )
 
+        # Defocus once, before currentZonePlateZ is read, so the defocus is folded
+        # into refocus_offset and survives the per-energy absolute ZonePlateZ moves.
+        if scan.get("defocus", False):
+            step_defocus = (
+                energies[0] / 700.0
+                * controller.main_config["ptychography"]["defocus"]
+            )
+            print(f"[spiral_ptychography_image] "
+                  f"defocusing zone plate by {step_defocus:.4f} µm")
+            controller.motors["ZonePlateZ"]["motor"].moveBy(step=step_defocus)
+
         currentZonePlateZ = controller.motors["ZonePlateZ"]["motor"].getPos()
 
         for energy in energies:
@@ -309,14 +320,6 @@ class SpiralPtychographyScan(BaseScan):
                             + scanInfo["refocus_offset"],
                         )
 
-                if scan.get("defocus", False):
-                    step_defocus = (
-                        energies[0] / 700.0
-                        * controller.main_config["ptychography"]["defocus"]
-                    )
-                    print(f"[spiral_ptychography_image] "
-                          f"defocusing zone plate by {step_defocus:.4f} µm")
-                    controller.motors["ZonePlateZ"]["motor"].moveBy(step=step_defocus)
 
                 # ----------------------------------------------------------
                 # Move coarse motors and compute fine offsets
@@ -386,10 +389,11 @@ class SpiralPtychographyScan(BaseScan):
                 # ----------------------------------------------------------
                 # Build metadata dict (matches derived_ptychography_image)
                 # ----------------------------------------------------------
-                scanMeta = {
+                scan_metadata = {
                     "header":           dataHandler.currentScanID,
                     "repetition":       1,
                     "defocus":          scan.get("defocus", False),
+                    "defocus_um":       step_defocus if scan.get("defocus", False) else 0.0,
                     "isDoubleExp":      int(scan["doubleExposure"]),
                     "pos_x":            x_center,
                     "pos_y":            y_center,
@@ -418,15 +422,15 @@ class SpiralPtychographyScan(BaseScan):
                     "translations":     [(float(y), float(x))
                                          for x, y in zip(xp_fine, yp_fine)],
                 }
-                scanMeta["exp_num_total"] = (
-                    scanMeta["exp_num_x"]
-                    * (2 - int(not scanMeta["double_exposure"]))
+                scan_metadata["exp_num_total"] = (
+                    scan_metadata["exp_num_x"]
+                    * (2 - int(not scan_metadata["double_exposure"]))
                 )
 
                 scan_copy = {k: v for k, v in scan.items() if k != "synch_event"}
-                scanMeta["scan"] = scan_copy
+                scan_metadata["scan"] = scan_copy
 
-                await dataHandler.zmq_start_event(scan, metadata=scanMeta)
+                await dataHandler.zmq_start_event(scan, metadata=scan_metadata)
 
                 scanInfo["scanRegion"] = scanRegion
 
@@ -447,6 +451,8 @@ class SpiralPtychographyScan(BaseScan):
                     dataHandler.zmq_send({"event": "abort", "data": None})
                     if scanInfo["retract"]:
                         await insertSTXMDetector(controller)
+                    if scan.get("defocus", False):
+                        controller.motors["ZonePlateZ"]["motor"].moveBy(step=-step_defocus)
                     return False
                 if dataHandler.frames_lost:
                     # Frame server stalled during background acquisition — no useful
@@ -497,18 +503,18 @@ class SpiralPtychographyScan(BaseScan):
                     await asyncio.sleep(1)
 
                 print("[spiral_ptychography_image] Scan region complete — saving data")
-                scanMeta.pop("illumination", None)
+                scan_metadata.pop("illumination", None)
                 # Drop the positions whose CCD frames were lost so that the number of
                 # stored frames matches the number of translations (#frames == #points).
                 kept = dataHandler.kept_point_indices
-                if len(kept) < len(scanMeta["translations"]):
-                    n_dropped = len(scanMeta["translations"]) - len(kept)
-                    scanMeta["translations"] = [scanMeta["translations"][k] for k in kept]
-                    scanMeta["exp_num_total"] = len(scanMeta["translations"]) * (
-                        2 - int(not scanMeta["double_exposure"]))
+                if len(kept) < len(scan_metadata["translations"]):
+                    n_dropped = len(scan_metadata["translations"]) - len(kept)
+                    scan_metadata["translations"] = [scan_metadata["translations"][k] for k in kept]
+                    scan_metadata["exp_num_total"] = len(scan_metadata["translations"]) * (
+                        2 - int(not scan_metadata["double_exposure"]))
                     print("[spiral_ptychography_image] Removed %d dropped point(s); "
                           "%d points saved." % (n_dropped, len(kept)))
-                dataHandler.ptychodata.addDict(scanMeta, "metadata")
+                dataHandler.ptychodata.addDict(scan_metadata, "metadata")
                 dataHandler.ptychodata.saveRegion(0)
                 dataHandler.ptychodata.close()
                 dataHandler.data.end_time = str(datetime.datetime.now())
