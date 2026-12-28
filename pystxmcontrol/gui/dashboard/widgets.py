@@ -42,7 +42,7 @@ def vline():
     """A one-pixel vertical rule, for separating header groups."""
     f = QFrame()
     f.setFixedWidth(1)
-    f.setStyleSheet(f"background:{C['border']};border:none;")
+    f.setStyleSheet(f"background:{C['header_border']};border:none;")
     return f
 
 
@@ -136,6 +136,8 @@ def group_box(title, note=None, sep=True):
         # lists: a group carries the extra border the scan-type highlight paints
         # into, and those lists must keep their original metrics.
         w.setObjectName("groupSep")
+    else:
+        w.setObjectName("cardGroup")
     v = QVBoxLayout(w)
     v.setContentsMargins(14, 12, 14, 12)
     v.setSpacing(9)

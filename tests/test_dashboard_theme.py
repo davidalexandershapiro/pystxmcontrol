@@ -80,9 +80,29 @@ def test_text_is_readable_on_panels(name, token):
     assert _contrast(p[token], p["panel"]) >= 4.5, (name, token)
 
 
-def test_grey_faint_text_is_readable():
-    p = theme.PALETTES["grey"]
+@pytest.mark.parametrize("name", ["grey", "als"])
+def test_light_theme_faint_text_is_readable(name):
+    p = theme.PALETTES[name]
     assert _contrast(p["text_faint"], p["panel"]) >= 4.5
+
+
+@pytest.mark.parametrize("name", sorted(theme.PALETTES))
+def test_header_text_is_readable(name):
+    """The header has its own fill (navy in the ALS theme), so its text can't be
+    checked against the cards."""
+    p = theme.PALETTES[name]
+    for token in ("header_text", "header_muted", "header_dim", "header_accent",
+                  "header_ok"):
+        assert _contrast(p[token], p["header"]) >= 4.5, token
+    assert _contrast(p["header_text"], p["header_hover"]) >= 4.5
+    assert _contrast(p["header_active_text"], p["header_active"]) >= 4.5
+
+
+@pytest.mark.parametrize("name", sorted(theme.PALETTES))
+def test_button_labels_are_readable(name):
+    p = theme.PALETTES[name]
+    assert _contrast(p["text_2"], p["button"]) >= 4.5
+    assert _contrast(p["accent_text"], p["accent_fill"]) >= 4.5
 
 
 def test_plot_text_is_readable_on_the_plot_ground():
@@ -113,14 +133,16 @@ def test_unknown_theme_falls_back_to_default(restore_theme):
     assert theme.C == theme.PALETTES[theme.DEFAULT_THEME]
 
 
-def test_stylesheet_uses_only_the_active_palette(grey_theme):
+@pytest.mark.parametrize("name", ["grey", "als"])
+def test_stylesheet_uses_only_the_active_palette(restore_theme, name):
     """Every colour in the generated stylesheet must come from the active
-    palette: a literal left in the QSS paints the dark value in the grey theme."""
+    palette: a literal left in the QSS paints the dark value in a light theme."""
+    theme.set_theme(name)
     qss = theme.build_stylesheet()
-    allowed = {v.lower() for v in theme.PALETTES["grey"].values()}
+    allowed = {v.lower() for v in theme.PALETTES[name].values()}
     stray = {c.lower() for c in re.findall(r"#[0-9a-fA-F]{6}\b", qss)} - allowed
     assert not stray, f"hardcoded colours in the stylesheet: {sorted(stray)}"
-    assert theme.PALETTES["grey"]["canvas"] in qss
+    assert theme.PALETTES[name]["canvas"] in qss
 
 
 # ── the saved choice ────────────────────────────────────────────────────────
@@ -155,6 +177,27 @@ def test_bad_saved_value_falls_back(temp_settings):
 def test_window_builds_in_grey(grey_theme, dashboard):
     """The whole window, all tabs included, builds with the grey palette."""
     assert theme.PALETTES["grey"]["canvas"] in dashboard.styleSheet()
+
+
+def test_als_cards_are_white(restore_theme, qapp):
+    """Plain containers inside a card take the card's colour, not the canvas's."""
+    from PySide6.QtGui import QColor
+    from PySide6.QtWidgets import QWidget, QVBoxLayout
+    from pystxmcontrol.gui.dashboard import widgets as dw
+    theme.set_theme("als")
+    p = theme.PALETTES["als"]
+    root = QWidget()
+    root.setStyleSheet(theme.build_stylesheet())
+    lay = QVBoxLayout(root)
+    card, cl = dw.card("Test")
+    inner = QWidget()
+    cl.addWidget(inner)
+    lay.addWidget(card)
+    root.resize(300, 200)
+    img = root.grab().toImage()
+    centre = inner.mapTo(root, inner.rect().center())
+    assert img.pixelColor(centre) == QColor(p["panel"])
+    assert img.pixelColor(2, 2) == QColor(p["canvas"])
 
 
 def test_theme_menu_saves_choice(dashboard, temp_settings, monkeypatch):
@@ -204,4 +247,4 @@ def test_white_tint_returns_the_original(qapp):
 
 def test_logo_reads_on_each_header():
     for name, p in theme.PALETTES.items():
-        assert _contrast(p["logo"], p["panel"]) >= 4.5, name
+        assert _contrast(p["logo"], p["header"]) >= 4.5, name

@@ -73,6 +73,22 @@ PALETTES = {
         "tile_selected":"#131a20",  # selected Browser thumbnail
         "on_bright":    "#0b0d10",  # text on a bright ROI-colour fill
         "logo":         "#ffffff",  # header logo (the file is white on clear)
+        "card_body":          "#0b0d10",  # plain containers inside cards
+        "track":              "#0d1116",  # unfilled part of travel and progress bars
+        # header bar (app navigation and instrument readouts)
+        "header":             "#12161b",  # header fill
+        "header_border":      "#22282f",  # header bottom edge and dividers
+        "header_text":        "#e6ebef",  # title, readouts, hovered nav tab
+        "header_muted":       "#a8b3bd",  # inactive nav tabs
+        "header_dim":         "#9aa6b1",  # readout labels
+        "header_faint":       "#76828e",  # beamline, endpoint, unknown LED
+        "header_accent":      "#5fd4d6",  # photon energy
+        "header_ok":          "#8ee06a",  # server / shutter LEDs
+        "header_alert":       "#ff6b5e",
+        "header_hover":       "#161b21",  # hovered nav tab fill
+        "header_active":      "#1d2833",  # selected nav tab
+        "header_active_brdr": "#2c3a48",
+        "header_active_text": "#e6ebef",
         # agent conversation: author colours, bubbles and avatars
         "author_human": "#7aa2d6",
         "author_script":"#b48ee0",
@@ -139,6 +155,21 @@ PALETTES = {
         "tile_selected":"#e8ebee",
         "on_bright":    "#0b0d10",
         "logo":         "#26303a",
+        "card_body":          "#cdd2d7",
+        "track":              "#eaedf0",
+        "header":             "#dce0e4",
+        "header_border":      "#b4bcc4",
+        "header_text":        "#151b21",
+        "header_muted":       "#3f4a55",
+        "header_dim":         "#47525d",
+        "header_faint":       "#525d68",
+        "header_accent":      "#0a6668",
+        "header_ok":          "#2c6e17",
+        "header_alert":       "#c2382b",
+        "header_hover":       "#e5e8eb",
+        "header_active":      "#c3cbd3",
+        "header_active_brdr": "#8e99a4",
+        "header_active_text": "#151b21",
         "author_human": "#2f5f9e",
         "author_script":"#6b44a8",
         "bubble_op":    "#e5e8eb", "bubble_op_brdr": "#8e99a4",
@@ -156,9 +187,88 @@ PALETTES = {
         "plot_motion":  "#ffc45e",
         "plot_curve":   "#cbd5dd",
     },
+    # ALS: matches the ALS STXM data viewer (stxmkit) web app: white cards on a
+    # light blue-grey ground, sky-blue buttons, and a navy navigation bar.  The
+    # viewer's navigation is a sidebar; here it is the header.  Values are the
+    # Tailwind slate and sky scales the viewer uses.
+    "als": {
+        "canvas":       "#f1f5f9",
+        "panel":        "#ffffff",
+        "panel_footer": "#f8fafc",
+        "well":         "#ffffff",
+        "plot_ground":  "#0d141c",
+        "doc_ground":   "#ffffff",
+        "border":       "#e2e8f0",
+        "border_strong":"#cbd5e1",
+        "border_hover": "#0369a1",
+        "separator":    "#e2e8f0",
+        "button":       "#f0f9ff",
+        "text":         "#0f172a",
+        "text_2":       "#075985",
+        "text_muted":   "#0c4a6e",
+        "text_dim":     "#475569",
+        "text_faint":   "#64748b",
+        "text_hi":      "#082f49",
+        "accent":       "#0369a1",
+        "accent_text":  "#082f49",
+        "accent_fill":  "#7dd3fc",
+        "accent_brdr":  "#0369a1",
+        "accent_dim":   "#7dd3fc",
+        "ok":           "#15803d",
+        "motion":       "#b45309",
+        "warn":         "#b45309",
+        "alert":        "#dc2626",
+        "alert_text":   "#b91c1c",
+        "alert_text_hi":"#991b1b",
+        "alert_fill":   "#fef2f2",
+        "alert_fill_hi":"#fee2e2",
+        "alert_brdr":   "#fca5a5",
+        "reject_brdr":  "#fca5a5",
+        "reject_brdr_hi":"#dc2626",
+        "reject_text":  "#b91c1c",
+        "reject_text_hi":"#991b1b",
+        "inactive_bar": "#94a3b8",
+        "active_hi":    "#e0f2fe",
+        "scroll_hover": "#64748b",
+        "card_ground":  "#f8fafc",
+        "tile_selected":"#e0f2fe",
+        "on_bright":    "#0b0d10",
+        "logo":         "#ffffff",
+        "card_body":          "#ffffff",
+        "track":              "#e2e8f0",
+        "header":             "#082f49",
+        "header_border":      "#0c4a6e",
+        "header_text":        "#ffffff",
+        "header_muted":       "#cbd5e1",
+        "header_dim":         "#cbd5e1",
+        "header_faint":       "#94a3b8",
+        "header_accent":      "#7dd3fc",
+        "header_ok":          "#4ade80",
+        "header_alert":       "#f87171",
+        "header_hover":       "#0c4a6e",
+        "header_active":      "#7dd3fc",
+        "header_active_brdr": "#7dd3fc",
+        "header_active_text": "#082f49",
+        "author_human": "#1d4ed8",
+        "author_script":"#7c3aed",
+        "bubble_op":    "#f1f5f9", "bubble_op_brdr": "#cbd5e1",
+        "bubble_ta":    "#f0f9ff", "bubble_ta_brdr": "#7dd3fc",
+        "bubble_ia":    "#fffbeb", "bubble_ia_brdr": "#fcd34d",
+        "bubble_ia_text":"#451a03",
+        "avatar_op":    "#e2e8f0", "avatar_ta": "#e0f2fe", "avatar_ia": "#fef3c7",
+        "syn_builtin":  "#6d28d9",
+        "syn_string":   "#92400e",
+        "hist_ground":  "#0d141c",
+        "plot_axis":    "#334155",
+        "plot_text":    "#94a3b8",
+        "plot_accent":  "#7dd3fc",
+        "plot_ok":      "#8ee06a",
+        "plot_motion":  "#ffc45e",
+        "plot_curve":   "#cbd5e1",
+    },
 }
 
-THEME_LABELS = {"dark": "Dark", "grey": "Soft grey"}
+THEME_LABELS = {"dark": "Dark", "grey": "Soft grey", "als": "ALS"}
 DEFAULT_THEME = "dark"
 
 # QSettings location of the saved choice (per OS user, outside the repo configs).
@@ -295,6 +405,10 @@ def build_stylesheet():
         border: 1px solid {C['border']};
         border-radius: 8px;
     }}
+    /* Plain containers in a card (the leading dot matches that exact class only,
+       so inputs and buttons keep their own fills). */
+    QFrame#card .QWidget, QFrame#favoritesBar,
+    QFrame#cardGroup {{ background: {C['card_body']}; }}
     QFrame#cardHeader {{
         background: transparent;
         border: none;
@@ -316,9 +430,9 @@ def build_stylesheet():
         font-size: 10px;
     }}
     QFrame#header {{
-        background: {C['panel']};
+        background: {C['header']};
         border: none;
-        border-bottom: 1px solid {C['border']};
+        border-bottom: 1px solid {C['header_border']};
     }}
     QFrame#rowSep {{ background: transparent; border: none;
                      border-bottom: 1px solid {C['separator']}; }}
@@ -385,6 +499,12 @@ def build_stylesheet():
         font-size: 22px; font-weight: 500;
     }}
     QLabel[role="motion"]     {{ font-family: {MONO}; color: {C['motion']}; }}
+
+    /* Labels in the header, whose fill may differ from the cards'. */
+    QFrame#header QLabel {{ color: {C['header_text']}; }}
+    QFrame#header QLabel[role="fieldLabel"] {{ color: {C['header_dim']}; }}
+    QFrame#header QLabel[role="monoFaint"]  {{ color: {C['header_faint']}; }}
+    QFrame#header QLabel[role="accent"]     {{ color: {C['header_accent']}; }}
 
     /* ── inputs ───────────────────────────────────────────── */
     QLineEdit {{
@@ -512,12 +632,12 @@ def build_stylesheet():
     QPushButton[role="navtab"] {{
         background: transparent; border: 1px solid transparent;
         border-radius: 5px; padding: 7px 16px;
-        color: {C['text_muted']}; font-size: 13px; font-weight: 500;
+        color: {C['header_muted']}; font-size: 13px; font-weight: 500;
     }}
-    QPushButton[role="navtab"]:hover {{ background: {C['button']}; color: {C['text']}; }}
+    QPushButton[role="navtab"]:hover {{ background: {C['header_hover']}; color: {C['header_text']}; }}
     QPushButton[role="navtab"]:checked {{
-        background: {C['active_hi']}; border: 1px solid {C['border_strong']};
-        color: {C['text']};
+        background: {C['header_active']}; border: 1px solid {C['header_active_brdr']};
+        color: {C['header_active_text']};
     }}
 
     /* config sub-tabs (Spatial/Energy/Detector): underline style */
@@ -628,7 +748,7 @@ class TravelBar(QWidget):
 
     def paintEvent(self, _):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(C["well"]))
+        p.fillRect(self.rect(), QColor(C["track"]))
         fill = QColor(C["motion"] if self._moving else C["inactive_bar"])
         w = int(self.width() * self._frac)
         p.fillRect(0, 0, w, self.height(), fill)
@@ -652,7 +772,7 @@ class ProgressBar(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         r = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
         p.setPen(QPen(QColor(C["border"]), 1))
-        p.setBrush(QBrush(QColor(C["well"])))
+        p.setBrush(QBrush(QColor(C["track"])))
         p.drawRoundedRect(r, 4, 4)
         if self._frac > 0:
             fr = QRectF(1, 1, (self.width() - 2) * self._frac, self.height() - 2)

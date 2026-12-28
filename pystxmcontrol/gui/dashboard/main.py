@@ -12,7 +12,7 @@ back automatically to placeholder mode.  ``--offline`` skips the probe entirely.
 
 The window carries its own stylesheet (theme.build_stylesheet), so it
 does NOT load qdarktheme.  The palette is the theme saved from the header's
-Theme menu (dark by default); ``--theme dark|grey`` or $PYSTXM_THEME overrides it
+Theme menu (dark by default); ``--theme dark|grey|als`` or $PYSTXM_THEME overrides it
 for one run.
 """
 

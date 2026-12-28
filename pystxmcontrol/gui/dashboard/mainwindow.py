@@ -656,7 +656,7 @@ class MainWindowDashboard(QMainWindow):
     _SHUTTER_MODE_TO_INDEX = {"auto": 0, "open": 1, "close": 2, "closed": 2}
 
     # Shutter-state LED colour per combobox index (auto / open / closed).
-    _SHUTTER_LED_COLOR = {0: "ok", 1: "ok", 2: "alert"}
+    _SHUTTER_LED_COLOR = {0: "header_ok", 1: "header_ok", 2: "header_alert"}
 
     def _build_shutter_control(self):
         """Selectable shutter control (Auto / Open / Closed) with a status LED to
@@ -684,7 +684,8 @@ class MainWindowDashboard(QMainWindow):
         """Colour the server-connection LED: reachable→green, unreachable→red,
         unknown (None, before the first probe)→grey.  Slot for
         ``ServerHeartbeat.status_changed`` (delivered on the GUI thread)."""
-        token = "ok" if alive else ("alert" if alive is False else "text_faint")
+        token = ("header_ok" if alive else
+                 "header_alert" if alive is False else "header_faint")
         self.server_led.setStyleSheet(
             f"color:{C[token]};background:transparent;font-size:11px;")
 
@@ -705,7 +706,13 @@ class MainWindowDashboard(QMainWindow):
     # ── acquisition view (3-column body) ─────────────────────────────────
     def _build_acquisition_view(self):
         body = QWidget()
-        body.setStyleSheet(f"background:{C['canvas']};")
+        body.setObjectName("acqBody")
+        # Without a selector this fill cascades to every child, cards and
+        # buttons included.  Themes whose card bodies are the canvas colour are
+        # drawn that way; one with its own card fill needs it kept to the body.
+        fill = f"background:{C['canvas']};"
+        body.setStyleSheet(fill if C["card_body"] == C["canvas"]
+                           else f"QWidget#acqBody {{{fill}}}")
         bl = QHBoxLayout(body)
         bl.setContentsMargins(10, 10, 10, 10)
         bl.setSpacing(10)
@@ -797,6 +804,7 @@ class MainWindowDashboard(QMainWindow):
                 b.setVisible(False)
         subbar.addStretch(1)
         subwrap = QFrame()
+        subwrap.setObjectName("cardGroup")
         subwrap.setStyleSheet(f"border-bottom:1px solid {C['border']};")
         subwrap.setLayout(subbar)
         cv.addWidget(subwrap)
