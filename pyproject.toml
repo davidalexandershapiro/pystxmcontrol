@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pystxmcontrol"
-version = "1.0"
-description = "Basic GUI for ALS STXM Control"
+version = "1.1"
+description = "Control system for scanning transmission X-ray microscopy (STXM)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "BSD-3-Clause"
