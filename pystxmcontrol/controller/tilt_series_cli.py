@@ -40,6 +40,7 @@ import os
 import sys
 import threading
 
+from pystxmcontrol.controller.orbit_anchor import AnchorSession
 from pystxmcontrol.controller.orbit_database import OrbitDatabaseClient
 from pystxmcontrol.controller.tilt_series import (
     ClientInstrument, TiltSeriesConfig, TiltSeriesTracker, plan_series,
@@ -159,8 +160,14 @@ def main(argv=None):
             print(f"[done] {data['index'] + 1}/{data['total']} at {data['angle']}°, "
                   f"{data['elapsed_s']:.0f} s elapsed", flush=True)
 
+    references = None
+    if sid is not None and not config.debug:
+        # The sample's recorded anchors say which object in view it is.
+        references = AnchorSession(client, sid, energy=config.energy, instrument=inst,
+                                   db=db).reference
     tracker = TiltSeriesTracker(inst, config, plan.targets, db=db, sample_id=sid,
-                                log_path=spec.get("log_path"), on_event=on_event)
+                                log_path=spec.get("log_path"), on_event=on_event,
+                                reference=references)
     outcome = {}
     worker = threading.Thread(target=lambda: outcome.update(r=tracker.run(a.start)),
                               daemon=True)

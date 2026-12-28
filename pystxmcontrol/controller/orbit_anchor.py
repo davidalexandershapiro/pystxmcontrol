@@ -13,7 +13,7 @@ sides, pin it down for a tilt series.
    current CoarseY, SampleX and ZonePlateZ.
 3. Take a wide search image (a tall, narrow one suits an orbit, which moves in Y); if
    the sample is not in it, take more above and below, up to ``max_search_images``.
-   Find the sample's mask and move CoarseY onto it.  CoarseY
+   Find the sample in it and move CoarseY onto it.  CoarseY
    rides on the rotation stage, so a CoarseY move shifts the sample in the image by
    about ``cos(phi)`` times as much; the centring iterates with fine images, refining
    that gain from each move, until the sample is within ``center_tol``.
@@ -22,6 +22,12 @@ sides, pin it down for a tilt series.
    with no peak moves the search outward, one rising to an edge recentres there, one
    with the peak off-centre is repeated around it; ZonePlateZ goes to the peak.
 5. Re-centre at focus and record the anchor (approved) in the orbit database.
+
+Other objects may be in view, coming in and out of it as the stage turns.  At a sample's
+first anchor the sample is the object nearest to the first image's centre.  From then on
+it is followed by correlation with the images of the nearest anchor
+(``utils.rotation.template``): the arrangement of everything in view says which object it
+is, and an image of it alone centres it.
 
 :class:`AnchorSession` wraps that for a script: it finds or creates the database
 sample, predicts the start of each new anchor from the ones already taken, and
@@ -34,19 +40,23 @@ import logging
 from dataclasses import asdict, dataclass, field
 
 import numpy as np
-from scipy.ndimage import gaussian_filter1d, label
+from scipy.ndimage import gaussian_filter1d
 
 from pystxmcontrol.controller.orbit_database import relative_z
 from pystxmcontrol.controller.scan_conversion import build_scan_region
 from pystxmcontrol.controller.tilt_series import (ENERGY_MATCH_EV, ClientInstrument,
                                                   TrackingError, plan_series)
 from pystxmcontrol.utils.rotation import imaging, orbit
+from pystxmcontrol.utils.rotation.template import NotFound, Reference, Scene, locate
 
 log = logging.getLogger(__name__)
 
 
 #: GY outside this range, from the other samples' orbits, is not trusted.
 GY_PLAUSIBLE = (0.6, 1.4)
+
+#: A centring image is taken where the sample was just seen; the move there is this good.
+CENTRING_ERROR_UM = 5.0
 
 
 class AnchorError(TrackingError):
@@ -98,6 +108,10 @@ class AnchorConfig:
     noise_sigma: float = 6.0                 # ...and at least this many background sigmas
     open_kernel: int = 3
     close_kernel: int = 3
+    # Correlation with the nearest anchor's images (1 is identical).
+    match_tol: float = 0.6                   # the sample itself has to match this well
+    scene_tol: float = 0.6                   # and so do its surroundings; a search image
+    scene_sure: float = 0.86                 # below this is used only if no other is better
     center_tol: float = 0.2                  # stop centring below this shift
     max_center_iter: int = 6
     rough_center_tol: float = 1.5            # enough before focusing, if blur stops it there
@@ -186,9 +200,11 @@ class AnchorResult:
     focus: list                              # per pass {"z", "sharpness", "best", "status"}
     files: list = field(default_factory=list)
     point_id: int | None = None
+    #: The sample's images here, for finding it at the next angle.
+    reference: Reference | None = field(default=None, repr=False)
 
     def as_dict(self) -> dict:
-        return asdict(self)
+        return {k: v for k, v in asdict(self).items() if k != "reference"}
 
     def summary(self) -> str:
         dy, dx = self.centre_shifts[-1] if self.centre_shifts else (0.0, 0.0)
@@ -203,33 +219,19 @@ class AnchorResult:
 # image analysis
 # ----------------------------------------------------------------------
 
-def mask_shift(od, xstep, ystep, cfg: AnchorConfig):
-    """``(dy, dx)`` µm of the sample mask's bounding-box centre from the image centre.
-
-    The mask threshold is ``cfg.threshold`` of the OD maximum.  The image counts as
-    empty (:class:`SampleNotFound`) unless the maximum stands
-    ``cfg.noise_sigma`` sigmas above the pixels below that threshold: an image of noise
-    alone has a maximum only ~4 sigma up, while a sample stands far above its background.
-    """
-    od = np.asarray(od, float)
-    peak = float(np.max(od))
-    threshold = cfg.threshold * peak
-    background = od[od < threshold]
-    if threshold <= 0 or background.size < 10 or \
-            peak < background.mean() + cfg.noise_sigma * background.std():
-        raise SampleNotFound("sample not found: nothing in the image stands above the "
-                             "background noise")
-    mask = imaging.center_mask(od, threshold, cfg.open_kernel, cfg.close_kernel)
-    # Specks of noise all over a faint image would give a box around the whole image,
-    # which looks centred.  Pieces of a broken-up sample are comparable in size and stay.
-    pieces, n = label(mask)
-    if n > 1:
-        area = np.bincount(pieces.ravel())
-        area[0] = 0
-        mask = (area >= 0.2 * area.max())[pieces]
+def find_sample(od, xstep, ystep, cfg: AnchorConfig, reference: Reference | None = None,
+                within: float | None = None):
+    """The sample's :class:`Location` in the image *od*, by correlation with *reference*;
+    without one, the object nearest to the image centre.  *within*: it should be this near
+    (µm) the centre.  Raises SampleNotFound."""
     try:
-        return imaging.bounding_box_shift(mask, xstep, ystep)
-    except ValueError as e:
+        return locate(od, xstep, ystep, reference.template if reference else None,
+                      reference.scene if reference else None,
+                      threshold=cfg.threshold, noise_sigma=cfg.noise_sigma,
+                      open_kernel=cfg.open_kernel, close_kernel=cfg.close_kernel,
+                      min_score=cfg.match_tol, min_scene_score=cfg.scene_tol,
+                      within=within)
+    except NotFound as e:
         raise SampleNotFound(f"sample not found: {e}") from e
 
 
@@ -356,7 +358,8 @@ def parked_scan_centre(inst: ClientInstrument, cfg: AnchorConfig):
 def measure_anchor(inst: ClientInstrument, cfg: AnchorConfig, angle: float | None = None,
                    start: dict | None = None, db=None, sample_id: int | None = None,
                    notes: str | None = None, log_fn=print, predicted: bool | None = None,
-                   search_range: float | None = None) -> AnchorResult:
+                   search_range: float | None = None,
+                   reference: Reference | None = None) -> AnchorResult:
     """Find, centre and focus the sample at *angle* (None: where CoarseR is now).
 
     *start* is ``{coarse_y, sample_x, zone_plate_z}`` to search from; missing keys are
@@ -364,7 +367,8 @@ def measure_anchor(inst: ClientInstrument, cfg: AnchorConfig, angle: float | Non
     moved since it (:func:`parked_scan_centre`).  *predicted* says it is an orbit prediction (default: True
     when *start* is given), for the log.  *search_range* is the height (Y, µm) of the
     search images when the start is uncertain and they should be taller than configured
-    (same pixel size).  SampleX is left on the anchor.  With *db* and *sample_id*, the
+    (same pixel size).  *reference* is another anchor's, to find the sample by; without
+    it the object nearest to the first image's centre is taken.  SampleX is left on the anchor.  With *db* and *sample_id*, the
     anchor is recorded there.  Raises :class:`AnchorError` when the sample or its
     focus cannot be found.
     """
@@ -403,22 +407,46 @@ def measure_anchor(inst: ClientInstrument, cfg: AnchorConfig, angle: float | Non
     search_shape = cfg.search_shape(search_range)
     fine_shape = image_shape(cfg.fine_range, cfg.fine_points)
 
-    def image(shape, what):
+    seen = {"reference": reference, "scene_at": None, "area": 0.0}
+
+    def image(shape, what, within=None):
+        """Take an image and find the sample in it: its Location."""
         (rx, ry), (nx, ny) = shape
         _, counts = scans.run(cfg.image_scan(state["x"], state["y"], (rx, ry), (nx, ny)),
                               what)
-        dy, dx = mask_shift(imaging.od_image(counts), rx / nx, ry / ny, cfg)
-        shifts.append((dy, dx))
-        return dy, dx
+        od = imaging.od_image(counts)
+        at = find_sample(od, rx / nx, ry / ny, cfg, seen["reference"], within)
+        shifts.append((at.dy, at.dx))
+        return at, (od, rx / nx, ry / ny, rx * ry)
+
+    def learn(at, taken):
+        """Find the sample by this image from now on: at this angle the arrangement is
+        exact.  The widest image serves for the surroundings; the last one that shows the
+        sample whole and by itself, for the sample."""
+        od, xstep, ystep, area = taken
+        old = seen["reference"]
+        template = at.template or (old.template if old else None)
+        scene = old.scene if old else None
+        if area > seen["area"]:
+            scene = Scene(od, xstep, ystep, at.dy, at.dx)
+            seen.update(area=area, scene_at=(state["y"], state["x"]))
+        seen["reference"] = Reference(template, scene)
+
+    def fine_image(what):
+        at, taken = image(fine_shape, what, within=CENTRING_ERROR_UM)
+        learn(at, taken)
+        return at.dy, at.dx
 
     def search(what):
         """Search images at the current position, then alternately above and below it,
         until one shows the sample.  CoarseY moves with each, so FineY stays centred.
+        One where the surroundings match only roughly is used if no other does better.
         Raises SampleNotFound, with CoarseY back where it started, after
         cfg.max_search_images."""
         y0 = state["y"]
         # Neighbouring images overlap by a fifth; a CoarseY µm covers only `gain` µm.
         step = 0.8 * search_shape[0][1] / state["gain"]
+        best = None
         for i in range(cfg.max_search_images):
             offset = (i + 1) // 2 * (1 if i % 2 else -1) * step
             if i:
@@ -427,9 +455,22 @@ def measure_anchor(inst: ClientInstrument, cfg: AnchorConfig, angle: float | Non
                        f"({offset:+.1f} µm)")
                 inst.move(cfg.y_motor, state["y"])
             try:
-                return image(search_shape, what if i == 0 else f"{what} {i + 1}")
+                at, taken = image(search_shape, what if i == 0 else f"{what} {i + 1}")
             except SampleNotFound:
                 continue
+            if at.scene_score is None or at.scene_score >= cfg.scene_sure:
+                learn(at, taken)
+                return at.dy, at.dx
+            log_fn(f"  uncertain match with the nearest anchor ({at.scene_score:.2f})")
+            if best is None or at.scene_score > best[0].scene_score:
+                best = (at, taken, state["y"])
+        if best is not None:
+            at, taken, state["y"] = best
+            log_fn(f"  using the best match ({at.scene_score:.2f}), at CoarseY "
+                   f"{state['y']:.2f}")
+            inst.move(cfg.y_motor, state["y"])
+            learn(at, taken)
+            return at.dy, at.dx
         state["y"] = y0
         inst.move(cfg.y_motor, y0)
         reach = cfg.max_search_images // 2 * step + search_shape[0][1] / 2 / state["gain"]
@@ -441,7 +482,7 @@ def measure_anchor(inst: ClientInstrument, cfg: AnchorConfig, angle: float | Non
         """Centre by moving CoarseY (FineY stays 0) and the SampleX scan centre, from
         the shift *first* a search image gave, or a fine image when it is None.  Aims
         for cfg.center_tol; after cfg.max_center_iter steps, *accept* µm will do."""
-        dy, dx = first if first is not None else image(fine_shape, what)
+        dy, dx = first if first is not None else fine_image(what)
         for i in range(cfg.max_center_iter):
             if max(abs(dy), abs(dx)) <= cfg.center_tol and i > 0:
                 return
@@ -450,7 +491,7 @@ def measure_anchor(inst: ClientInstrument, cfg: AnchorConfig, angle: float | Non
             state["x"] += dx
             inst.move(cfg.y_motor, state["y"])
             try:
-                new_dy, dx = image(fine_shape, f"centring image {i + 1}")
+                new_dy, dx = fine_image(f"centring image {i + 1}")
             except SampleNotFound:
                 # The move did not bring it into the small image: look wider from here.
                 dy, dx = search(f"search image after centring move {i + 1}")
@@ -523,6 +564,11 @@ def measure_anchor(inst: ClientInstrument, cfg: AnchorConfig, angle: float | Non
     centre(None, "centring image", accept=cfg.center_tol)
     inst.move(cfg.x_motor, state["x"])
 
+    # The sample is at the final centre: put that, not the first look, in the reference.
+    ref, (y_scene, x_scene) = seen["reference"], seen["scene_at"]
+    ref.scene.dy = (state["y"] - y_scene) * state["gain"]
+    ref.scene.dx = state["x"] - x_scene
+
     zp_cal = inst.zp_calibration(cfg.energy)
     zp_off = inst.zp_offset(cfg.z_motor)
     result = AnchorResult(
@@ -530,7 +576,7 @@ def measure_anchor(inst: ClientInstrument, cfg: AnchorConfig, angle: float | Non
         sample_x=state["x"], zone_plate_z=inst.position(cfg.z_motor), energy=cfg.energy,
         zp_calibration=zp_cal, zp_offset=zp_off, start=start, predicted=predicted,
         centre_shifts=[list(s) for s in shifts], y_gain=state["gain"],
-        focus=passes, files=list(scans.files))
+        focus=passes, files=list(scans.files), reference=ref)
     if db is not None and sample_id is not None:
         # Keywords throughout: OrbitDatabaseClient takes no positional arguments.
         result.point_id = db.add_point(
@@ -554,6 +600,10 @@ class AnchorSession:
     orbit predicted by the anchors so far once there are two.  With ``create=False`` a
     label that is not in the database is an error (for planning from anchors that
     should already exist, such as a tilt series).
+
+    The sample is the object nearest to the first search image's centre at the first
+    anchor; later ones follow that object among any others in view, also in a new session
+    (from the images recorded with the anchors).
     """
 
     def __init__(self, scripter_or_client, sample, energy: float, GY: float | None = None,
@@ -574,6 +624,7 @@ class AnchorSession:
         self.sample_id = self._sample(sample, create)
         self._GY = GY
         self.results: list[AnchorResult] = []
+        self._references: dict[int, Reference | None] = {}    # by database point id
 
     def _sample(self, sample, create: bool = True) -> int:
         if isinstance(sample, int):
@@ -688,6 +739,46 @@ class AnchorSession:
                 return float(candidates[int(np.argmax(sigma))])
         return below
 
+    # -- recognising the sample -----------------------------------------
+
+    def reference(self, angle: float) -> Reference | None:
+        """The images to find the sample by at *angle*: the surroundings from the nearest
+        anchor, and the sample from the nearest that shows it whole and by itself.  None
+        without anchors whose images can be read."""
+        scene = None
+        for a in sorted(self.anchors(), key=lambda a: abs(a["angle"] - angle)):
+            ref = self._anchor_reference(a)
+            if ref is None:
+                continue
+            scene = scene or ref.scene
+            if ref.template is not None:
+                return Reference(ref.template, Scene(**vars(scene)))
+        return Reference(None, Scene(**vars(scene))) if scene else None
+
+    def _anchor_reference(self, anchor) -> Reference | None:
+        """An anchor's images: kept from this session, else read from its last scan."""
+        pid = anchor["id"]
+        if pid in self._references:
+            return self._references[pid]
+        self._references[pid] = ref = None
+        path, energy = anchor.get("scan_file"), anchor.get("energy")
+        if path and energy is not None and abs(energy - self.cfg.energy) <= ENERGY_MATCH_EV:
+            try:
+                counts, xstep, ystep = self.inst.saved_image(path)
+                od = imaging.od_image(counts)
+                at = find_sample(od, xstep, ystep, self.cfg)
+            except Exception as e:
+                self.log(f"  no image of the anchor at {anchor['angle']:.1f}° to find the "
+                         f"sample by ({e})")
+            else:
+                # The scan was centred on the sample.  A piece centred elsewhere is the
+                # sample merged with something else, or another object.
+                alone = max(abs(at.dy), abs(at.dx)) <= 2 * self.cfg.center_tol
+                ref = Reference(at.template if alone else None,
+                                Scene(od, xstep, ystep, 0.0, 0.0))
+        self._references[pid] = ref
+        return ref
+
     # -- measuring ------------------------------------------------------
 
     def measure(self, angle: float | None = None, use_prediction: bool = True,
@@ -732,9 +823,13 @@ class AnchorSession:
         if given:
             start = {**(start or {}), **given}
             predicted = predicted and len(given) < 3
+        reference = self.reference(self.inst.position(self.cfg.rotation_motor)
+                                   if angle is None else angle)
         result = measure_anchor(self.inst, self.cfg, angle=angle, start=start, db=self.db,
                                 sample_id=self.sample_id, notes=notes, log_fn=self.log,
-                                predicted=predicted, search_range=search_range)
+                                predicted=predicted, search_range=search_range,
+                                reference=reference)
+        self._references[result.point_id] = result.reference
         if predicted:
             self.log(f"  prediction was off by CoarseY {result.coarse_y - start['coarse_y']:+.2f}, "
                      f"SampleX {result.sample_x - start['sample_x']:+.2f}, ZonePlateZ "

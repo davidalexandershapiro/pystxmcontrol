@@ -8,10 +8,10 @@ from pystxmcontrol.controller.orbit_anchor import (FOCUS_EDGE, FOCUS_FOUND, FOCU
                                                    SampleNotFound,
                                                    best_focus, focus_positions,
                                                    focus_sharpness, image_shape,
-                                                   mask_shift,
-                                                   measure_anchor, parked_scan_centre)
+                                                   find_sample, measure_anchor, parked_scan_centre)
 from pystxmcontrol.controller.orbit_database import OrbitDatabase
 from pystxmcontrol.controller.scan_conversion import build_scan_region
+from pystxmcontrol.controller.tilt_series import ClientInstrument
 from pystxmcontrol.utils.rotation import orbit
 from pystxmcontrol.utils.tomo_sample import TomoSample
 
@@ -33,7 +33,7 @@ class SimInstrument:
         self.rng = np.random.default_rng(seed)
         self.pos = {"CoarseR": 0.0, "CoarseY": 0.0, "SampleX": 0.0,
                     "ZonePlateZ": self.zp_calibration(700.0), "Energy": 700.0}
-        self.data, self.scans, self.last = {}, [], []
+        self.data, self.steps, self.scans, self.last = {}, {}, [], []
         sample.set_focus_reference(A0, A1, BASE)
 
     def move(self, motor, pos):
@@ -82,7 +82,12 @@ class SimInstrument:
         path = f"sim_{len(self.data):03d}.stxm"
         self.data[path] = counts[None]
         self.scans.append(scan)
+        self.steps[path] = (scan["x_range"] / scan["x_points"],
+                            scan["y_range"] / scan["y_points"])
         return path
+
+    def saved_image(self, path, detector="default"):
+        return (self.data[path], *self.steps[path])
 
     def counts(self, path, detector="default"):
         return self.data[path]
@@ -109,6 +114,13 @@ def _truth(sample, angle):
 
 @pytest.fixture
 def sample():
+    """The object by itself."""
+    return TomoSample({"drift_um_per_hour": [0.0, 0.0, 0.0], "neighbors": []})
+
+
+@pytest.fixture
+def crowd():
+    """The object among its iron-free neighbours."""
     return TomoSample({"drift_um_per_hour": [0.0, 0.0, 0.0]})
 
 
@@ -221,9 +233,9 @@ def test_noise_specks_do_not_move_the_centre():
     od = 0.01 * np.random.default_rng(0).standard_normal((80, 80))
     od[60:76, 40:60] += 1.0                              # the sample, near the top edge
     od[2:5, 2:5] += 1.0                                  # a speck
-    dy, dx = mask_shift(od, xstep=0.25, ystep=0.5, cfg=AnchorConfig(energy=E))
-    assert dy == pytest.approx((67.5 - 39.5) * 0.5)
-    assert dx == pytest.approx((49.5 - 39.5) * 0.25)
+    at = find_sample(od, xstep=0.25, ystep=0.5, cfg=AnchorConfig(energy=E))
+    assert at.dy == pytest.approx((67.5 - 39.5) * 0.5)
+    assert at.dx == pytest.approx((49.5 - 39.5) * 0.25)
 
 
 def test_image_shape_takes_numbers_and_pairs():
@@ -435,3 +447,116 @@ def test_automatic_angles_catch_up_a_side_left_behind(sample, tmp_path):
     s = _session(sample, db)
     _seed_anchors(db, s.sample_id, sample, (-40, -30, -20, -10, 0, 10))
     assert s.suggest_next(step=10.0) == 20.0
+
+
+# ----------------------------------------------------------------------
+# one object among several
+# ----------------------------------------------------------------------
+
+def _off(sample, res):
+    """How far an anchor is from the truth in the image, (y, x) µm."""
+    y, x, _ = _truth(sample, res.angle)
+    gain = sample.cfg["coarse_y_gain"] * np.cos(sample.phi(res.angle))
+    return abs(res.coarse_y - y) * gain, abs(res.sample_x - x)
+
+
+#: As in scripts/measure_orbit_anchors.py.
+SCRIPT_SETTINGS = dict(search_range=(15.0, 40.0), search_points=(60, 160), focus_range=100.0,
+                       focus_steps=51, max_focus_search=200.0)
+
+
+def _crowd_session(crowd, tmp_path, **kwargs):
+    s = _session(crowd, OrbitDatabase(db_path=str(tmp_path / "orbits.db")),
+                 **{**SCRIPT_SETTINGS, **kwargs})
+    y, x, z = _truth(crowd, 0.0)
+    for motor, pos in (("CoarseY", y + 1.0), ("SampleX", x + 1.0), ("ZonePlateZ", z)):
+        s.inst.move(motor, pos)
+    return s
+
+
+def _start(sample, angle, dy=0.0, dx=0.0):
+    """A start with the sample *dy*, *dx* µm off centre in the image, in focus."""
+    y, x, z = _truth(sample, angle)
+    gain = sample.cfg["coarse_y_gain"] * np.cos(sample.phi(angle))
+    return {"coarse_y": y + dy / gain, "sample_x": x + dx, "zone_plate_z": z}
+
+
+def test_the_first_anchor_takes_the_object_nearest_the_centre(crowd, tmp_path):
+    s = _crowd_session(crowd, tmp_path)
+    assert max(_off(crowd, s.measure(0.0))) < 0.15
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_one_object_is_followed_among_others_to_high_tilt(crowd, tmp_path, sign):
+    s = _crowd_session(crowd, tmp_path)
+    s.measure(0.0)
+    for angle in range(10, 71, 10):
+        # Near +70° a neighbour lies over the object: less exact, but the same object.
+        limit = 0.5 if sign * angle == 70 else 0.2
+        res = s.measure(sign * angle, start=_start(crowd, sign * angle, 1.5, -1.0))
+        assert max(_off(crowd, res)) < limit, sign * angle
+
+
+@pytest.mark.parametrize("dy, dx", [(5.0, 4.0), (-7.0, 1.0), (15.0, 0.0), (26.0, 0.0),
+                                    (-26.0, 0.0)])
+def test_a_neighbour_nearer_the_centre_is_not_taken(crowd, tmp_path, dy, dx):
+    # Up to the sample being out of the first image, with only neighbours in it.
+    s = _crowd_session(crowd, tmp_path)
+    s.measure(0.0)
+    assert max(_off(crowd, s.measure(10.0, start=_start(crowd, 10.0, dy, dx)))) < 0.2
+
+
+def test_a_new_session_recognises_the_sample_from_the_recorded_scan(crowd, tmp_path):
+    s = _crowd_session(crowd, tmp_path)
+    s.measure(0.0)
+    again = AnchorSession(None, "sim", energy=E, log_fn=quiet, instrument=s.inst, db=s.db,
+                          **SCRIPT_SETTINGS)
+    res = again.measure(10.0, start=_start(crowd, 10.0, 5.0, 4.0))
+    assert max(_off(crowd, res)) < 0.2
+
+
+def test_an_anchor_whose_scan_cannot_be_read_is_no_reference(crowd, tmp_path):
+    s = _crowd_session(crowd, tmp_path)
+    _seed_anchors(s.db._db, s.sample_id, crowd, (0,))
+    assert s.reference(10.0) is None
+    assert max(_off(crowd, s.measure(10.0, start=_start(crowd, 10.0, 1.0, 1.0)))) < 0.2
+
+
+def test_the_result_dict_leaves_the_images_out(crowd, tmp_path):
+    res = _crowd_session(crowd, tmp_path).measure(0.0)
+    assert res.reference.template is not None and "reference" not in res.as_dict()
+
+
+def test_saved_images_come_with_their_pixel_sizes():
+    class Client:
+        motorInfo = {"x": {}}
+
+        def send_message(self, message):
+            assert message["command"] == "get_scan_data"
+            return {"status": True, "data": {
+                "images": {"default": np.ones((1, 3, 5))},
+                "x_positions": [0.0, 0.5, 1.0, 1.5, 2.0], "y_positions": [4.0, 5.0, 6.0]}}
+
+    counts, xstep, ystep = ClientInstrument(Client()).saved_image("a.stxm")
+    assert counts.shape == (1, 3, 5) and (xstep, ystep) == (0.5, 1.0)
+
+
+def test_a_centring_image_showing_one_object_does_not_pick_another(crowd):
+    # 7 µm across: only the sample itself fits, and alone it fits its neighbours too.
+    from pystxmcontrol.controller.orbit_anchor import CENTRING_ERROR_UM, Reference
+    from pystxmcontrol.utils.rotation import imaging
+    from pystxmcontrol.utils.rotation.template import Scene
+
+    inst, cfg = SimInstrument(crowd), AnchorConfig(energy=E)
+    inst.move("Energy", E)
+    for angle in (-40.0, 0.0, 30.0):
+        y, x, z = _truth(crowd, angle)
+        for motor, pos in (("CoarseR", angle), ("CoarseY", y), ("ZonePlateZ", z)):
+            inst.move(motor, pos)
+
+        def od(rng, points):
+            path = inst.run_scan(cfg.image_scan(x, y, rng, points))
+            return imaging.od_image(inst.counts(path))
+        reference = Reference(None, Scene(od(20.0, 100), 0.2, 0.2, 0.0, 0.0))
+        at = find_sample(od(7.0, 56), 0.125, 0.125, cfg, reference, CENTRING_ERROR_UM)
+        assert max(abs(at.dy), abs(at.dx)) < 0.2, angle

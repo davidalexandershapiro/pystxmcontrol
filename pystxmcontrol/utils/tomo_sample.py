@@ -9,6 +9,13 @@ iron particles (~200 nm) whose absorption follows the same material A/B spectra 
 a ray through an ellipsoid is the root spacing of a quadratic, and a sphere's chord
 does not depend on its orientation, so nothing is voxelised.
 
+Around it sit four plain spheroids of the same matrix with no iron in them
+(``neighbors``), 5-10 µm from it centre to centre, for testing that tracking follows one
+object among several.  They ride on the same stage at different heights, so as the
+sample turns they move past the object in the projection, in and out of the field, and
+(near +65° CoarseR) one passes behind it.  Each has its own focus.  "The object" below, and
+the truth, are always the one with the iron; ``"neighbors": []`` leaves it alone.
+
 Geometry (the rigid body the orbit model in ``utils.rotation.orbit`` describes).  Lab
 axes: X along the rotation axis, Z along the beam, Y completing the frame, origin on
 the rotation axis.  The beam is the line ``Y = orbit_radius`` in the stage's frame
@@ -70,6 +77,18 @@ DEFAULTS = {
     "n_particles": 20,
     "particle_diameter_um": 0.2,
     "particle_size_spread": 0.2,                 # fractional (uniform ±)
+    # Iron-free spheroids around it: offset of the centre from the object's in the stage
+    # frame (X along the rotation axis, Z along the beam at 0°), full axes, orientation.
+    "neighbors": [
+        {"offset_um": [6.5, 1.5, 0.5], "ellipsoid_um": [3.6, 2.8, 2.4],
+         "euler_deg": [-20.0, 10.0, 0.0]},
+        {"offset_um": [-4.5, 5.0, 2.0], "ellipsoid_um": [4.4, 3.0, 2.4],
+         "euler_deg": [60.0, 0.0, 15.0]},
+        {"offset_um": [1.5, -6.5, -3.0], "ellipsoid_um": [4.0, 3.2, 2.6],
+         "euler_deg": [10.0, -20.0, 0.0]},
+        {"offset_um": [2.0, 8.5, -2.0], "ellipsoid_um": [3.0, 2.6, 2.2],
+         "euler_deg": [0.0, 0.0, 30.0]},
+    ],
     # Where the object appears at CoarseR = 0, CoarseY = 0: (SampleX, SampleY) in µm,
     # and its height above the stage plane along the beam (the orbit's DY/DZ terms).
     "position_um": [0.0, 0.0],
@@ -97,6 +116,16 @@ DEFAULTS = {
 _MATERIALS = ("A", "B")
 
 
+class _Spheroid:
+    """One ellipsoid: semi-axes, body -> stage rotation, centre offset, iron particles."""
+
+    def __init__(self, axes_um, euler_deg, offset_um=(0.0, 0.0, 0.0), particles=()):
+        self.semi = np.asarray(axes_um, float) / 2.0
+        self.body = Rotation.from_euler("zyx", euler_deg, degrees=True).as_matrix()
+        self.offset = np.asarray(offset_um, float)
+        self.particles = particles
+
+
 class TomoSample:
     """The simulated object and the stage it sits on.  Distances in µm, angles in degrees."""
 
@@ -105,9 +134,6 @@ class TomoSample:
         cfg["motors"] = {**DEFAULTS["motors"], **(config or {}).get("motors", {})}
         self.cfg = cfg
         self._semi = np.asarray(cfg["ellipsoid_um"], float) / 2.0
-        # body -> stage frame
-        self._body = Rotation.from_euler("zyx", cfg["ellipsoid_euler_deg"],
-                                         degrees=True).as_matrix()
         ty, tz = np.deg2rad(np.asarray(cfg["axis_tilt_deg"], float))
         axis = np.array([1.0, np.tan(ty), np.tan(tz)])
         self._axis = axis / np.linalg.norm(axis)
@@ -118,6 +144,12 @@ class TomoSample:
         self.radius = float(cfg["orbit_radius_um"])
         self._c_stage = np.array([-px, self.radius - py, cfg["height_um"]], float)
         self._particles = self._place_particles()
+        # The object first, then its neighbours.
+        self._spheroids = [_Spheroid(cfg["ellipsoid_um"], cfg["ellipsoid_euler_deg"],
+                                     particles=self._particles)]
+        self._spheroids += [_Spheroid(n["ellipsoid_um"], n.get("euler_deg", (0.0, 0.0, 0.0)),
+                                      n["offset_um"]) for n in cfg["neighbors"]]
+        self._body = self._spheroids[0].body             # body -> stage frame
         self._t0 = time.time()
         self._focus_ref = None          # (A0, A1, ZonePlateZ base offset)
         self._cache = {}
@@ -205,29 +237,36 @@ class TomoSample:
             return float(np.interp(energy, _particles._E_A, _particles._BETA_A))
         return float(np.interp(energy, _particles._E_B, _particles._BETA_B))
 
-    def _od_map(self, phi, energy, sigma):
-        """Blurred optical depth on a grid centred on the object: (od, first coord, step)."""
-        key = (round(float(phi), 7), round(float(energy), 2), round(float(sigma), 4))
+    def _half_width(self, spheroid, sigma):
+        """Half the side of the square its blurred projection fits in."""
+        return float(spheroid.semi.max()) + 4.0 * sigma + 0.1
+
+    def _od_map(self, index, phi, energy, sigma):
+        """Blurred optical depth of spheroid *index* on a grid centred on it:
+        (od, first coord, step)."""
+        spheroid = self._spheroids[index]
+        key = (index, round(float(phi), 7), round(float(energy), 2), round(float(sigma), 4))
         hit = self._cache.get(key)
         if hit is not None:
             return hit
-        half = float(self._semi.max()) + 4.0 * sigma + 0.1
-        step = max(float(self.cfg["grid_step_um"]), 2.0 * half / 1000.0)
+        half = self._half_width(spheroid, sigma)
+        # A strongly blurred image needs no fine grid; 1/15 of the blur keeps it accurate.
+        step = max(float(self.cfg["grid_step_um"]), 2.0 * half / 1000.0, sigma / 15.0)
         n = int(np.ceil(2.0 * half / step)) + 1
         g = (np.arange(n) - (n - 1) / 2.0) * step
         gx, gy = np.meshgrid(g, g)                       # rows: Y, columns: X
 
-        M = self._rot(phi) @ self._body                  # body -> lab
-        od = self.cfg["matrix_od_per_um"] * ellipsoid_chord(M, self._semi, gx, gy)
+        M = self._rot(phi) @ spheroid.body               # body -> lab
+        od = self.cfg["matrix_od_per_um"] * ellipsoid_chord(M, spheroid.semi, gx, gy)
         mu = self.cfg["matrix_od_per_um"]
-        for p, r, mat in self._particles:
+        for p, r, mat in spheroid.particles:
             ox, oy, _ = M @ p
             chord = 2.0 * np.sqrt(np.maximum(r * r - (gx - ox) ** 2 - (gy - oy) ** 2, 0.0))
             # the particle displaces matrix
             od += (self._beta(mat, energy) * _particles._OD_SCALE - mu) * chord
         if sigma > 0:
             od = gaussian_filter(od, sigma / step, mode="constant")
-        if len(self._cache) > 32:
+        if len(self._cache) > 32 * len(self._spheroids):
             self._cache.clear()
         self._cache[key] = (od, g[0], step)
         return self._cache[key]
@@ -237,15 +276,26 @@ class TomoSample:
 
         *zp_physical* is ZonePlateZ less its software offset; None images in focus.
         """
-        C = self.center(angle, coarse_y, t)
-        focus = self.focus_physical(C, energy)
-        defocus = 0.0 if (zp_physical is None or focus is None) else zp_physical - focus
-        od, g0, step = self._od_map(self.phi(angle), energy, self.blur_sigma(defocus, energy))
+        C0 = self.center(angle, coarse_y, t)
+        phi = self.phi(angle)
+        rot = self._rot(phi)
         beam_x, beam_y = np.broadcast_arrays(np.asarray(beam_x, float),
                                              np.asarray(beam_y, float))
-        rows = np.atleast_1d(beam_y - C[1] - g0) / step
-        cols = np.atleast_1d(beam_x - C[0] - g0) / step
-        return map_coordinates(od, [rows, cols], order=1, cval=0.0).reshape(beam_x.shape)
+        total = np.zeros(beam_x.shape)
+        for i, spheroid in enumerate(self._spheroids):
+            C = C0 + rot @ spheroid.offset
+            focus = self.focus_physical(C, energy)
+            defocus = 0.0 if (zp_physical is None or focus is None) else zp_physical - focus
+            sigma = self.blur_sigma(defocus, energy)
+            dx, dy = beam_x - C[0], beam_y - C[1]
+            half = self._half_width(spheroid, sigma)
+            if not np.any((np.abs(dx) < half) & (np.abs(dy) < half)):
+                continue                                 # nowhere near these rays
+            od, g0, step = self._od_map(i, phi, energy, sigma)
+            total += map_coordinates(od, [np.atleast_1d(dy - g0) / step,
+                                          np.atleast_1d(dx - g0) / step],
+                                     order=1, cval=0.0).reshape(beam_x.shape)
+        return total
 
     def beam(self, sample_x, fine_y):
         """Lab ray position for the stage at SampleX *sample_x* and FineY *fine_y*."""
@@ -291,7 +341,7 @@ class TomoSample:
         return "\n".join([
             f"[tomo sample] ellipsoid {c['ellipsoid_um']} µm, {len(self._particles)} Fe "
             f"particles ~{c['particle_diameter_um'] * 1000:.0f} nm, orbit radius "
-            f"{self.radius:.0f} µm",
+            f"{self.radius:.0f} µm, {len(self._spheroids) - 1} iron-free spheroids around it",
             f"[tomo sample] errors: angle = {c['angle_scale']}*CoarseR + "
             f"{c['angle_offset_deg']}°, CoarseY gain {c['coarse_y_gain']}, axis tilt "
             f"{c['axis_tilt_deg']}°, runout {c['runout_um']} µm, drift "

@@ -308,6 +308,12 @@ rigid-body geometry behind the orbit model.  The orbit radius is 200 µm, Coarse
 on the rotation stage, and focus depends on where the object really is.  Defocus
 blurs the image according to the zone plate's NA.
 
+Four plain spheroids without iron sit 5–10 µm from it (`neighbors`), at different heights
+on the same stage, for testing that tracking follows one object among several.  As the
+sample turns they move past it, in and out of the field, and near +70° one lies over it.
+The true orbit is always that of the object with the iron.  `"neighbors": []` leaves it
+alone in the field.
+
 Realistic errors are on by default: the true angle is `0.885 × CoarseR + 0.15°`,
 CoarseY moves the sample 1.04 µm per µm (fitted GY ≈ 0.96), the axis is tilted,
 the bearing has 0.8 µm runout, and the sample drifts slowly.  The calibrated focus is

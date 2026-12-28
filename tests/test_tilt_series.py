@@ -334,3 +334,69 @@ class TestPlanning:
                            db.orbit_samples(), energy=None, zp_calibration=None)
         assert plan.fit.GY == pytest.approx(0.9614189, rel=1e-5)
         assert len(plan.targets) == 5
+
+
+class TestSeveralObjects:
+    """The iron-bearing object of the simulated sample among its neighbours."""
+
+    def _run(self, tmp_path, angles, offset=(1.5, -0.5), use_anchors=True, spiral=False):
+        from tests.test_orbit_anchor import E, _crowd_session, _start, _truth, quiet
+        from pystxmcontrol.controller.orbit_anchor import AnchorSession
+        from pystxmcontrol.utils.tomo_sample import TomoSample
+
+        sample = TomoSample({"drift_um_per_hour": [0.0, 0.0, 0.0]})
+        anchors = _crowd_session(sample, tmp_path)
+        anchors.measure(angles[0], start=_start(sample, angles[0]))
+        inst = anchors.inst
+        if spiral:
+            read = inst.counts
+
+            def without_corners(path):
+                image = read(path).copy()
+                i = np.arange(image.shape[-1]) - (image.shape[-1] - 1) / 2
+                image[0][np.hypot(*np.meshgrid(i, i)) > len(i) / 2] = 0
+                return image
+            inst.counts = without_corners
+        # A new session, as in scripts/tilt_series.py: images come from the recorded scans.
+        session = AnchorSession(None, "sim", energy=E, log_fn=quiet, instrument=inst,
+                                db=anchors.db)
+        targets = []
+        for a in angles:
+            y, x, z = _truth(sample, a)
+            targets.append(OrbitTarget(a, y + offset[0], x + offset[1], z))
+        config = TiltSeriesConfig(
+            stxm_scan={"scan_type": "Image", "spiral": spiral, "dwell": 1.0,
+                       "energy_start": E},
+            coarse_range=20.0, coarse_points=100, fine_range=12.0, fine_points=80,
+            settle_s=0.0)
+        warnings = []
+        result = TiltSeriesTracker(
+            inst, config, targets, reference=session.reference if use_anchors else None,
+            on_event=lambda k, d: warnings.append(d["message"]) if k == "warning" else None,
+        ).run()
+        errors = []
+        for r in result.results:
+            y, x, _ = _truth(sample, r.angle)
+            gain = sample.cfg["coarse_y_gain"] * np.cos(sample.phi(r.angle))
+            # CoarseY stays at the prediction and FineY goes to the sample: where it is then.
+            there = r.predicted_y + (y - r.predicted_y) * gain
+            errors.append(max(abs(r.center_y - there), abs(r.center_x - x)))
+        return result, np.array(errors), warnings
+
+    @pytest.mark.parametrize("spiral", [False, True])
+    @pytest.mark.parametrize("sign", [1, -1])
+    def test_one_object_is_followed(self, tmp_path, sign, spiral):
+        angles = [sign * a for a in range(0, 61, 5)]
+        result, errors, warnings = self._run(tmp_path, angles, spiral=spiral)
+        assert result.status == "complete", result.message
+        assert errors.max() < 0.15 and not warnings
+
+    def test_the_first_angle_knows_the_sample_from_the_anchor(self, tmp_path):
+        # A neighbour is nearer to the predicted position than the sample.
+        result, errors, warnings = self._run(tmp_path, [0.0], offset=(-5.0, 4.0))
+        assert result.status == "complete" and errors.max() < 0.15 and not warnings
+
+    def test_without_anchor_images_the_nearest_object_is_taken_with_a_warning(self, tmp_path):
+        _, errors, warnings = self._run(tmp_path, [0.0], offset=(-5.0, 4.0),
+                                        use_anchors=False)
+        assert errors.max() > 3.0 and "nearest" in warnings[0]

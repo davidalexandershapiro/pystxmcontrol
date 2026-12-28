@@ -175,24 +175,26 @@ duplicate samples.
    the angle fails.
 3. **Coarse image** (`coarse_range` / `coarse_points`) around the prediction.
 4. **Find the sample.**
-   - *First angle of a run:* threshold the coarse image, take the mask's bounding-box
-     centre, and retake the coarse image there if it is more than `recenter_tol` off.
-   - *Later angles:* cross-correlate with the previous angle's reference image. If the
-     peak correlation is below `cc_tol`, the angle **fails** ("the sample is not where
-     predicted"). Otherwise, take a **fine image** at the correlated position and
-     recentre on its mask. With `threshold: "auto"`, if the background has drifted by
-     more than `thresh_var_tol`, the fine image is retaken once. If the recentring moved
-     more than `recenter_tol`, retake the coarse image there.
-5. **Confirm.** The new reference must still correlate with the previous one at
-   ≥ `cc_tol`.
+   - *Which object:* the whole field is correlated with the previous angle's coarse image;
+     objects near the sample shift only slightly between angles, so their arrangement
+     says which one it is. The first angle uses the image recorded with the nearest anchor
+     measured at the series energy. With no such image (anchors typed in by hand, or
+     another energy) it takes the object nearest to the predicted position, with a warning.
+   - *Where exactly:* a **fine image** there is matched with an image of the sample alone.
+     If the sample stands clear of other objects, the centre of its own bounding box is
+     used. With `threshold: "auto"`, if the background has drifted by more than
+     `thresh_var_tol`, the fine image is retaken once.
+   - If the recentring moved more than `recenter_tol`, the coarse image is retaken there.
+5. **Confirm.** If the field or the sample matches at less than `cc_tol`, the angle
+   **fails** ("the sample is not where predicted"). A field match below 0.86 only warns.
 6. **Ptychography** at the centre plus (`ptycho_shift_x`, `ptycho_shift_y`). In XMCD
    mode, flip the polarization and take a second one. The next angle starts at the
    flipped polarization, so the order alternates.
 7. **Record** a pending tracked point in the database and a JSON line in `log_path`.
 
 When an angle fails, the run stops there with a message naming the angle and the last
-good one. `run(start_index=…)` resumes. The first resumed angle starts with a fresh
-reference: it is centred from its own mask, not correlated with an earlier angle.
+good one. `run(start_index=…)` resumes. The first resumed angle finds the sample as the
+first angle of a run does, from the nearest anchor's image.
 
 `stop()` ends the run after the current step. `stop(abort_scan=True)` also cancels the
 scan in progress (Ctrl-C in the CLI does this).
@@ -243,6 +245,13 @@ as they reach higher tilt (`refine_GY`). A GY passed explicitly is held fixed.
 - **Image shapes.** `search_range`, `search_points`, `fine_range` and `fine_points` take
   an `(x, y)` pair, or one number for a square. A tall, narrow search image suits the
   orbit, which moves the sample in Y.
+- **Several objects in view.** At the first anchor the sample is the object nearest to the
+  centre of the first search image, so centre it roughly or set `START`. Later anchors
+  follow that object by correlation with the nearest anchor's images: the arrangement of
+  the whole field picks the object, and an image of the object alone centres it. A new
+  session reads those images from the anchors' recorded scans. Keep steps to about 10–20°:
+  the arrangement changes with angle, and a match below `scene_sure` (0.86) costs extra
+  search images. If another object passes over the sample, focus can be pulled toward it.
 - **Sample not in view.** More search images are taken above and below the prediction,
   20 % overlapping, up to `max_search_images` (7). If that fails, `session.reach(angle)`
   measures up to `max_extra` (2) anchors partway there, which refits the orbit, and tries
@@ -287,7 +296,7 @@ Copy `scripts/tilt_series_example.json`.
 | `align_to_fiducial` | false | Track transmitted counts of the cropped spiral image, not OD |
 | `open_kernel` / `close_kernel` | 3 / 3 | Mask morphology |
 | `ptycho_shift_x` / `_y` | 0 / 0 | Ptychography centre relative to the sample |
-| `cc_tol` | 0.6 | Minimum peak correlation |
+| `cc_tol` | 0.6 | Minimum match, of the field and of the sample |
 | `thresh_var_tol` | 0.25 | `"auto"` background drift allowed before the fine image is retaken |
 | `recenter_tol` | 0.5 | Retake the coarse image when the recentring moves more than this |
 | `feed_forward` | true | Add the last measured offset to the next prediction |

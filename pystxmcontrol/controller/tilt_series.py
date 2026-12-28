@@ -6,15 +6,16 @@ finds it there and takes the data.  Per angle:
 
 1. Move CoarseR, CoarseY and ZonePlateZ to the predicted orbit position (and set the
    polarization in XMCD mode), and check CoarseR and CoarseY actually arrived.
-2. Take a coarse STXM image around the prediction and cross-correlate it with the
-   previous angle's image to find where the sample went.
-3. Take a fine STXM image there and recentre on the sample mask's bounding box.
-4. Confirm the result still looks like the previous angle, then run ptychography at
-   the centre (twice, with opposite polarization, in XMCD mode).
+2. Take a coarse STXM image around the prediction and correlate the whole field with the
+   previous angle's, to find which object in it is the sample and where it went.
+3. Take a fine STXM image there and centre on the sample alone
+   (``utils.rotation.template``).
+4. Run ptychography at the centre (twice, with opposite polarization, in XMCD mode).
 
-The first angle has no previous image; it centres on the coarse image's mask instead.
-When anything fails — a motor that does not arrive, a correlation below tolerance, an
-empty mask — the run stops at that angle and says so; :meth:`TiltSeriesTracker.run`
+The first angle uses the images recorded with the nearest anchor, when there are any;
+else it takes the object nearest to the predicted position.
+When anything fails — a motor that does not arrive, a match below tolerance, an
+empty image — the run stops at that angle and says so; :meth:`TiltSeriesTracker.run`
 with ``start_index`` resumes from there with a fresh reference.
 
 Ported from the beamline script ``rotation_tracker_260620.py``.  Changes in behaviour:
@@ -47,11 +48,16 @@ import numpy as np
 from pystxmcontrol.controller.scan_conversion import build_server_scan
 from pystxmcontrol.controller.scan_model import ScanModel
 from pystxmcontrol.utils.rotation import imaging
+from pystxmcontrol.utils.rotation.template import (SCENE_ERROR_UM, NotFound, Reference,
+                                                    Scene, locate, unvisited)
 
 log = logging.getLogger(__name__)
 
 # Tighter than the server's default 0.1 eV energy deadband, so scans never move Energy.
 ENERGY_MATCH_EV = 0.05
+
+#: A match of the surroundings below this may be another object (1 is identical).
+SCENE_SURE = 0.86
 
 
 # ----------------------------------------------------------------------
@@ -82,7 +88,7 @@ class TiltSeriesConfig:
     ptycho_shift_x: float = 0.0              # ptychography centre relative to the sample
     ptycho_shift_y: float = 0.0
 
-    cc_tol: float = 0.6                      # minimum peak correlation to trust
+    cc_tol: float = 0.6                      # minimum match, of the field and of the sample
     thresh_var_tol: float = 0.25             # "auto" threshold: allowed mu/sigma drift
     recenter_tol: float = 0.5                # retake the coarse image beyond this shift
     feed_forward: bool = True
@@ -280,8 +286,8 @@ class AngleResult:
     zone_plate_z: float = 0.0
     center_y: float | None = None            # where the sample was found
     center_x: float | None = None
-    cc_confidence: float | None = None       # coarse image vs previous reference
-    final_confidence: float | None = None    # after centring
+    cc_confidence: float | None = None       # whole field vs previous angle
+    final_confidence: float | None = None    # sample alone vs previous angle
     threshold: float | None = None
     polarization: float | None = None
     stxm_files: list = field(default_factory=list)
@@ -361,6 +367,20 @@ class ClientInstrument:
 
     def counts(self, path: str, detector: str = "default") -> np.ndarray:
         """The first frame's counts of a saved scan, read by the server."""
+        return self._read(path, detector)[0]
+
+    def saved_image(self, path: str, detector: str = "default"):
+        """``(counts, x step, y step)`` of a saved image, the steps in µm."""
+        image, data = self._read(path, detector)
+        steps = []
+        for axis in ("x_positions", "y_positions"):
+            pos = np.asarray(data.get(axis) or [], float)
+            if pos.size < 2:
+                raise TrackingError(f"{path} holds no {axis}")
+            steps.append(float(abs(pos[-1] - pos[0]) / (pos.size - 1)))
+        return image, steps[0], steps[1]
+
+    def _read(self, path: str, detector: str):
         response = self.client.send_message({"command": "get_scan_data", "path": path,
                                              "frames": None, "detector": detector,
                                              "region": 0})
@@ -372,7 +392,7 @@ class ClientInstrument:
             image = next(iter(images.values()))
         if image is None:
             raise TrackingError(f"{path} holds no image data")
-        return np.asarray(image)
+        return np.asarray(image), response["data"]
 
     def last_scans(self) -> list[dict]:
         """The last scan of each type the server ran, Image first (its scan dicts)."""
@@ -407,13 +427,16 @@ class TiltSeriesTracker:
     *db* is an ``OrbitDatabase`` or ``OrbitDatabaseClient``; with *sample_id*, each
     centred position is written there as a pending tracked point.  *log_path* gets one
     JSON line per completed angle, so a crashed run still leaves its record.
+    *reference* is called with the first angle and returns the images to recognise the
+    sample by there (``AnchorSession.reference``: the nearest recorded anchor's), or None;
+    without them the first angle takes the object nearest to the predicted position.
     *on_event* is called with ``(kind, data)`` for progress ("angle_start",
     "angle_done", "scan", "warning", "finished").
     """
 
     def __init__(self, instrument, config: TiltSeriesConfig, targets: list[OrbitTarget],
                  db=None, sample_id: int | None = None, log_path: str | None = None,
-                 on_event=None):
+                 on_event=None, reference=None):
         self.inst = instrument
         self.cfg = config
         self.targets = list(targets)
@@ -421,6 +444,7 @@ class TiltSeriesTracker:
         self.sample_id = sample_id
         self.log_path = log_path
         self._on_event = on_event
+        self._reference = reference
         self._stop = threading.Event()
         self._abort_scan = False
         self.cfg.validate()
@@ -454,7 +478,7 @@ class TiltSeriesTracker:
         self._stop.clear()
         t0 = time.time()
         results: list[AngleResult] = []
-        self._ref = None               # (image, offset_y, offset_x) of the last good angle
+        self._ref = None               # Reference: the images of the last good angle
         self._ref_stats = None         # (mu, sigma) of the first "auto" threshold fit
         self._last_stats = None
         self._residual = (0.0, 0.0)    # last measured - predicted, for feed_forward
@@ -526,56 +550,59 @@ class TiltSeriesTracker:
         res.stxm_files.append(path)
 
         if self._ref is None:
-            # No previous angle: centre on the coarse image's mask.
-            thr = self._threshold(coarse)
-            dy, dx = self._mask_shift(coarse, thr, coarse_step)
-            cy, cx = py + dy, px + dx
-            ref, oy, ox = coarse, dy, dx
-            if max(abs(dy), abs(dx)) > cfg.recenter_tol:
-                self._check_stop()
-                ref, path = self._image(cx, cy, coarse=True)
-                res.stxm_files.append(path)
-                oy = ox = 0.0
-            res.threshold = thr
+            self._ref = self._first_reference(i, tgt.angle)
+        previous = self._ref
+        res.threshold = self._threshold(coarse)
+        at = self._find(coarse, coarse_step, previous, "coarse image")
+        cy, cx = py + at.dy, px + at.dx
+        template = at.template or (previous.template if previous else None)
+        # At this angle the coarse image shows the arrangement exactly.
+        scene = Scene(coarse, coarse_step, coarse_step, at.dy, at.dx)
+        dy, dx = at.dy, at.dx
+        if previous is None:
             res.final_confidence = 1.0
         else:
-            ref_img, ref_oy, ref_ox = self._ref
-            sy, sx, conf = imaging.cc_shift(ref_img, coarse, coarse_step, coarse_step)
-            res.cc_confidence = conf
-            if conf < cfg.cc_tol:
-                raise TrackingError(f"coarse image correlation {conf:.2f} is below "
-                                    f"{cfg.cc_tol}: the sample is not where predicted")
-            # The sample sits at (reference offset - shift) from this image's centre.
-            cy, cx = py + ref_oy - sy, px + ref_ox - sx
+            res.cc_confidence = at.scene_score
+            if at.scene_score < SCENE_SURE:
+                self._emit("warning", index=i, message=(
+                    f"uncertain match with the previous angle's image ({at.scene_score:.2f}): "
+                    "check that this is the right object"))
             self._check_stop()
 
             fine, path = self._image(cx, cy, coarse=False)
             res.stxm_files.append(path)
-            thr = self._threshold(fine)
+            res.threshold = self._threshold(fine)
             if self._background_drifted():
                 self._emit("warning", index=i,
                            message="image background changed; retaking the fine image")
                 self._check_stop()
                 fine, path = self._image(cx, cy, coarse=False)
                 res.stxm_files.append(path)
-                thr = self._threshold(fine)
-            dy, dx = self._mask_shift(fine, thr, fine_step)
+                res.threshold = self._threshold(fine)
+            at = self._find(fine, fine_step, Reference(template, scene), "fine image",
+                            within=SCENE_ERROR_UM)
+            dy, dx = at.dy, at.dx
             cy, cx = cy + dy, cx + dx
-            res.threshold = thr
+            template = at.template or template
+            scene.dy, scene.dx = cy - py, cx - px
+            res.final_confidence = at.scene_score if at.score is None else at.score
 
-            if max(abs(dy), abs(dx)) > cfg.recenter_tol:
-                self._check_stop()
-                ref, path = self._image(cx, cy, coarse=True)
-                res.stxm_files.append(path)
-                oy = ox = 0.0
+        if max(abs(dy), abs(dx)) > cfg.recenter_tol:
+            # A centred field shows the most of the surroundings to the next angle.
+            self._check_stop()
+            image, path = self._image(cx, cy, coarse=True)
+            res.stxm_files.append(path)
+            if previous is None:
+                self._threshold(image)
+                at = self._find(image, coarse_step, Reference(template, scene),
+                                "recentred image", within=SCENE_ERROR_UM)
+                cy, cx = cy + at.dy, cx + at.dx
+                template = at.template or template
+                scene = Scene(image, coarse_step, coarse_step, at.dy, at.dx)
             else:
-                ref, oy, ox = coarse, cy - py, cx - px
-            res.final_confidence = imaging.cc_confidence(ref_img, ref)
-            if res.final_confidence < cfg.cc_tol:
-                raise TrackingError(f"after centring, correlation with the previous angle "
-                                    f"is {res.final_confidence:.2f} (< {cfg.cc_tol})")
+                scene = Scene(image, coarse_step, coarse_step, 0.0, 0.0)
 
-        self._ref = (ref, oy, ox)
+        self._ref = Reference(template, scene)
         res.center_y, res.center_x = cy, cx
         # Measured minus model (not minus the fed-forward prediction), so it does not
         # accumulate.  The sample was found there, so however large, it is real.
@@ -609,6 +636,8 @@ class TiltSeriesTracker:
             image = imaging.crop_spiral_image(imaging.amplitude_image(counts))
         else:
             image = imaging.od_image(counts)
+            if self.cfg.stxm_scan.get("spiral"):
+                image[unvisited(imaging.first_frame(counts))] = np.nan
         return image, path
 
     def _ptycho(self, cx, cy) -> str:
@@ -626,12 +655,12 @@ class TiltSeriesTracker:
         :meth:`_background_drifted`.
         """
         if self.cfg.threshold != "auto":
-            return float(self.cfg.threshold) * float(np.max(image))
+            return float(self.cfg.threshold) * float(np.nanmax(image))
         try:
-            thr, mu, sigma = imaging.threshold_from_gaussian(image)
+            thr, mu, sigma = imaging.threshold_from_gaussian(image[np.isfinite(image)])
         except ValueError as e:
             raise TrackingError(str(e)) from e
-        self._last_stats = (mu, sigma)
+        self._last_stats, self._last_threshold = (mu, sigma), thr
         if self._ref_stats is None:
             self._ref_stats = (mu, sigma)
         return thr
@@ -644,13 +673,35 @@ class TiltSeriesTracker:
         tol = self.cfg.thresh_var_tol
         return abs(mu - ref_mu) > tol or abs(sigma - ref_sigma) > tol
 
-    def _mask_shift(self, image, threshold, step):
-        mask = imaging.center_mask(image, threshold, self.cfg.open_kernel,
-                                   self.cfg.close_kernel)
+    def _first_reference(self, i: int, angle: float) -> Reference | None:
+        """The images the first angle finds the sample by: a recorded anchor's."""
+        # Anchor images are optical density; a fiducial is tracked in counts.
+        if self._reference is not None and not self.cfg.align_to_fiducial:
+            ref = self._safe(lambda: self._reference(angle))
+            if ref is not None:
+                return ref
+        self._emit("warning", index=i, message=(
+            "no anchor image to recognise the sample by; taking the object nearest to "
+            "the predicted position"))
+        return None
+
+    def _find(self, image, step, reference, what: str, within: float | None = None):
+        """The sample's Location in *image*: by correlation with *reference*, else the
+        object nearest to the centre.  *within* (µm): it was just found there."""
+        cfg = self.cfg
+        level = None
+        if cfg.threshold == "auto":
+            mu, _ = self._last_stats
+            level = self._last_threshold - mu
         try:
-            return imaging.bounding_box_shift(mask, step, step)
-        except ValueError as e:
-            raise TrackingError(str(e)) from e
+            return locate(image, step, step, reference.template if reference else None,
+                          reference.scene if reference else None,
+                          threshold=0.3 if level is not None else float(cfg.threshold),
+                          level=level, open_kernel=cfg.open_kernel,
+                          close_kernel=cfg.close_kernel, min_score=cfg.cc_tol,
+                          min_scene_score=cfg.cc_tol, within=within)
+        except NotFound as e:
+            raise TrackingError(f"{what}: {e}; the sample is not where predicted") from e
 
     def _set_energy(self) -> None:
         """Put Energy on the series energy before any ZonePlateZ move.

@@ -9,7 +9,7 @@ from pystxmcontrol.utils.tomo_sample import TomoSample, ellipsoid_chord
 
 IDEAL = {"angle_scale": orbit.DEFAULT_SCALE, "angle_offset_deg": 0.0, "coarse_y_gain": 1.0,
          "axis_tilt_deg": [0.0, 0.0], "runout_um": 0.0, "drift_um_per_hour": [0, 0, 0],
-         "focus_offset_um": 0.0}
+         "focus_offset_um": 0.0, "neighbors": []}
 A0, A1, BASE = 1986.0, 13.28, -19501.4
 FE_PEAK = 708.0
 
@@ -71,6 +71,41 @@ class TestObject:
         assert on > off + 0.1
 
 
+class TestNeighbors:
+
+    def test_five_to_ten_microns_away_apart_and_without_iron(self, sample):
+        target, *others = sample._spheroids
+        assert len(others) == 4 and target.particles
+        for i, s in enumerate(others):
+            assert 5.0 <= np.linalg.norm(s.offset) <= 10.0
+            assert not s.particles
+            for other in [target, *others[:i]]:         # bounding spheres do not touch
+                assert np.linalg.norm(s.offset - other.offset) > s.semi.max() + other.semi.max()
+
+    def test_they_ride_on_the_stage_and_leave_the_object_alone(self, sample):
+        alone = TomoSample({"neighbors": []})
+        alone.set_focus_reference(A0, A1, BASE)
+        angle = -30.0
+        cy, sx, z = sample.truth_orbit([angle])
+        assert (cy, sx, z) == alone.truth_orbit([angle])
+        extra = _image(sample, angle, cy[0], sx[0], 0.0, z[0], half=12.0, n=241)[0] \
+            - _image(alone, angle, cy[0], sx[0], 0.0, z[0], half=12.0, n=241)[0]
+        g = np.linspace(-12.0, 12.0, 241)
+        rot = sample._rot(sample.phi(angle))
+        for s in sample._spheroids[1:]:
+            x, y, _ = rot @ s.offset                     # lab; the image is mirrored
+            row, col = np.argmin(np.abs(g + y)), np.argmin(np.abs(g + x))
+            assert extra[row, col] > 0.2
+
+    def test_blur_far_from_focus_does_not_depend_on_the_grid(self, sample):
+        fine, coarse = (TomoSample({"neighbors": []}) for _ in range(2))
+        a, g0, step = coarse._od_map(0, 0.3, FE_PEAK, 0.6)
+        assert step > 0.03
+        # The same integral as in focus: blurring only spreads it.
+        b, _, fine_step = fine._od_map(0, 0.3, FE_PEAK, 0.03)
+        assert a.sum() * step ** 2 == pytest.approx(b.sum() * fine_step ** 2, rel=0.01)
+
+
 class TestOrbit:
 
     def test_ideal_stage_is_the_orbit_model(self):
@@ -89,7 +124,7 @@ class TestOrbit:
 
     @pytest.mark.parametrize("angle", [-55.0, -20.0, 0.0, 35.0, 60.0])
     def test_object_centred_at_the_true_orbit(self, sample, angle):
-        s = TomoSample({**sample.cfg, "n_particles": 0})
+        s = TomoSample({**sample.cfg, "n_particles": 0, "neighbors": []})
         cy, sx, z = s.truth_orbit([angle])
         od, step = _image(s, angle, cy[0], sx[0], 0.0, z[0])
         rows, cols = np.indices(od.shape)
@@ -109,6 +144,8 @@ class TestOrbit:
         assert sharpness(0.0) > 2 * sharpness(10.0)
 
     def test_cross_correlation_sees_a_coarse_y_error(self, sample):
+        sample = TomoSample({"neighbors": []})
+        sample.set_focus_reference(A0, A1, BASE)
         angle, err = 30.0, 1.5
         cy, sx, z = sample.truth_orbit([angle])
         ref, step = _image(sample, angle, cy[0], sx[0], 0.0, z[0])

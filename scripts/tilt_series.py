@@ -5,9 +5,10 @@ measure_orbit_anchors.py recorded under SAMPLE_LABEL, prints the plan (predicted
 CoarseY, SampleX and ZonePlateZ at every angle, with their ±), then at each angle:
 
 1. moves CoarseR, CoarseY and ZonePlateZ to the predicted orbit position;
-2. takes a coarse STXM image there and cross-correlates it with the previous angle's
-   to find where the sample went (the first angle centres on the sample instead);
-3. takes a fine image and centres on the sample;
+2. takes a coarse STXM image there and correlates the whole field with the previous
+   angle's, to find which object is the sample and where it went (the first angle uses
+   the images recorded with the nearest anchor);
+3. takes a fine image and centres on that object alone;
 4. takes the data scan (DATA_SCAN) at the centre;
 5. records the centred position in the orbit database as a tracked point.
 
@@ -46,7 +47,7 @@ TRACKING = dict(
     coarse_range=20.0, coarse_points=100,   # image to find the sample at each angle
     fine_range=12.0, fine_points=80,        # image to centre on it
     threshold=0.3,                          # sample mask: fraction of the image maximum
-    cc_tol=0.6,                             # minimum correlation with the previous angle
+    cc_tol=0.6,                             # minimum match with the previous angle
 )
 APPROVE = True                 # approve the tracked positions into the orbit history
 RETURN_TO = 0.0                # CoarseR at the end
@@ -98,7 +99,7 @@ def on_event(kind, d):
 
 tracker = TiltSeriesTracker(session.inst, config, plan.targets, db=session.db,
                             sample_id=session.sample_id, log_path=LOG_PATH,
-                            on_event=on_event)
+                            on_event=on_event, reference=session.reference)
 outcome = {}
 
 

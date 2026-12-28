@@ -7,8 +7,12 @@ sample (searching outward if the focus is not in the first range), moves ZonePla
 best focus, re-centres, and records the anchor (approved) in the orbit database under
 SAMPLE_LABEL.  Run it again with the same label to add more anchors.
 
-Before running: put CoarseR at 0 (or the first angle) with the sample roughly in view
-and near focus.  The first anchor's search image is centred on START; with START = None,
+Other objects may be in view.  The sample is the object nearest to the centre of the
+first search image; from then on that object is followed by correlation with the nearest
+anchor's images.
+
+Before running: put CoarseR at 0 (or the first angle) with the sample nearest the centre
+of the view and near focus.  The first anchor's search image is centred on START; with START = None,
 on the last scan if the motors have not moved since it, else on the current SampleX and
 CoarseY (not FineY).  Focus starts from the current ZonePlateZ; the second starts where the first ended.  From the third on, each one
 starts from the orbit predicted by the anchors already taken, refitted each time.  If
