@@ -5,7 +5,10 @@ from pystxmcontrol.gui.scanDef import scanRegionDef
 from pystxmcontrol.gui.data_browser_widget import DataBrowserWidget
 from pystxmcontrol.gui.motor_panel import MotorPanelWindow
 from pystxmcontrol.gui.analysis_widget import Analysis2Widget
+from pystxmcontrol.gui.beamline_panel import BeamlinePanelWindow
+from pystxmcontrol.controller.beamline_database import BeamlineDatabaseClient
 from PySide6 import QtWidgets, QtCore, QtGui
+import shiboken6
 import os
 import sys
 import pyqtgraph as pg
@@ -139,8 +142,15 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         # Motor panel (opened via Motor Panel button)
         self._motor_panel = None
 
+        # Staff mode flag and beamline database. The DB lives on the server; access it
+        # over the network so the GUI works without filesystem access to the server.
+        self._is_staff = False
+        self._beamline_db = BeamlineDatabaseClient(self.controller.client)
+
         # Other randos
         self.consoleStr = ''
+        self._proposal_banner_text = ""   # proposal-level warning (lower priority)
+        self._alarm_active = False        # True when an anomaly alarm is showing
         self.static_style = "color: white;"
         self.moving_style = "color: red;"
         self.lineAngle = 0.0
@@ -173,8 +183,10 @@ class MainWindowMVC(QtWidgets.QMainWindow):
 
         # Saved dwell for energy list mode (captured before region widgets are removed)
         self._energy_list_dwell = 1000.0
-        self._saved_multi_energy = []   # saved energy region values while Single Energy is checked
+        self._saved_multi_energy = []   # persistent per-region-index cache of energy values
+        self._multi_energy_count = 1    # region count to restore when leaving Single Energy
         self._single_energy_active = False  # tracks current state to detect transitions
+        self._restoring_multi_energy = False  # guards _saved_multi_energy while regions are rebuilt on single→multi
 
         # Scan parameters
         self.tiled_scan = False
@@ -202,11 +214,20 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         # Track the scan type of the image currently displayed (used to detect mismatches)
         self._displayed_scan_type: str | None = None
         
-        # Load main.json from disk (independent of server connection)
+        # Load main.json from local disk as a fallback (independent of server
+        # connection, e.g. when the server is unreachable).
         self._local_main_config = self._read_main_config_from_disk()
 
         # Initialize the controller
         if self.controller.initialize_client():
+            # The server is authoritative for lastScan: it writes lastScan to its OWN
+            # main.json on every scan (controller.scan) and ships that main_config to the
+            # client via get_config. For a remote GUI, this machine's local main.json is
+            # stale/unrelated, so prefer the server copy when connected.
+            server_cfg = getattr(self.controller.client, 'main_config', None)
+            if isinstance(server_cfg, dict) and server_cfg:
+                import copy
+                self._local_main_config = copy.deepcopy(server_cfg)
             self._populate_combo_boxes()
             self._update_server_address_display()
         else:
@@ -349,6 +370,8 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         self.ui.removeLastImageButton.clicked.connect(self.remove_last_image)
         if hasattr(self.ui, 'compositeImageCheckbox'):
             self.ui.compositeImageCheckbox.stateChanged.connect(self.update_composite_image)
+        if hasattr(self.ui, 'tiledCheckbox'):
+            self.ui.tiledCheckbox.stateChanged.connect(self._on_tiled_checkbox_changed)
         
         # Region controls
         self.ui.scanRegSpinbox.valueChanged.connect(self.update_scan_regions)
@@ -365,7 +388,9 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         self.ui.toggleSingleEnergy.stateChanged.connect(self.toggle_single_energy)
         
         # Proposal controls
-        self.ui.proposalComboBox.activated.connect(lambda idx: self.on_proposal_changed())
+        self.ui.proposalComboBox.activated.connect(
+            lambda idx: QtCore.QTimer.singleShot(0, self.on_proposal_changed)
+        )
         
     def _setup_controller_connections(self):
         """Connect controller signals to view update methods."""
@@ -383,6 +408,9 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         self.controller.estimated_time_updated.connect(self.update_estimated_time_remaining)
         self.controller.motor_scan_updated.connect(self.update_motor_scan_plot)
         self.controller.external_scan_started.connect(self.on_external_scan_started)
+        self.controller.scan_region_geometry_updated.connect(self._populate_ui_from_scan_config)
+        self.controller.shutter_state_changed.connect(self._on_shutter_state_changed)
+        self.controller.scan_pause_changed.connect(self._on_scan_pause_changed)
 
     def _initialize_display(self):
         """Initialize the display elements."""
@@ -434,7 +462,7 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         _logo_filename = (self.controller.client.main_config
                           .get('gui', {}).get('logo', 'als-logo.png'))
         _logo_path = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), '..', '..', 'icons', _logo_filename))
+            os.path.join(os.path.dirname(__file__), 'icons', _logo_filename))
         _logo_pix = QtGui.QPixmap(_logo_path)
         if not _logo_pix.isNull():
             _logo_pix = _logo_pix.scaledToHeight(30, QtCore.Qt.SmoothTransformation)
@@ -453,19 +481,32 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         self._meta_text.setVisible(False)
         self.ui.mainImage.getView().sigRangeChanged.connect(self._reposition_meta_text)
         
-        # Set up default values
-        self.ui.focusRangeEdit.setText('100')
-        self.ui.focusStepsEdit.setText('50')
-        self.ui.lineLengthEdit.setText('10')
-        self.ui.lineAngleEdit.setText('0')
-        self.ui.linePointsEdit.setText('50')
-        
-        # Set default pen color and style (do this early in case it's needed)
+        # Set default pen color and style. This must be created BEFORE the
+        # setText() calls below: those fire textChanged, which reaches
+        # update_line_roi()/_calculate_line_roi() where default_pen is used.
         self.default_pen = pg.mkPen(
             self.pen_colors[0],
             width=3,
             style=self.pen_styles[0]
         )
+
+        # Set up default values. Block signals on the line edits while doing
+        # so: their textChanged handlers (update_line_parameters ->
+        # update_line_roi -> _calculate_line_roi) would otherwise build a
+        # LineSegmentROI now, before the image scene is fully constructed,
+        # which crashes pyqtgraph. Same rationale as _set_line_fields(). The
+        # step sizes / regions / ROIs are set up explicitly just below.
+        self.ui.focusRangeEdit.setText('100')
+        self.ui.focusStepsEdit.setText('50')
+        for _edit in (self.ui.lineLengthEdit, self.ui.lineAngleEdit,
+                      self.ui.linePointsEdit):
+            _edit.blockSignals(True)
+        self.ui.lineLengthEdit.setText('10')
+        self.ui.lineAngleEdit.setText('0')
+        self.ui.linePointsEdit.setText('50')
+        for _edit in (self.ui.lineLengthEdit, self.ui.lineAngleEdit,
+                      self.ui.linePointsEdit):
+            _edit.blockSignals(False)
 
         # Calculate initial step sizes
         self.update_focus_step_size()
@@ -494,6 +535,9 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         # Embed the standalone Analysis2Widget as a new tab
         self._initialize_analysis2_tab()
 
+        # Embed the AI agent panel next to the Console tab
+        self._initialize_intelligence_tab()
+
         # Style the mainPlot
         self._initialize_main_plot()
 
@@ -509,6 +553,19 @@ class MainWindowMVC(QtWidgets.QMainWindow):
             self.ui.A1Edit.setEnabled(False)
         self._refresh_a0_display()
         self._refresh_a1_display()
+
+        # Add Beamline Panel button to the EPU tab
+        self._beamline_panel_btn = QtWidgets.QPushButton("Beamline Panel…")
+        self._beamline_panel_btn.clicked.connect(self._open_beamline_panel)
+        self.ui.epuTab.layout() or self.ui.epuTab.setLayout(
+            QtWidgets.QVBoxLayout(self.ui.epuTab)
+        )
+        # Use a simple absolute-position approach to avoid disrupting the
+        # existing fixed-geometry grid; place the button below the grid widget.
+        self._beamline_panel_btn.setParent(self.ui.epuTab)
+        self._beamline_panel_btn.move(10, 210)
+        self._beamline_panel_btn.resize(160, 28)
+        self._beamline_panel_btn.show()
 
     def _initialize_main_plot(self):
         """Configure mainPlot: custom sig-fig axis, bounding frame, grid, theme."""
@@ -568,6 +625,7 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         layout = QtWidgets.QVBoxLayout(self.ui.tab_13)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.browser_widget)
+        self.browser_widget.send_to_acquisition.connect(self._on_send_to_acquisition)
 
     def _initialize_analysis2_tab(self):
         """Embed Analysis2Widget as a new tab next to the existing Analysis tab."""
@@ -579,6 +637,102 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         """Load a file into the Analysis tab and switch to it."""
         self._analysis2_tab.load_file(filepath)
         self.ui.tabWidget_3.setCurrentWidget(self._analysis2_tab)
+
+    def _on_send_to_acquisition(self, filepath: str):
+        """Load a file into the Acquisition tab (display the image and populate the
+        scan-definition widgets) and switch to it."""
+        self.currentLoadFile = filepath
+        self.load_scan_file()
+        self.ui.tabWidget_3.setCurrentWidget(self.ui.tab_9)
+
+    def _initialize_intelligence_tab(self):
+        """Build the top-level Agent tab: a split panel with the interactive agent on the
+        left and, on the right, a tab stack holding a live image mirror and (eventually)
+        the logbook. Promoting it out of the nested Acquisition sub-tabs gives the agent
+        view far more room, and the mirrored image lets the operator watch the live scan
+        while talking to the agent."""
+        from pystxmcontrol.gui.intelligence_widget import IntelligenceWidget
+        self._intelligence_tab = IntelligenceWidget(parent=self)
+
+        # Right panel: a tab stack. Tab 1 mirrors mainImage (live scan view); tab 2 is a
+        # placeholder for the upcoming logbook feature.
+        self._agent_right_tabs = QtWidgets.QTabWidget()
+
+        # Live image mirror — a second ImageView fed the same frames as mainImage from
+        # update_image_display(). invertY matches mainImage's orientation.
+        self._agent_image = pg.ImageView()
+        self._agent_image.getView().invertY(True)
+        self._agent_right_tabs.addTab(self._agent_image, "Image")
+
+        # Logbook view — the controller's shared LogbookModel feeds this view and (routed
+        # below) the Browser/Analysis "Add to log" buttons and the agent, so all writers
+        # refresh it live. The agent already received this model at construction.
+        from pystxmcontrol.gui.logbook_widget import LogbookWidget
+        self._logbook_model = self.controller.logbook_model
+        self._logbook_widget = LogbookWidget(
+            self._logbook_model,
+            default_dir_provider=self._logbook_default_dir,
+        )
+        self._agent_right_tabs.addTab(self._logbook_widget, "Logbook")
+
+        # Share the model with the existing writers so their "Add to log" routes to the
+        # active logbook (created/opened above) and the view refreshes live.
+        if getattr(self, "browser_widget", None) is not None:
+            self.browser_widget.logbook_model = self._logbook_model
+        if getattr(self, "_analysis2_tab", None) is not None:
+            self._analysis2_tab.logbook_model = self._logbook_model
+
+        # Split agent (left) | right-hand tabs, starting roughly even.
+        self._agent_splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        self._agent_splitter.addWidget(self._intelligence_tab)
+        self._agent_splitter.addWidget(self._agent_right_tabs)
+        self._agent_splitter.setStretchFactor(0, 1)
+        self._agent_splitter.setStretchFactor(1, 1)
+        self._agent_splitter.setSizes([700, 700])
+
+        # Promote to a top-level tab beside Acquisition/Browser.
+        self.ui.tabWidget_3.addTab(self._agent_splitter, "Agent")
+        self.controller.intelligence_suggestion_received.connect(
+            self._intelligence_tab.add_suggestion
+        )
+        self.controller.intelligence_suggestion_received.connect(
+            self._on_intelligence_suggestion
+        )
+        self.controller.task_agent_status.connect(self._intelligence_tab.add_task_status)
+        self.controller.task_agent_done.connect(self._intelligence_tab.add_task_result)
+        self.controller.task_agent_running.connect(self._intelligence_tab.set_task_running)
+        self._intelligence_tab.query_submitted.connect(self._on_agent_query)
+        self._intelligence_tab.action_requested.connect(self._on_agent_action)
+        self._intelligence_tab.cancel_requested.connect(self.controller.cancel_task)
+        self._intelligence_tab.clear_history_requested.connect(self.controller.reset_task_history)
+
+    def _logbook_default_dir(self) -> str:
+        """Default base directory for New/Open logbook dialogs — the browser's current
+        day directory if available, else the user's home."""
+        browser = getattr(self, "browser_widget", None)
+        if browser is not None and hasattr(browser, "current_day_dir"):
+            try:
+                d = browser.current_day_dir()
+                if d:
+                    return d
+            except Exception:
+                pass
+        return os.path.expanduser("~")
+
+    def _on_agent_query(self, text: str):
+        self.controller.send_agent_query(text)
+
+    def _on_agent_action(self, action: str):
+        _action_map = {
+            "open_shutter":  lambda: self.controller.set_gate("open"),
+            "close_shutter": lambda: self.controller.set_gate("closed"),
+            "abort_scan":    lambda: self.controller.cancel_scan(),
+            "move_to_focus": lambda: self.controller.client.move_to_focus(),
+            "clear_alert":   lambda: self._clear_alarm_banner(),
+        }
+        fn = _action_map.get(action)
+        if fn:
+            fn()
 
     def _populate_combo_boxes(self):
         """Populate combo boxes with data from controller."""
@@ -766,8 +920,11 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         """Recreate the range ROI when motor configuration changes."""
         # Remove existing range ROI if it exists
         if self.range_roi is not None:
-            if self.range_roi in self.ui.mainImage.getView().allChildItems():
-                self.ui.mainImage.removeItem(self.range_roi)
+            if shiboken6.isValid(self.range_roi):
+                try:
+                    self.ui.mainImage.removeItem(self.range_roi)
+                except Exception:
+                    pass
             self.range_roi = None
             
         # Create new range ROI
@@ -831,7 +988,10 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         if "Focus" in scan_type and hasattr(self.ui, 'focusCenterEdit'):
             try:
                 motor_positions = self.controller.get_motor_model().get('current_positions', {})
-                zone_plate_z = motor_positions.get('ZonePlateZ', 0)
+                zone_plate_z = motor_positions.get('ZonePlateZ')
+                if zone_plate_z is None:
+                    # Motor position unavailable — use the calibrated zone plate position
+                    zone_plate_z = self.controller.get_image_model().get('zonePlateCalibration', 0.0)
                 self.ui.focusCenterEdit.setText(f"{zone_plate_z:.2f}")
             except Exception:
                 pass
@@ -848,7 +1008,10 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         self._update_roi_for_scan_match()
 
     def on_begin_scan(self):
-        """Handle begin scan button click."""
+        """Handle begin scan button click — starts a scan or toggles pause if one is running."""
+        if self.controller.scanning:
+            self.controller.pause_scan()
+            return
         # First compile scan configuration from UI widgets
         if self.controller.compile_scan_from_view(self):
             # Then start the scan
@@ -861,6 +1024,9 @@ class MainWindowMVC(QtWidgets.QMainWindow):
                 if scan_type:
                     self._local_main_config.setdefault('lastScan', {})[scan_type] = scan_config
                 self._set_scan_ui_state(scanning=True)
+                # Drop to single-image mode for non-composite scans now that the scan is
+                # starting (not earlier, so the composite stays available during setup).
+                self._auto_uncheck_composite_on_start(scan_type)
         else:
             self.show_error_message("Failed to compile scan configuration")
             
@@ -896,7 +1062,20 @@ class MainWindowMVC(QtWidgets.QMainWindow):
             self.ui.scanType.setCurrentIndex(matched_index)
             self.ui.scanType.blockSignals(False)
 
+        # Sync the motor combos to the incoming scan's motors (from scan.json). Without
+        # this, an external scan that uses different motors (e.g. a task-agent OSA scan
+        # after an Image scan) leaves the combos on the old motors, so the next GUI-started
+        # scan would compile and save the wrong motor names into lastScan.
+        resolved_type = self.ui.scanType.itemText(matched_index) if matched_index != -1 else scan_type
+        x_motor, y_motor = self._motors_for_scan_type(resolved_type)
+        if x_motor:
+            self.ui.xMotorCombo.setCurrentText(x_motor)
+        if y_motor:
+            self.ui.yMotorCombo.setCurrentText(y_motor)
+
         self._set_scan_ui_state(scanning=True)
+        # Externally launched (e.g. agent) non-composite scan: drop to single-image mode.
+        self._auto_uncheck_composite_on_start(resolved_type)
 
     def _open_motor_panel(self):
         """Open (or raise) the Motor Panel window."""
@@ -1100,6 +1279,26 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         else:
             return
         self.controller.set_gate(mode)
+
+    def _on_scan_pause_changed(self, paused: bool) -> None:
+        """Update the begin/pause button text when pause state changes."""
+        self.ui.beginScanButton.setText("Resume Scan" if paused else "Pause Scan")
+
+    _GATE_MODE_TO_TEXT = {"open": "Shutter Open", "close": "Shutter Closed", "auto": "Shutter Auto"}
+
+    def _on_shutter_state_changed(self, mode: str) -> None:
+        """Sync the shutter combobox to the actual hardware gate mode."""
+        if not hasattr(self.ui, 'shutterComboBox'):
+            return
+        text = self._GATE_MODE_TO_TEXT.get(mode)
+        if text is None:
+            return
+        cb = self.ui.shutterComboBox
+        idx = cb.findText(text)
+        if idx >= 0 and idx != cb.currentIndex():
+            cb.blockSignals(True)
+            cb.setCurrentIndex(idx)
+            cb.blockSignals(False)
             
     def update_focus_step_size(self):
         """Update focus step size label when range or steps change."""
@@ -1190,12 +1389,10 @@ class MainWindowMVC(QtWidgets.QMainWindow):
             self.controller.handle_motor_config_change(y_motor, "offset", y_current_offset - y)
 
             # Remove crosshairs
-            if self.horizontal_line:
-                self.ui.mainImage.removeItem(self.horizontal_line)
-                self.horizontal_line = None
-            if self.vertical_line:
-                self.ui.mainImage.removeItem(self.vertical_line)
-                self.vertical_line = None
+            self._safe_remove_item(self.ui.mainImage, self.horizontal_line)
+            self.horizontal_line = None
+            self._safe_remove_item(self.ui.mainImage, self.vertical_line)
+            self.vertical_line = None
 
     def beam_to_cursor(self):
         """Move motors to the crosshair (clicked) position."""
@@ -1250,12 +1447,42 @@ class MainWindowMVC(QtWidgets.QMainWindow):
             # Adjust ZonePlateZ offset to bring clicked position to calibration point
             offset_delta = zone_plate_calibration - cursor_focus_z
             new_offset = zone_plate_offset + offset_delta
-            #print(f"[setFocusZ] current offset: {zone_plate_offset}, a0: {a0}, calibrated position: {zone_plate_calibration}, cursor Z: {cursor_focus_z}")
-            #print(f"[setFocusZ] setting ZonePlateZ offset to {new_offset:.3f}")
+
+            if abs(offset_delta) > 100:
+                reply = QtWidgets.QMessageBox.question(
+                    self,
+                    "Large ZonePlateZ offset change",
+                    f"The requested focus correction would change the ZonePlateZ offset by "
+                    f"{offset_delta:.1f} µm (from {zone_plate_offset:.1f} to {new_offset:.1f}).\n\n"
+                    f"This is larger than 100 µm and may indicate an incorrect cursor position.\n\n"
+                    f"Apply anyway?",
+                    QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                    QtWidgets.QMessageBox.StandardButton.No,
+                )
+                if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+                    self.ui.focusToCursorButton.setEnabled(True)
+                    return
+
             self.controller.handle_motor_config_change("ZonePlateZ", "offset", new_offset)
         else:
             # Calibrated A0 path: adjust A0 and SampleZ offset
-            new_a0 = a0 - (zone_plate_calibration - cursor_focus_z)
+            focus_delta = zone_plate_calibration - cursor_focus_z
+
+            if abs(focus_delta) > 100:
+                reply = QtWidgets.QMessageBox.question(
+                    self,
+                    "Large focus correction",
+                    f"The requested focus correction is {focus_delta:.1f} µm.\n\n"
+                    f"This is larger than 100 µm and may indicate an incorrect cursor position.\n\n"
+                    f"Apply anyway?",
+                    QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                    QtWidgets.QMessageBox.StandardButton.No,
+                )
+                if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+                    self.ui.focusToCursorButton.setEnabled(True)
+                    return
+
+            new_a0 = a0 - focus_delta
             sample_z = current_positions.get('SampleZ', 0.0)
             sample_z_offset = motor_info.get('SampleZ', {}).get('offset', 0.0)
             new_sample_z_offset = sample_z_offset + (new_a0 - sample_z)
@@ -1269,12 +1496,10 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         self.controller.move_motor("ZonePlateZ", zone_plate_calibration)
 
         # Remove crosshairs
-        if self.horizontal_line:
-            self.ui.mainImage.removeItem(self.horizontal_line)
-            self.horizontal_line = None
-        if self.vertical_line:
-            self.ui.mainImage.removeItem(self.vertical_line)
-            self.vertical_line = None
+        self._safe_remove_item(self.ui.mainImage, self.horizontal_line)
+        self.horizontal_line = None
+        self._safe_remove_item(self.ui.mainImage, self.vertical_line)
+        self.vertical_line = None
 
         # Switch the combo back to the last image scan type.  on_scan_type_changed
         # fires automatically and then calls _update_roi_for_scan_match, which will
@@ -1285,9 +1510,35 @@ class MainWindowMVC(QtWidgets.QMainWindow):
                 self.ui.scanType.setCurrentIndex(idx)
 
     def toggle_beam_position(self):
-        """Toggle beam position display on image."""
-        # This will be implemented when beam position ROI is created
-        pass
+        """Toggle a small blue marker on the main image at the current SampleX/SampleY.
+
+        When checked, a fixed-pixel-size blue square is drawn on mainImage at the sample
+        stage position and is kept in sync by update_motor_position_display().
+        """
+        if self.ui.showBeamPosition.isChecked():
+            if self.beam_position is None or not shiboken6.isValid(self.beam_position):
+                self.beam_position = pg.ScatterPlotItem(
+                    size=10, pxMode=True, symbol='s',
+                    pen=pg.mkPen(color=(0, 120, 255), width=1.5),
+                    brush=pg.mkBrush(0, 120, 255, 160),
+                )
+                self.beam_position.setZValue(100)  # keep above the image/ROIs
+                self.ui.mainImage.addItem(self.beam_position)
+            self._update_beam_position()
+        else:
+            self._safe_remove_item(self.ui.mainImage, self.beam_position)
+            self.beam_position = None
+
+    def _update_beam_position(self):
+        """Place the beam-position marker at the current SampleX/SampleY motor position."""
+        if self.beam_position is None or not shiboken6.isValid(self.beam_position):
+            return
+        positions = self.controller.get_motor_model().get('current_positions', {})
+        x = positions.get('SampleX')
+        y = positions.get('SampleY')
+        if x is None or y is None:
+            return
+        self.beam_position.setData([float(x)], [float(y)])
 
     def move_to_first_energy(self):
         """Move Energy motor to first energy in energy region list."""
@@ -1466,15 +1717,12 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         self.controller.set_image_display_settings(settings)
         
         # Clear existing plots (including Image X/Y line plots)
-        if self.current_plot:
-            self.ui.mainPlot.removeItem(self.current_plot)
-            self.current_plot = None
-        if self.x_plot:
-            self.ui.mainPlot.removeItem(self.x_plot)
-            self.x_plot = None
-        if self.y_plot:
-            self.ui.mainPlot.removeItem(self.y_plot)
-            self.y_plot = None
+        self._safe_remove_item(self.ui.mainPlot, self.current_plot)
+        self.current_plot = None
+        self._safe_remove_item(self.ui.mainPlot, self.x_plot)
+        self.x_plot = None
+        self._safe_remove_item(self.ui.mainPlot, self.y_plot)
+        self.y_plot = None
 
         # Update to new plot type
         self._update_plot_display()
@@ -1510,11 +1758,16 @@ class MainWindowMVC(QtWidgets.QMainWindow):
     def _update_image_overlays(self, x_range: float, pixel_size=None,
                                dwell=None, energy=None, channel=None):
         """Refresh scale bar size and metadata text from current scan model."""
-        # Scale bar
-        bar_um = round(max(1.0, x_range / 5.0), 1)
+        # Scale bar — pick a "nice" value ~1/5 of x_range
+        _nice = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]
+        target = x_range / 5.0
+        bar_um = min(_nice, key=lambda v: abs(v - target))
         self._main_scale_bar.size = bar_um
         self._main_scale_bar.updateBar()
-        self._main_scale_bar.text.setText(f"{bar_um:g} µm")
+        if bar_um < 1.0:
+            self._main_scale_bar.text.setText(f"{bar_um * 1000:g} nm")
+        else:
+            self._main_scale_bar.text.setText(f"{bar_um:g} µm")
         self._main_scale_bar.setVisible(True)
 
         # Metadata text — two lines
@@ -1578,7 +1831,11 @@ class MainWindowMVC(QtWidgets.QMainWindow):
                 self.ui.harSpin.setValue(int(position))
             except:
                 pass
-                
+
+        # Keep the beam-position marker in sync with the sample stage
+        if motor_name in ("SampleX", "SampleY") and self.beam_position is not None:
+            self._update_beam_position()
+
         # A0/A1 labels are updated by on_a0_changed / handle_motor_config_change,
         # not here — updating them on every motor position message is unnecessary overhead.
             
@@ -1655,9 +1912,10 @@ class MainWindowMVC(QtWidgets.QMainWindow):
 
         # Image scans: lock aspect ratio so physical proportions are preserved.
         # Focus/Spectrum scans: unlock so the image always stretches to fill the viewport.
-        self.ui.mainImage.getView().setAspectLocked(
-            "Focus" not in scan_type and "Spectrum" not in scan_type
-        )
+        aspect_locked = "Focus" not in scan_type and "Spectrum" not in scan_type
+        self.ui.mainImage.getView().setAspectLocked(aspect_locked)
+        if getattr(self, "_agent_image", None) is not None:
+            self._agent_image.getView().setAspectLocked(aspect_locked)
 
         if "Spectrum" in scan_type:
             energies = np.array(image_model.get('energy_list', [700, 720]))
@@ -1690,8 +1948,12 @@ class MainWindowMVC(QtWidgets.QMainWindow):
                 levels = [float(pos_data.min()), float(pos_data.max())]
 
         tiled_scan = self.controller.scan_model.get('tiled', False)
-        composite_on = tiled_scan or (hasattr(self.ui, 'compositeImageCheckbox') and
-                                      self.ui.compositeImageCheckbox.isChecked())
+        checkbox_on = (hasattr(self.ui, 'compositeImageCheckbox') and
+                       self.ui.compositeImageCheckbox.isChecked())
+        # Composite display requires BOTH the box (or a tiled scan) AND a composite-capable
+        # scan type. A Focus/Spectrum/etc. scan therefore never joins the composite even if
+        # the box is still checked, and falls through to single-image display below.
+        composite_on = self._is_composite_scan_type(scan_type) and (tiled_scan or checkbox_on)
 
         if composite_on:
             # Build a unique key for this scan region
@@ -1715,7 +1977,12 @@ class MainWindowMVC(QtWidgets.QMainWindow):
                     img.setImage(image_data.T, autoLevels=False)
                 self.images[image_id] = img
                 self.ui.mainImage.addItem(img)
+            if auto_range:
+                self.ui.mainImage.autoRange()
         else:
+            # Single-image mode (box unchecked, or a non-composite scan type). Hide the
+            # retained composite so it doesn't show behind this image; it stays in memory.
+            self._hide_composite_items()
             # Normal (non-composite) mode — update the main ImageView directly
             if levels is not None:
                 self.ui.mainImage.setImage(
@@ -1737,8 +2004,28 @@ class MainWindowMVC(QtWidgets.QMainWindow):
                     scale=image_scale
                 )
 
+        # Mirror the latest frame into the Agent tab's image view (best-effort).
+        self._mirror_to_agent_image(image_data.T, pos, image_scale, levels, auto_range)
+
         # Disable ROI if the newly arrived image doesn't match the selected scan type
         self._update_roi_for_scan_match()
+
+    def _mirror_to_agent_image(self, arr, pos, scale, levels, auto_range):
+        """Show the latest live frame in the Agent tab's image mirror so the operator can
+        watch the scan while interacting with the agent. Best-effort — a failure here must
+        never disrupt the primary mainImage display."""
+        view = getattr(self, "_agent_image", None)
+        if view is None:
+            return
+        try:
+            if levels is not None:
+                view.setImage(arr, autoRange=auto_range, autoLevels=False, levels=levels,
+                              autoHistogramRange=auto_range, pos=pos, scale=scale)
+            else:
+                view.setImage(arr, autoRange=auto_range, autoLevels=False,
+                              autoHistogramRange=auto_range, pos=pos, scale=scale)
+        except Exception:
+            pass
 
     def update_scan_progress_display(self, progress_info: str):
         """Update scan progress display."""
@@ -1871,12 +2158,10 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         """Update UI elements based on scan type.  This function is called when the ui.scanType
         index is changed."""
         # Clear crosshairs
-        if self.horizontal_line is not None:
-            self.ui.mainImage.removeItem(self.horizontal_line)
-            self.horizontal_line = None
-        if self.vertical_line is not None:
-            self.ui.mainImage.removeItem(self.vertical_line)
-            self.vertical_line = None
+        self._safe_remove_item(self.ui.mainImage, self.horizontal_line)
+        self.horizontal_line = None
+        self._safe_remove_item(self.ui.mainImage, self.vertical_line)
+        self.vertical_line = None
             
         # Disable cursor-based buttons initially
         self.ui.motors2CursorButton.setEnabled(False)
@@ -1938,9 +2223,8 @@ class MainWindowMVC(QtWidgets.QMainWindow):
             self.update_focus_step_size()
                 
             # Hide range ROI
-            if self.range_roi is not None:
-                self.ui.mainImage.removeItem(self.range_roi)
-                
+            self._safe_remove_item(self.ui.mainImage, self.range_roi)
+
         elif scan_type == "Line Spectrum":
             # Line spectrum settings
             self.ui.defocusCheckbox.setEnabled(False)
@@ -1969,9 +2253,8 @@ class MainWindowMVC(QtWidgets.QMainWindow):
                 region_widget.setEnabled(False)
                 
             # Hide range ROI
-            if self.range_roi is not None:
-                self.ui.mainImage.removeItem(self.range_roi)
-                
+            self._safe_remove_item(self.ui.mainImage, self.range_roi)
+
         elif "Image" in scan_type:
             # Image scan settings
             self.ui.scanRegSpinbox.setEnabled(True)
@@ -2010,8 +2293,12 @@ class MainWindowMVC(QtWidgets.QMainWindow):
                 self.ui.defocusCheckbox.setEnabled(False)
                 
             # Show range ROI if enabled
-            if hasattr(self.ui, 'showRangeFinder') and self.ui.showRangeFinder.isChecked() and self.range_roi is not None:
-                self.ui.mainImage.addItem(self.range_roi)
+            if hasattr(self.ui, 'showRangeFinder') and self.ui.showRangeFinder.isChecked():
+                if self.range_roi is not None and shiboken6.isValid(self.range_roi):
+                    try:
+                        self.ui.mainImage.addItem(self.range_roi)
+                    except Exception:
+                        pass
                 
         elif scan_type == "Single Motor":
             # Single motor settings
@@ -2082,8 +2369,9 @@ class MainWindowMVC(QtWidgets.QMainWindow):
             except (ValueError, AttributeError):
                 pass
 
-        # Basic scan controls
-        self.ui.beginScanButton.setEnabled(not scanning)
+        # Basic scan controls — begin button stays enabled; text shows current action
+        self.ui.beginScanButton.setEnabled(True)
+        self.ui.beginScanButton.setText("Pause Scan" if scanning else "Begin Scan")
         self.ui.cancelButton.setEnabled(scanning)
         self.ui.scanType.setEnabled(not scanning)
         self.ui.scanRegSpinbox.setEnabled(not scanning)
@@ -2094,6 +2382,10 @@ class MainWindowMVC(QtWidgets.QMainWindow):
             self.ui.compositeImageCheckbox.setEnabled(not scanning)
         self.ui.removeLastImageButton.setEnabled(not scanning)
         self.ui.clearImageButton.setEnabled(not scanning)
+
+        # Data browser: block sending a stored scan to Acquisition while a scan is running.
+        if hasattr(self, 'browser_widget'):
+            self.browser_widget.set_scanning(scanning)
         if hasattr(self.ui, 'firstEnergyButton'):
             self.ui.firstEnergyButton.setEnabled(not scanning)
         self.ui.toggleSingleEnergy.setEnabled(not scanning)
@@ -2134,10 +2426,8 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         
     def _update_crosshair(self, x: float, y: float):
         """Update crosshair position on image."""
-        if self.horizontal_line:
-            self.ui.mainImage.removeItem(self.horizontal_line)
-        if self.vertical_line:
-            self.ui.mainImage.removeItem(self.vertical_line)
+        self._safe_remove_item(self.ui.mainImage, self.horizontal_line)
+        self._safe_remove_item(self.ui.mainImage, self.vertical_line)
             
         pen = pg.mkPen(color=(0, 255, 0), width=1, style=QtCore.Qt.SolidLine)
         self.horizontal_line = pg.InfiniteLine(pos=y, angle=0, pen=pen)
@@ -2269,12 +2559,10 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         want_y = plot_type in ("Image Y", "Image XY")
 
         # Remove stale line plots
-        if self.x_plot:
-            self.ui.mainPlot.removeItem(self.x_plot)
-            self.x_plot = None
-        if self.y_plot:
-            self.ui.mainPlot.removeItem(self.y_plot)
-            self.y_plot = None
+        self._safe_remove_item(self.ui.mainPlot, self.x_plot)
+        self.x_plot = None
+        self._safe_remove_item(self.ui.mainPlot, self.y_plot)
+        self.y_plot = None
 
         channel_key = image_model.get('channel_key', 'default')
 
@@ -2331,42 +2619,59 @@ class MainWindowMVC(QtWidgets.QMainWindow):
 
             if "Image" in scan_type or scan_type == "Double Motor":
                 self.ui.scanFileName.setText(self.currentLoadFile.split('/')[-1])
-                image_data = self.nx.data["entry0"]["counts"]["default"]
 
-                # Get image dimensions
-                ne, y, x = image_data.shape
-
-                # Get position arrays
-                xpos = self.nx.data['entry0']['xpos']
-                ypos = self.nx.data['entry0']['ypos']
-
-                # Calculate image parameters
-                x_range = xpos.max() - xpos.min()
-                y_range = ypos.max() - ypos.min()
-                x_center = xpos.min() + x_range / 2.
-                y_center = ypos.min() + y_range / 2.
-                x_scale = float(x_range) / float(x)
-                y_scale = float(y_range) / float(y)
-                pos = (x_center - float(x_range) / 2., y_center - float(y_range) / 2.)
-
-                # Update image model
-                image_model = self.controller.get_image_model()
-                image_model.set('x_center', x_center)
-                image_model.set('y_center', y_center)
-                image_model.set('x_range', x_range)
-                image_model.set('y_range', y_range)
-                image_model.set('image_scale', (x_scale, y_scale))
-
-                # Display image (transpose for correct orientation)
-                axes = (0, 2, 1)
-                self.ui.mainImage.setImage(
-                    np.transpose(image_data, axes=axes),
-                    autoRange=True,
-                    autoLevels=True,
-                    autoHistogramRange=True,
-                    pos=pos,
-                    scale=(x_scale, y_scale)
-                )
+                if self.nx.nRegions > 1:
+                    # Multi-region / tiled scan: composite display
+                    self.clear_image()
+                    for ri in range(self.nx.nRegions):
+                        entry = self.nx.data[f'entry{ri}']
+                        counts = entry['counts']
+                        det_key = 'default' if 'default' in counts else next(iter(counts))
+                        img_data = counts[det_key]          # (ne, y, x)
+                        img_2d   = img_data[0]              # first energy, shape (y, x)
+                        xpos = entry['xpos']
+                        ypos = entry['ypos']
+                        x_range_i = float(xpos.max() - xpos.min())
+                        y_range_i = float(ypos.max() - ypos.min())
+                        n_ypx, n_xpx = img_2d.shape
+                        x_scale_i = x_range_i / n_xpx if n_xpx > 0 and x_range_i > 0 else 1.0
+                        y_scale_i = y_range_i / n_ypx if n_ypx > 0 and y_range_i > 0 else 1.0
+                        img_item = pg.ImageItem()
+                        tr = QtGui.QTransform()
+                        tr.scale(x_scale_i, y_scale_i)
+                        tr.translate(float(xpos.min()) / x_scale_i, float(ypos.min()) / y_scale_i)
+                        img_item.setTransform(tr)
+                        img_item.setImage(img_2d.T, autoLevels=True)
+                        self.images[f'loaded:0:{ri}'] = img_item
+                        self.ui.mainImage.addItem(img_item)
+                    self.ui.mainImage.autoRange()
+                else:
+                    # Single region
+                    image_data = self.nx.data["entry0"]["counts"]["default"]
+                    ne, y, x = image_data.shape
+                    xpos = self.nx.data['entry0']['xpos']
+                    ypos = self.nx.data['entry0']['ypos']
+                    x_range = xpos.max() - xpos.min()
+                    y_range = ypos.max() - ypos.min()
+                    x_center = xpos.min() + x_range / 2.
+                    y_center = ypos.min() + y_range / 2.
+                    x_scale = float(x_range) / float(x)
+                    y_scale = float(y_range) / float(y)
+                    pos = (x_center - float(x_range) / 2., y_center - float(y_range) / 2.)
+                    image_model = self.controller.get_image_model()
+                    image_model.set('x_center', x_center)
+                    image_model.set('y_center', y_center)
+                    image_model.set('x_range', x_range)
+                    image_model.set('y_range', y_range)
+                    image_model.set('image_scale', (x_scale, y_scale))
+                    self.ui.mainImage.setImage(
+                        np.transpose(image_data, axes=(0, 2, 1)),
+                        autoRange=True,
+                        autoLevels=True,
+                        autoHistogramRange=True,
+                        pos=pos,
+                        scale=(x_scale, y_scale)
+                    )
 
                 # Update scan type
                 if scan_type in [item.strip() for item in [self.ui.scanType.itemText(i) for i in range(self.ui.scanType.count())]]:
@@ -2379,14 +2684,20 @@ class MainWindowMVC(QtWidgets.QMainWindow):
                     entry = self.nx.data[f'entry{ri}']
                     xp = np.atleast_1d(entry['xpos']).flatten()
                     yp = np.atleast_1d(entry['ypos']).flatten()
-                    xr = float(xp.max() - xp.min())
-                    yr = float(yp.max() - yp.min())
-                    xc = float(xp.min() + xr / 2.0)
-                    yc = float(yp.min() + yr / 2.0)
+                    # xp/yp are actual pixel-center positions, so their span is the distance
+                    # between the first and last pixel centers = (N-1)*step — the "scan
+                    # routine" range. The scan-region widget expects the full field (N*step),
+                    # which is one pixel larger, so add one step to convert.
+                    x_span = float(xp.max() - xp.min())
+                    y_span = float(yp.max() - yp.min())
                     nx_pts = int(xp.size)
                     ny_pts = int(yp.size)
-                    xs = float(entry.get('xstepsize', xr / nx_pts if nx_pts > 1 else xr))
-                    ys = float(entry.get('ystepsize', yr / ny_pts if ny_pts > 1 else yr))
+                    xs = float(entry.get('xstepsize', x_span / (nx_pts - 1) if nx_pts > 1 else x_span))
+                    ys = float(entry.get('ystepsize', y_span / (ny_pts - 1) if ny_pts > 1 else y_span))
+                    xr = x_span + xs   # full-field (widget) range = N*step
+                    yr = y_span + ys
+                    xc = float(xp.min() + x_span / 2.0)
+                    yc = float(yp.min() + y_span / 2.0)
                     scan_regions_cfg[f'Region{ri + 1}'] = {
                         'xCenter': round(xc, 4), 'yCenter': round(yc, 4),
                         'xRange':  round(xr, 4), 'yRange':  round(yr, 4),
@@ -2415,6 +2726,34 @@ class MainWindowMVC(QtWidgets.QMainWindow):
                     scan_type=scan_type,
                 )
 
+                # Refresh the mainImage metadata overlay to match the loaded file.
+                # (_update_image_overlays reads proposal/sample/scan_type from the
+                # scan_model, so update those first.)
+                try:
+                    m = self.controller.scan_model
+                    m.set('proposal', self.nx.meta.get('proposal', ''))
+                    m.set('sample', self.nx.meta.get('sample_description', ''))
+                    m.set('scan_type', scan_type)
+
+                    # overall displayed x-range across all regions (µm)
+                    x_min = min(float(np.atleast_1d(self.nx.data[f'entry{ri}']['xpos']).min())
+                                for ri in range(self.nx.nRegions))
+                    x_max = max(float(np.atleast_1d(self.nx.data[f'entry{ri}']['xpos']).max())
+                                for ri in range(self.nx.nRegions))
+                    overlay_x_range = x_max - x_min
+
+                    xp0 = np.atleast_1d(self.nx.data['entry0']['xpos']).flatten()
+                    pixel_size = float(xp0[1] - xp0[0]) if xp0.size > 1 else None
+                    self._update_image_overlays(
+                        overlay_x_range,
+                        pixel_size=pixel_size,
+                        dwell=dwell_val,
+                        energy=float(energy_arr[0]) if energy_arr.size else None,
+                        channel='default',
+                    )
+                except Exception as e:
+                    print(f"Could not update image overlay from file: {e}")
+
             elif scan_type == "Single Motor":
                 self.ui.scanFileName.setText(self.currentLoadFile.split('/')[-1])
                 self.ui.plotType.setCurrentText("Motor Scan")
@@ -2435,6 +2774,9 @@ class MainWindowMVC(QtWidgets.QMainWindow):
             self, 'Save Scan Definition', '', 'JSON Files (*.json);;All Files (*)'
         )
         if filename:
+            # Append .json if the user did not supply an extension
+            if not os.path.splitext(filename)[1]:
+                filename += '.json'
             self.controller.save_scan_definition(filename)
             
     def open_energy_definition(self):
@@ -2445,15 +2787,16 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         if not filename:
             return
         try:
-            import json
-            with open(filename, 'r') as f:
-                data = json.load(f)
-            # Accept either {"energy_regions": {...}} or the raw regions dict
-            if 'energy_regions' in data:
-                cfg = {'energy_regions': data['energy_regions']}
-            else:
-                cfg = {'energy_regions': data}
-            self._populate_ui_from_scan_config(cfg)
+            # Shared reader: accepts either {"energy_regions": {...}} or the raw regions
+            # dict, and is the same one the dashboard and the agents use, so a definition
+            # that loads here loads everywhere.
+            from pystxmcontrol.controller import energy_presets
+            regions = energy_presets.read_energy_regions_json(filename)
+            if regions is None:
+                self.show_error_message(
+                    f"No readable energy regions in: {filename}")
+                return
+            self._populate_ui_from_scan_config({'energy_regions': regions})
         except Exception as e:
             self.show_error_message(f"Failed to open energy definition: {filename}\nError: {str(e)}")
 
@@ -2537,6 +2880,8 @@ class MainWindowMVC(QtWidgets.QMainWindow):
             self._apply_plot_theme(light=True)
         if hasattr(self, '_analysis2_tab'):
             self._analysis2_tab.set_light_theme()
+        if hasattr(self, '_intelligence_tab'):
+            self._intelligence_tab.set_light_theme()
 
     def set_dark_theme(self):
         """Set dark theme."""
@@ -2546,6 +2891,8 @@ class MainWindowMVC(QtWidgets.QMainWindow):
             self._apply_plot_theme(light=False)
         if hasattr(self, '_analysis2_tab'):
             self._analysis2_tab.set_dark_theme()
+        if hasattr(self, '_intelligence_tab'):
+            self._intelligence_tab.set_dark_theme()
 
     # Initialization methods
     def re_init(self):
@@ -2618,45 +2965,61 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         # Update ROIs to match new region count
         self._update_rois_from_regions()
             
+    def _capture_live_energy_regions(self):
+        """Merge the current energy-region widget values into _saved_multi_energy
+        by index, extending but never truncating.
+
+        Keeping the cache per-index and never shrinking it lets the user reduce
+        the region count (or switch to Single Energy) and later grow it back
+        without losing the data they previously entered for the higher regions.
+        """
+        for i, ew in enumerate(self.energy_region_widgets):
+            if not hasattr(ew, 'energyDef'):
+                continue
+            ed = ew.energyDef
+            entry = {
+                'start':      ed.energyStart.text(),
+                'stop':       ed.energyStop.text(),
+                'step':       ed.energyStep.text(),
+                'n_energies': ed.nEnergies.text(),
+                'dwell':      ed.dwellTime.text(),
+            }
+            if i < len(self._saved_multi_energy):
+                self._saved_multi_energy[i] = entry
+            else:
+                self._saved_multi_energy.append(entry)
+
     def update_energy_regions(self):
         """Update energy region widgets."""
         requested_count = self.ui.energyRegSpinbox.value()
         current_count = len(self.energy_region_widgets)
 
-        # Refresh _saved_multi_energy from live widget values so any user edits
-        # to energyStart (or other fields) made since the last single→multi
-        # transition are preserved if the user later toggles Single Energy again.
-        if not self._single_energy_active:
-            refreshed = []
-            for ew in self.energy_region_widgets:
-                if hasattr(ew, 'energyDef'):
-                    ed = ew.energyDef
-                    refreshed.append({
-                        'start':      ed.energyStart.text(),
-                        'stop':       ed.energyStop.text(),
-                        'step':       ed.energyStep.text(),
-                        'n_energies': ed.nEnergies.text(),
-                        'dwell':      ed.dwellTime.text(),
-                    })
-            if refreshed:
-                self._saved_multi_energy = refreshed
+        # Capture any edits to the live (multi-energy) widgets into the cache so
+        # they survive a later region-count change or Single Energy toggle.
+        if not self._single_energy_active and not self._restoring_multi_energy:
+            self._capture_live_energy_regions()
 
         # Add widgets if needed
         while current_count < requested_count:
             widget = energyDefWidget()
             widget.energyDef.regNum.setText(f"Region {current_count + 1}")
 
-            # Default multi-energy values for the new region
-            defaults = {'start': '700', 'stop': '720', 'step': '1',
-                        'n_energies': '21', 'dwell': '1'}
-            widget.energyDef.energyStart.setText(defaults['start'])
-            widget.energyDef.energyStop.setText(defaults['stop'])
-            widget.energyDef.energyStep.setText(defaults['step'])
-            widget.energyDef.nEnergies.setText(defaults['n_energies'])
+            # Prefer previously cached values for this region index so a user who
+            # reduced the region count (or toggled Single Energy) recovers the data
+            # they had entered; fall back to defaults for never-seen regions.
+            if current_count < len(self._saved_multi_energy):
+                values = dict(self._saved_multi_energy[current_count])
+            else:
+                values = {'start': '700', 'stop': '720', 'step': '1',
+                          'n_energies': '21', 'dwell': '1'}
+            widget.energyDef.energyStart.setText(values['start'])
+            widget.energyDef.energyStop.setText(values['stop'])
+            widget.energyDef.energyStep.setText(values['step'])
+            widget.energyDef.nEnergies.setText(values['n_energies'])
 
             if current_count == 0:
                 # Region 1 is the dwell master — connect its return-press to propagate
-                widget.energyDef.dwellTime.setText(defaults['dwell'])
+                widget.energyDef.dwellTime.setText(values['dwell'])
                 widget.energyDef.dwellTime.returnPressed.connect(self._propagate_dwell)
                 widget.energyDef.dwellTime.returnPressed.connect(self.update_estimated_time)
             else:
@@ -2664,39 +3027,40 @@ class MainWindowMVC(QtWidgets.QMainWindow):
                 if self.energy_region_widgets:
                     dwell_val = self.energy_region_widgets[0].energyDef.dwellTime.text()
                 else:
-                    dwell_val = defaults['dwell']
+                    dwell_val = values['dwell']
                 widget.energyDef.dwellTime.setText(dwell_val)
                 widget.energyDef.dwellTime.setEnabled(False)
-                defaults['dwell'] = dwell_val
+                values['dwell'] = dwell_val
 
             widget.regionChanged.connect(self.update_estimated_time)
             self.ui.energyDefWidget.addWidget(widget.widget)
             self.energy_region_widgets.append(widget)
 
-            # While single energy is active, save the new region's defaults so
-            # unchecking Single Energy later restores them, then apply single-energy overwrite
+            # Make sure the cache has an entry for this region index, then apply
+            # the single-energy overwrite if Single Energy is currently active.
+            if current_count < len(self._saved_multi_energy):
+                self._saved_multi_energy[current_count] = values
+            else:
+                self._saved_multi_energy.append(values)
             if self._single_energy_active:
-                self._saved_multi_energy.append(defaults)
                 widget.setSingleEnergy()
                 ed = widget.energyDef
                 ed.energyStep.setText("1")
                 ed.nEnergies.setText("1")
-                ed.energyStop.setText(defaults['start'])
+                ed.energyStop.setText(values['start'])
 
             current_count += 1
 
         # Apply current single energy state to all widgets
         self.toggle_single_energy()
-            
-        # Remove widgets if needed
+
+        # Remove widgets if needed — the cache is intentionally NOT trimmed so the
+        # removed regions' data is preserved for if the count grows again later.
         while current_count > requested_count:
             widget = self.energy_region_widgets.pop()
             self.ui.energyDefWidget.removeWidget(widget.widget)
             widget.widget.deleteLater()
             current_count -= 1
-            # Keep saved list in sync
-            if self._saved_multi_energy:
-                self._saved_multi_energy = self._saved_multi_energy[:current_count]
             
     def _read_main_config_from_disk(self) -> dict:
         """Read main.json from disk without requiring a server connection."""
@@ -2707,6 +3071,20 @@ class MainWindowMVC(QtWidgets.QMainWindow):
                 return json.load(f)
         except Exception:
             return {}
+
+    def _motors_for_scan_type(self, scan_type: str):
+        """Return (x_motor, y_motor) for *scan_type* from scan.json (scanConfig).
+
+        scan.json is authoritative for which motors a scan type drives; lastScan can hold
+        stale motors written by an externally-launched scan (e.g. a task-agent OSA scan run
+        after an Image scan). Returns ('', '') when scan.json does not pin motors for the
+        type (e.g. Single Motor, where the motor is user-selected).
+        """
+        try:
+            cfg = (self.controller.client.scanConfig or {}).get(scan_type, {})
+        except Exception:
+            cfg = {}
+        return cfg.get("x_motor", "") or "", cfg.get("y_motor", "") or ""
 
     def _apply_last_scan(self, scan_type: str):
         """Populate UI widgets with the last-used values for *scan_type* from main.json."""
@@ -2721,12 +3099,16 @@ class MainWindowMVC(QtWidgets.QMainWindow):
             self.toggle_single_energy()
             return
 
-        # Don't restore the proposal — it is the activation gate.
-        self.ui.experimentersLineEdit.setText(last_scan.get("experimenters", ""))
+        # Don't restore the proposal — it is the activation gate. Experimenters is likewise
+        # NOT restored here: it is driven solely by the proposal selection (on_proposal_changed),
+        # so restoring it per scan-type change would overwrite the proposal's participant list.
         self.ui.sampleLineEdit.setText(last_scan.get("sample", ""))
 
-        x_motor = last_scan.get("x_motor", "")
-        y_motor = last_scan.get("y_motor", "")
+        # Motor names come from scan.json (authoritative per type), not lastScan, which can
+        # be stale. Fall back to lastScan only when scan.json doesn't pin motors for the type.
+        x_motor, y_motor = self._motors_for_scan_type(scan_type)
+        x_motor = x_motor or last_scan.get("x_motor", "")
+        y_motor = y_motor or last_scan.get("y_motor", "")
         if x_motor:
             self.ui.xMotorCombo.setCurrentText(x_motor)
         if y_motor:
@@ -2742,6 +3124,7 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         to decide whether to fill z-axis (focus) fields.
         """
         # ── scan regions ──────────────────────────────────────────────────────
+        def _f(v): return f"{v:.3f}"  # 3 decimal places → 0.001 µm (nm) resolution
         scan_regions = config.get("scan_regions", {})
         if scan_regions:
             self.ui.scanRegSpinbox.setValue(len(scan_regions))
@@ -2749,27 +3132,46 @@ class MainWindowMVC(QtWidgets.QMainWindow):
                 if i >= len(self.scan_region_widgets):
                     break
                 w = self.scan_region_widgets[i]
-                w.ui.xCenter.setText(str(region.get("xCenter", 0.0)))
-                w.ui.yCenter.setText(str(region.get("yCenter", 0.0)))
-                w.ui.xRange.setText(str(region.get("xRange", 70.0)))
-                w.ui.yRange.setText(str(region.get("yRange", 70.0)))
+                w.ui.xCenter.setText(_f(region.get("xCenter", 0.0)))
+                w.ui.yCenter.setText(_f(region.get("yCenter", 0.0)))
+                w.ui.xRange.setText(_f(region.get("xRange", 70.0)))
+                w.ui.yRange.setText(_f(region.get("yRange", 70.0)))
                 w.ui.xNPoints.setText(str(region.get("xPoints", 100)))
                 w.ui.yNPoints.setText(str(region.get("yPoints", 100)))
-                w.ui.xStep.setText(str(region.get("xStep", 0.7)))
-                w.ui.yStep.setText(str(region.get("yStep", 0.7)))
+                w.ui.xStep.setText(_f(region.get("xStep", 0.7)))
+                w.ui.yStep.setText(_f(region.get("yStep", 0.7)))
 
             if scan_type and ("Focus" in scan_type or "OSA Focus" in scan_type):
                 first_region = next(iter(scan_regions.values()))
-                if hasattr(self.ui, "focusCenterEdit"):
-                    self.ui.focusCenterEdit.setText(str(first_region.get("zCenter", 0.0)))
-                if hasattr(self.ui, "focusRangeEdit"):
-                    self.ui.focusRangeEdit.setText(str(first_region.get("zRange", 100.0)))
-                if hasattr(self.ui, "focusStepsEdit"):
-                    self.ui.focusStepsEdit.setText(str(first_region.get("zPoints", 50)))
+                if hasattr(self.ui, "focusCenterEdit") and "zCenter" in first_region:
+                    self.ui.focusCenterEdit.setText(_f(first_region["zCenter"]))
+                if hasattr(self.ui, "focusRangeEdit") and "zRange" in first_region:
+                    self.ui.focusRangeEdit.setText(_f(first_region["zRange"]))
+                if hasattr(self.ui, "focusStepsEdit") and "zPoints" in first_region:
+                    self.ui.focusStepsEdit.setText(str(first_region["zPoints"]))
+                # The scanned line maps onto the x-axis fields; populate the Line tab too so an
+                # externally launched (e.g. agent) focus scan fills these like a GUI-launched one.
+                if hasattr(self.ui, "lineLengthEdit") and "xRange" in first_region:
+                    self.ui.lineLengthEdit.setText(_f(first_region["xRange"]))
+                if hasattr(self.ui, "linePointsEdit") and "xPoints" in first_region:
+                    self.ui.linePointsEdit.setText(str(first_region["xPoints"]))
 
         # ── energy regions ────────────────────────────────────────────────────
         energy_regions = config.get("energy_regions", {})
         if energy_regions:
+            # Create and populate widgets for ALL regions regardless of the
+            # current Single Energy state.  Force multi-energy mode first:
+            # while Single Energy is active, the setValue() below triggers
+            # update_energy_regions() → toggle_single_energy(), which collapses
+            # the spinbox back to a single region and drops every region but
+            # the first.  Unchecking (with signals blocked) and clearing
+            # _single_energy_active keeps the widgets from collapsing.
+            self.ui.toggleSingleEnergy.blockSignals(True)
+            self.ui.toggleSingleEnergy.setChecked(False)
+            self.ui.toggleSingleEnergy.blockSignals(False)
+            self._single_energy_active = False
+            self.ui.energyRegSpinbox.setEnabled(True)
+
             self.ui.energyRegSpinbox.setValue(len(energy_regions))
             for i, region in enumerate(energy_regions.values()):
                 if i >= len(self.energy_region_widgets):
@@ -2841,6 +3243,11 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         """Toggle single energy mode for energy regions."""
         is_single_energy = self.ui.toggleSingleEnergy.isChecked()
 
+        # Remember how many regions exist before a single-energy collapse so the
+        # exact same number is restored when Single Energy is unchecked.
+        if is_single_energy and not self._single_energy_active:
+            self._multi_energy_count = max(1, len(self.energy_region_widgets))
+
         if is_single_energy and self.ui.energyListCheckbox.isChecked():
             # Uncheck energy list silently and restore energy region widgets
             self.ui.energyListCheckbox.blockSignals(True)
@@ -2869,32 +3276,35 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         self._single_energy_active = is_single_energy
 
         if transitioning_to_single:
-            # Save the current multi-energy definition before overwriting
-            self._saved_multi_energy = []
-            for energy_widget in self.energy_region_widgets:
+            # Merge the current multi-energy values into the cache before the
+            # widgets get overwritten with single-energy values.  The merge keeps
+            # any cached regions beyond the live widget count (e.g. regions the
+            # user had reduced away) intact.
+            self._capture_live_energy_regions()
+        elif transitioning_to_multi:
+            # Restore the multi-energy regions — both the region COUNT (the number
+            # the user had before the collapse) and the per-region values from the
+            # cache — so the user recovers exactly what they had.
+            n = max(1, self._multi_energy_count)
+            if self.ui.energyRegSpinbox.value() != n:
+                # Recreate the widgets for all regions.  _restoring_multi_energy
+                # keeps update_energy_regions() from overwriting the cache with the
+                # (smaller) live widget set while it rebuilds.
+                self._restoring_multi_energy = True
+                self.ui.energyRegSpinbox.setValue(n)
+                self.update_energy_regions()
+                self._restoring_multi_energy = False
+            for i, energy_widget in enumerate(self.energy_region_widgets):
+                if i >= len(self._saved_multi_energy):
+                    break
                 if hasattr(energy_widget, 'energyDef'):
                     ed = energy_widget.energyDef
-                    self._saved_multi_energy.append({
-                        'start':      ed.energyStart.text(),
-                        'stop':       ed.energyStop.text(),
-                        'step':       ed.energyStep.text(),
-                        'n_energies': ed.nEnergies.text(),
-                        'dwell':      ed.dwellTime.text(),
-                    })
-        elif transitioning_to_multi:
-            # Restore saved multi-energy definition if available
-            if self._saved_multi_energy:
-                for i, energy_widget in enumerate(self.energy_region_widgets):
-                    if i >= len(self._saved_multi_energy):
-                        break
-                    if hasattr(energy_widget, 'energyDef'):
-                        ed = energy_widget.energyDef
-                        saved = self._saved_multi_energy[i]
-                        ed.energyStart.setText(saved['start'])
-                        ed.energyStop.setText(saved['stop'])
-                        ed.energyStep.setText(saved['step'])
-                        ed.nEnergies.setText(saved['n_energies'])
-                        ed.dwellTime.setText(saved['dwell'])
+                    s = self._saved_multi_energy[i]
+                    ed.energyStart.setText(s['start'])
+                    ed.energyStop.setText(s['stop'])
+                    ed.energyStep.setText(s['step'])
+                    ed.nEnergies.setText(s['n_energies'])
+                    ed.dwellTime.setText(s['dwell'])
 
         # When switching to single energy, use current energy motor position as start
         current_energy_str = None
@@ -3010,11 +3420,14 @@ class MainWindowMVC(QtWidgets.QMainWindow):
             self._update_rois_from_regions(reset_to_view=True)
             return
 
-        # Rectangle scans — push FOV bounds into scan region widgets first
+        # Rectangle scans — push FOV bounds into scan region widgets first.
+        # Inset the ROI to 90% of the FOV (centered) so it sits clearly inside
+        # the view instead of hugging the outermost pixels where it's hard to see.
+        FOV_FILL = 0.9
         x_center = (x_min + x_max) / 2.0
         y_center = (y_min + y_max) / 2.0
-        x_range  = x_max - x_min
-        y_range  = y_max - y_min
+        x_range  = (x_max - x_min) * FOV_FILL
+        y_range  = (y_max - y_min) * FOV_FILL
 
         for region_widget in self.scan_region_widgets:
             try:
@@ -3060,18 +3473,18 @@ class MainWindowMVC(QtWidgets.QMainWindow):
 
     def toggle_range_roi_display(self):
         """Toggle range ROI display."""
+        if self.range_roi is None or not shiboken6.isValid(self.range_roi):
+            return
         if self.ui.showRangeFinder.isChecked():
-            if self.range_roi is not None:
-                # Only add if it's not already in the scene
-                if self.range_roi not in self.ui.mainImage.getView().allChildItems():
-                    print("Showing range_roi")
-                    self.ui.mainImage.addItem(self.range_roi)
+            try:
+                self.ui.mainImage.addItem(self.range_roi)
+            except Exception:
+                pass
         else:
-            if self.range_roi is not None:
-                # Only remove if it's currently in the scene
-                if self.range_roi in self.ui.mainImage.getView().allChildItems():
-                    print("Hiding range_roi")
-                    self.ui.mainImage.removeItem(self.range_roi)
+            try:
+                self.ui.mainImage.removeItem(self.range_roi)
+            except Exception:
+                pass
             
     def _update_rois_from_regions(self, *_signal_args, reset_to_view=False):
         """Update ROIs based on current scan region widgets.
@@ -3142,6 +3555,21 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         )
         return roi
             
+    def _set_line_fields(self, length: float, angle: float):
+        """Write the given line length/angle into the Line tab edits without
+        triggering their textChanged handlers (which would clear and recreate
+        the ROI), then refresh the derived step-size label."""
+        if hasattr(self.ui, 'lineLengthEdit'):
+            self.ui.lineLengthEdit.blockSignals(True)
+            self.ui.lineLengthEdit.setText(f"{length:.3f}")
+            self.ui.lineLengthEdit.blockSignals(False)
+        if hasattr(self.ui, 'lineAngleEdit'):
+            self.ui.lineAngleEdit.blockSignals(True)
+            self.ui.lineAngleEdit.setText(f"{angle:.3f}")
+            self.ui.lineAngleEdit.blockSignals(False)
+        self.lineAngle = angle
+        self.update_line_step_size()
+
     def _add_roi_from_region(self, region_widget, index: int, scan_type: str, reset_to_view=False):
         """Add a single ROI from a region widget.
 
@@ -3203,13 +3631,26 @@ class MainWindowMVC(QtWidgets.QMainWindow):
             elif "line" in scan_type.lower():
                 if view_range is not None:
                     # Horizontal line at 90% of the view width, centred vertically
-                    x_half = (x_max_v - x_min_v) * 0.9 / 2
+                    line_len = (x_max_v - x_min_v) * 0.9
+                    x_half = line_len / 2
                     y_mid = (y_min_v + y_max_v) / 2
                     roi = pg.LineSegmentROI(
                         positions=((x_center_v - x_half, y_mid), (x_center_v + x_half, y_mid)),
                         pen=roi_pen,
                         movable=True
                     )
+                    # Sync the Line tab Length/Angle fields and the region widget
+                    # center to the freshly created ROI so they match what is
+                    # displayed before any drag.  The line is horizontal (angle 0),
+                    # so it spans line_len in x and 0 in y.  Without this the fields
+                    # keep showing stale values until the ROI is dragged.
+                    # (setText does not emit regionChanged — that only fires on
+                    # returnPressed — so no disconnect is needed here.)
+                    self._set_line_fields(line_len, 0.0)
+                    region_widget.ui.xCenter.setText(f"{x_center_v:.3f}")
+                    region_widget.ui.yCenter.setText(f"{y_mid:.3f}")
+                    region_widget.ui.xRange.setText(f"{line_len:.3f}")
+                    region_widget.ui.yRange.setText(f"{0.0:.3f}")
                 else:
                     # For line ROIs, use line length and angle parameters
                     try:
@@ -3327,52 +3768,71 @@ class MainWindowMVC(QtWidgets.QMainWindow):
                     region_widget.ui.yRange.setText(f"{abs(dy):.3f}")
 
                     # For line spectrum and focus scans, update the line length and angle edits.
-                    # Block signals to prevent textChanged → update_line_parameters → update_line_roi
-                    # from clearing and recreating the ROI while it is being dragged.
-                    if hasattr(self.ui, 'lineLengthEdit'):
-                        self.ui.lineLengthEdit.blockSignals(True)
-                        self.ui.lineLengthEdit.setText(f"{line_length:.3f}")
-                        self.ui.lineLengthEdit.blockSignals(False)
-                        self.update_line_step_size()
-                    if hasattr(self.ui, 'lineAngleEdit'):
-                        self.ui.lineAngleEdit.blockSignals(True)
-                        self.ui.lineAngleEdit.setText(f"{line_angle:.3f}")
-                        self.ui.lineAngleEdit.blockSignals(False)
+                    # Signals are blocked inside _set_line_fields to prevent textChanged →
+                    # update_line_parameters → update_line_roi from clearing and recreating
+                    # the ROI while it is being dragged.
+                    self._set_line_fields(line_length, line_angle)
 
                     # Reconnect signal
                     region_widget.regionChanged.connect(self._update_rois_from_regions)
                     
         except Exception as e:
             print(f"Error updating region from ROI: {e}")
-            # Reconnect signals in case of error
+            # Reconnect signals in case of error — disconnect first to prevent duplicate connections
             try:
                 if roi_index < len(self.scan_region_widgets):
-                    self.scan_region_widgets[roi_index].regionChanged.connect(self._update_rois_from_regions)
-            except:
+                    w = self.scan_region_widgets[roi_index]
+                    try:
+                        w.regionChanged.disconnect(self._update_rois_from_regions)
+                    except RuntimeError:
+                        pass
+                    w.regionChanged.connect(self._update_rois_from_regions)
+            except Exception:
                 pass
         
+    def _safe_remove_item(self, view, item):
+        """Remove a pyqtgraph item from *view* only if the C++ object is still alive."""
+        if item is None or not shiboken6.isValid(item):
+            return
+        try:
+            view.removeItem(item)
+        except Exception:
+            pass
+
     def _clear_rois(self):
         """Clear all ROIs from display and list."""
         for roi in self.roi_list:
+            if not shiboken6.isValid(roi):
+                continue
             try:
                 roi.sigRegionChanged.disconnect(self._update_region_from_roi)
-            except:
-                pass  # Signal may not be connected
-            if roi in self.ui.mainImage.getView().allChildItems():
+            except RuntimeError:
+                pass
+            try:
                 self.ui.mainImage.removeItem(roi)
+            except Exception:
+                pass
         self.roi_list.clear()
             
     def _show_rois(self):
         """Show ROIs on image."""
         for roi in self.roi_list:
-            if roi not in self.ui.mainImage.getView().allChildItems():
+            if not shiboken6.isValid(roi):
+                continue
+            try:
                 self.ui.mainImage.addItem(roi)
-            
+            except Exception:
+                pass
+
     def _hide_rois(self):
         """Hide ROIs from image."""
         for roi in self.roi_list:
-            if roi in self.ui.mainImage.getView().allChildItems():
+            if not shiboken6.isValid(roi):
+                continue
+            try:
                 self.ui.mainImage.removeItem(roi)
+            except Exception:
+                pass
             
     def toggle_jog_mode(self):
         """Toggle between jog and move mode."""
@@ -3402,9 +3862,8 @@ class MainWindowMVC(QtWidgets.QMainWindow):
             
     def clear_plot(self):
         """Clear the plot."""
-        if self.current_plot:
-            self.ui.mainPlot.removeItem(self.current_plot)
-            self.current_plot = None
+        self._safe_remove_item(self.ui.mainPlot, self.current_plot)
+        self.current_plot = None
         self.controller.get_image_model().clear_monitor_data()
         self.controller.get_image_model().clear_motor_scan_data()
         
@@ -3470,22 +3929,85 @@ class MainWindowMVC(QtWidgets.QMainWindow):
                 scale=(xScale, yScale)
             )
 
+    def _on_tiled_checkbox_changed(self, state):
+        if not hasattr(self.ui, 'compositeImageCheckbox'):
+            return
+        tiled = bool(state)
+        if tiled:
+            self.ui.compositeImageCheckbox.setChecked(True)
+            self.ui.compositeImageCheckbox.setEnabled(False)
+        else:
+            self.ui.compositeImageCheckbox.setEnabled(True)
+
+    # Only full raster Image / Spiral Image scans contribute to the composite overlay. Other
+    # scan types (Focus, Line Spectrum, OSA, Stack, Ptychography, …) display as a single image
+    # and must never be added to — or overlaid by — the composite.
+    _COMPOSITE_SCAN_TYPES = ("Image", "Spiral Image")
+
+    def _is_composite_scan_type(self, scan_type: str) -> bool:
+        return scan_type in self._COMPOSITE_SCAN_TYPES
+
+    def _hide_composite_items(self):
+        """Hide all composite items without discarding them.
+
+        Items stay in self.images (and in the scene, just invisible), so the composite is
+        preserved in memory across an intervening single-image scan (e.g. a Focus scan) and
+        can be shown again by re-checking the composite box. This is the core of letting the
+        composite persist rather than being destroyed.
+        """
+        for item in self.images.values():
+            if shiboken6.isValid(item):
+                item.setVisible(False)
+
+    def _show_composite_items(self):
+        """Show all retained composite items (composite display mode)."""
+        # Clear the single-scan image so it doesn't show behind the composite tiles.
+        try:
+            self.ui.mainImage.getImageItem().clear()
+        except Exception:
+            pass
+        for item in self.images.values():
+            if shiboken6.isValid(item):
+                item.setVisible(True)
+
     def update_composite_image(self):
-        """Toggle composite image display mode."""
+        """Toggle between composite display and single-image display.
+
+        Checked  → show the full composite (all Image / Spiral Image tiles).
+        Unchecked→ single-image mode: show only the most recent image. If a single-image scan
+                   (e.g. Focus) is on the main image item it shows there; otherwise the most
+                   recent composite tile is shown and the rest hidden.
+        Items are only shown/hidden here, never deleted, so toggling is reversible and
+        survives intervening non-composite scans.
+        """
         if not hasattr(self.ui, 'compositeImageCheckbox') or not self.images:
             return
         if self.ui.compositeImageCheckbox.isChecked():
-            # Re-add all composite items (order matters for z-stacking)
-            for item in self.images.values():
-                self.ui.mainImage.removeItem(item)
-            for item in self.images.values():
-                self.ui.mainImage.addItem(item)
+            self._show_composite_items()
         else:
-            # Hide all but the most recent composite item
+            # Show only the most recent composite tile; hide the rest. The else-branch of
+            # update_image_data hides this too when a non-composite scan then displays, so a
+            # Focus scan still shows alone.
             last_key = list(self.images.keys())[-1]
             for key, item in self.images.items():
-                if key != last_key:
-                    self.ui.mainImage.removeItem(item)
+                if shiboken6.isValid(item):
+                    item.setVisible(key == last_key)
+
+    def _auto_uncheck_composite_on_start(self, scan_type: str):
+        """When a non-composite scan STARTS, switch to single-image mode.
+
+        Called on scan start (not on scan-type selection) so the user can keep the composite
+        visible while setting up, e.g., a Focus scan, and only have it drop to the single-scan
+        view once the scan actually runs. Composite-capable scans (Image / Spiral Image) leave
+        the checkbox alone. Unchecking hides the composite but keeps it in memory, so checking
+        the box again restores it.
+        """
+        if not hasattr(self.ui, 'compositeImageCheckbox'):
+            return
+        if self._is_composite_scan_type(scan_type):
+            return
+        # setChecked(False) fires update_composite_image, which hides the retained composite.
+        self.ui.compositeImageCheckbox.setChecked(False)
         
     def _populate_proposal_combobox(self):
         """Populate the proposal combobox with ESAF proposals."""
@@ -3544,15 +4066,17 @@ class MainWindowMVC(QtWidgets.QMainWindow):
                 self.ui.experimentersLineEdit.setText("")
 
             elif selected_index > 0 and selected_index <= len(self.esaf_list):
-                # Valid proposal selected
+                # Valid proposal selected — revoke any prior staff access
+                self._deactivate_staff()
                 try:
                     # Get participant list for this proposal
                     participants = self.participants_list[selected_index - 1]  # -1 because index 0 is "Select a Proposal"
 
-                    # Activate GUI first (on_scan_type_changed inside it overwrites experimentersLineEdit)
+                    # Activate the GUI, then set experimenters from the proposal's participants.
+                    # Experimenters is set ONLY here (proposal selection); _apply_last_scan no
+                    # longer touches it, so scan-type changes won't overwrite this value.
                     self._activate_gui()
                     self._set_warning_banner(None)
-                    # Set experimenters after _activate_gui so it isn't overwritten
                     self.ui.experimentersLineEdit.setText(', '.join(participants))
 
                 except (IndexError, AttributeError) as e:
@@ -3598,8 +4122,15 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         # Enable other controls based on scan type
         self.on_scan_type_changed()
 
+        # Enable the agent command input now that a proposal is active
+        if hasattr(self, '_intelligence_tab'):
+            self._intelligence_tab.set_proposal_active(True)
+
     def _deactivate_gui(self):
         """Deactivate GUI elements when no valid proposal is selected."""
+        # Gate the agent command input until a proposal is selected
+        if hasattr(self, '_intelligence_tab'):
+            self._intelligence_tab.set_proposal_active(False)
         # Disable main scan controls
         if hasattr(self.ui, 'compositeImageCheckbox'):
             self.ui.compositeImageCheckbox.setEnabled(False)
@@ -3623,17 +4154,16 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         self.ui.roiCheckbox.setChecked(False)
 
         # Hide beam position
-        if self.beam_position is not None:
-            if self.beam_position in self.ui.mainImage.getView().allChildItems():
-                self.ui.mainImage.removeItem(self.beam_position)
+        self._safe_remove_item(self.ui.mainImage, self.beam_position)
+        self.beam_position = None
+        if hasattr(self.ui, 'showBeamPosition'):
+            self.ui.showBeamPosition.setChecked(False)
 
         # Remove crosshairs
-        if self.horizontal_line is not None:
-            self.ui.mainImage.removeItem(self.horizontal_line)
-            self.horizontal_line = None
-        if self.vertical_line is not None:
-            self.ui.mainImage.removeItem(self.vertical_line)
-            self.vertical_line = None
+        self._safe_remove_item(self.ui.mainImage, self.horizontal_line)
+        self.horizontal_line = None
+        self._safe_remove_item(self.ui.mainImage, self.vertical_line)
+        self.vertical_line = None
 
         # Disable region widgets
         for reg in self.scan_region_widgets:
@@ -3734,6 +4264,7 @@ class MainWindowMVC(QtWidgets.QMainWindow):
 
     def _activate_staff(self):
         """Activate staff-only controls."""
+        self._is_staff = True
         if hasattr(self.ui, 'A1Edit'):
             self.ui.A1Edit.setEnabled(True)
         if hasattr(self.ui, 'serverAddressEdit'):
@@ -3743,21 +4274,64 @@ class MainWindowMVC(QtWidgets.QMainWindow):
 
     def _deactivate_staff(self):
         """Deactivate staff-only controls."""
+        self._is_staff = False
         if hasattr(self.ui, 'A1Edit'):
             self.ui.A1Edit.setEnabled(False)
         if hasattr(self.ui, 'serverAddressEdit'):
             self.ui.serverAddressEdit.setEnabled(False)
         if hasattr(self.ui, 'serverConnectButton'):
             self.ui.serverConnectButton.setEnabled(False)
+
+    def _open_beamline_panel(self):
+        """Open the Beamline Panel dialog."""
+        dlg = BeamlinePanelWindow(
+            db=self._beamline_db,
+            is_staff=self._is_staff,
+            parent=self,
+        )
+        dlg.exec()
         
+    # Brief display text per anomaly type for the alarm banner
+    _ALARM_TEXT = {
+        "intensity_drop":  "Beam Lost",
+        "intensity_drift": "Signal Drifting",
+        "focus_decline":   "Focus Lost",
+        "daq_timeout":     "DAQ Timeout",
+    }
+
     def _set_warning_banner(self, warning_text):
-        """Set or clear the warning banner."""
-        if warning_text:
+        """Set or clear the proposal-level warning banner (lower priority than alarm)."""
+        self._proposal_banner_text = warning_text or ""
+        if not self._alarm_active:
+            self._apply_banner()
+
+    def _set_alarm_banner(self, anomaly_type: str):
+        """Show a critical alarm on the banner, overriding the proposal warning."""
+        label = self._ALARM_TEXT.get(anomaly_type, "Anomaly Detected")
+        self._alarm_active = True
+        self.ui.warningLabel.setStyleSheet(
+            "color: white; background-color: #c62828; font-weight: bold;"
+        )
+        self.ui.warningLabel.setText(f"⚠  {label}  —  see Agent tab")
+
+    def _clear_alarm_banner(self):
+        """Dismiss the alarm and restore any pending proposal warning."""
+        self._alarm_active = False
+        self._apply_banner()
+
+    def _apply_banner(self):
+        """Render current proposal warning (called when no alarm is active)."""
+        if self._proposal_banner_text:
             self.ui.warningLabel.setStyleSheet("color: red; background-color: yellow")
-            self.ui.warningLabel.setText(warning_text)
+            self.ui.warningLabel.setText(self._proposal_banner_text)
         else:
             self.ui.warningLabel.setStyleSheet("")
             self.ui.warningLabel.setText("")
+
+    def _on_intelligence_suggestion(self, message: dict):
+        """Trigger the alarm banner for critical anomalies."""
+        if message.get("severity") == "critical" and message.get("anomaly_type") != "user_query":
+            self._set_alarm_banner(message.get("anomaly_type", ""))
         
     def test_monitor_plot(self):
         """Test method to add sample monitor data for testing."""

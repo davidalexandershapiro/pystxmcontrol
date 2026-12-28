@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pystxmcontrol"
-version = "1.0"
-description = "Basic GUI for ALS STXM Control"
+version = "1.1"
+description = "Control system for scanning transmission X-ray microscopy (STXM)"
 readme = "README.md"
-requires-python = ">=3.9,<3.13"
+requires-python = ">=3.10"
 license = "BSD-3-Clause"
 license-files = ["LICENSE.txt"]
 authors = [
@@ -19,10 +19,10 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering",
 ]
 
@@ -34,11 +34,12 @@ dependencies = [
     "pyvisa-py",
     "scipy",
     "scikit-image",
+    "tifffile",
     "pyqtdarktheme",
     "pyepics",
     "pyserial",
     "pyzmq",
-    "PySide6==6.8.2.1",
+    "PySide6",
     "matplotlib",
     "h5py",
     "pyqtgraph",
@@ -47,6 +48,12 @@ dependencies = [
     "scikit-learn",
     "PIPython",
     "reportlab",
+    "markdown",
+    "anthropic",
+    "openai",
+    "pydantic>=2.0",
+    "mcp>=2,<3",
+    "httpx",
 ]
 
 [project.optional-dependencies]
@@ -62,6 +69,11 @@ docs = [
     "sphinx>=6.0",
     "sphinx-rtd-theme>=1.2",
 ]
+# The MCP server's SDK (mcp) is now a core dependency; this empty extra keeps
+# `pip install .[mcp]` working. stxmkit_core (the scan-file reader, which replaced
+# pystxm_core) is a git dependency installed separately (see the stxmkit-core
+# install step in docker/Dockerfile), so it is not listed here.
+mcp = []
 
 [project.urls]
 Homepage = "https://github.com/davidalexandershapiro/pystxmcontrol"
@@ -70,15 +82,22 @@ Repository = "https://github.com/davidalexandershapiro/pystxmcontrol.git"
 "Bug Tracker" = "https://github.com/davidalexandershapiro/pystxmcontrol/issues"
 
 [project.scripts]
-stxmcontrol = "pystxmcontrol.gui.main:main"
+stxmcontrol = "pystxmcontrol.gui.dashboard.main:main"
 stxmserver = "pystxmcontrol.controller.server:main"
+stxmanalysis = "pystxmcontrol.gui.dashboard.analysis_app:main"
+stxmbrowser = "pystxmcontrol.gui.dashboard.browser_app:main"
+stxmscripts = "pystxmcontrol.gui.dashboard.script_app:main"
+pystxmcontrol-mcp = "pystxmcontrol.mcp:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["pystxmcontrol*"]
 
 [tool.setuptools.package-data]
-pystxmcontrol = []
+"pystxmcontrol.utils" = ["data/*.csv"]
+"pystxmcontrol.gui" = ["icons/*"]
+"pystxmcontrol.gui.dashboard" = ["script_templates/*.py"]
+"pystxmcontrol.mcp" = ["skills/*.md"]
 
 [tool.setuptools.data-files]
 "pystxmcontrol_cfg" = [

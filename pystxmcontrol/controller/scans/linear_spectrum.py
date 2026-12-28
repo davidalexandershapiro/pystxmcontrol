@@ -7,7 +7,7 @@ scan range and executes a fine scan smaller than the max piezo scan range.
 """
 
 from pystxmcontrol.controller.scans.base_scan import BaseScan
-from pystxmcontrol.controller.scans.scan_utils import doFlyscanLine, terminateFlyscan
+from pystxmcontrol.controller.scans.scan_utils import doFlyscanLine, terminateFlyscan, set_scan_energy
 from numpy import ones
 from time import sleep
 
@@ -89,15 +89,14 @@ class LinearSpectrumScan(BaseScan):
         self.scanInfo["energyIndex"] = energy_index
         self.scanInfo["dwell"] = actual_daq_dwell
 
-        # Move energy motor if multi-energy scan
-        if len(energies) > 1:
-            #this also moves the zone plate to the focus position
-            self.controller.moveMotor(self.scan["energy_motor"], energy)
-        else:
-            # Single energy - just handle autofocus
-            if self.scan.get("autofocus", False):
-                calibrated_pos = self.controller.motors["Energy"]["motor"].calibratedPosition
-                self.controller.moveMotor("ZonePlateZ", calibrated_pos)
+        # Move energy motor (deadband for single-energy) and record actual energy.
+        # A multi-energy move also moves the zone plate to the focus position.
+        set_scan_energy(self.controller, self.scan, self.scanInfo, energy, energies)
+        # Single-energy autofocus (multi-energy tracks the zone plate via the
+        # energy move itself).
+        if len(energies) == 1 and self.scan.get("autofocus", False):
+            calibrated_pos = self.controller.motors["Energy"]["motor"].calibratedPosition
+            self.controller.moveMotor("ZonePlateZ", calibrated_pos)
 
         # Store motor dwell for trajectory setup
         self.scanInfo["_motor_dwell"] = actual_motor_dwell
@@ -159,12 +158,12 @@ class LinearSpectrumScan(BaseScan):
         #     trigger="EXT"
         # )
 
-        if self.controller.daq["default"].meta.get("trigger_mode","line") == "point":
+        if self.scan.get("trigger_mode","line") == "point":
             self.scanInfo["trigger_count"] = self.scanInfo["numLineDAQPoints"]
             self.scanInfo["trigger_samples"] = 1
-        elif self.controller.daq["default"].meta.get("trigger_mode","line") == "line":
+        elif self.scan.get("trigger_mode","line") == "line":
             self.scanInfo["trigger_count"] = 1
-            self.scanInfo["trigger_samples"] = self.scanInfo["numLineDAQPoints"]   
+            self.scanInfo["trigger_samples"] = self.scanInfo["numLineDAQPoints"]
 
         # Configure DAQs
         self.configure_daqs(
@@ -198,11 +197,22 @@ class LinearSpectrumScan(BaseScan):
         coarse_only = self.scanInfo["coarse_only"]
         coarse_offset = 20  # Should be in config
 
+        # A line spectrum stores one line per energy (yPoints=1), so the region's
+        # yPos array collapses to a single point and get_scan_region_geometry
+        # reports yStop == yStart — flattening every line to horizontal.  Take the
+        # true line endpoints from the raw region dict instead so an angled ROI is
+        # scanned along its real diagonal (x already spans correctly: xPoints > 1).
+        region_dict = self.scan["scan_regions"].get(
+            self.scanInfo["scanRegion"], {})
+        x_start = region_dict.get("xStart", geometry["xStart"])
+        x_stop  = region_dict.get("xStop",  geometry["xStop"])
+        y_start = region_dict.get("yStart", geometry["yStart"])
+        y_stop  = region_dict.get("yStop",  geometry["yStop"])
+
         # Move coarse motors to position range in fine motor range
         x_coarse, y_coarse = self.move_coarse_to_range(
             x_motor_name, y_motor_name,
-            geometry["xStart"], geometry["xStop"],
-            geometry["yStart"], geometry["yStop"]
+            x_start, x_stop, y_start, y_stop
         )
 
         # Override coarse for coarse-only scans
@@ -214,11 +224,11 @@ class LinearSpectrumScan(BaseScan):
         # Decompose ranges to get fine coordinates
         _, _, x_start_fine, x_stop_fine = \
             self.controller.motors[x_motor_name]["motor"].decompose_range(
-                geometry["xStart"], geometry["xStop"]
+                x_start, x_stop
             )
-        _, _, y_start_fine, _ = \
+        _, _, y_start_fine, y_stop_fine = \
             self.controller.motors[y_motor_name]["motor"].decompose_range(
-                geometry["yStart"], geometry["yStop"]
+                y_start, y_stop
             )
 
         # Setup trajectory
@@ -228,11 +238,23 @@ class LinearSpectrumScan(BaseScan):
         pixel_dwell = self.scanInfo["_motor_dwell"] / self.scanInfo["oversampling_factor"]
 
         if not coarse_only:
-            # Fine motor trajectory
+            # Fine motor trajectory.  The line may be angled, so BOTH fine motors
+            # move from the true start endpoint to the true stop endpoint (mirrors
+            # linear_focus); using y_start_fine for the stop would flatten every
+            # line to horizontal and ignore the ROI's angle.
             self.setup_motor_trajectory(
                 x_motor_name,
                 start_pos=(x_start_fine, y_start_fine),
-                stop_pos=(x_stop_fine, y_start_fine),
+                stop_pos=(x_stop_fine, y_stop_fine),
+                pixel_count=geometry["xPoints"],
+                pixel_dwell=pixel_dwell,
+                line_mode="continuous",
+                include_return=self.scanInfo["include_return"]
+            )
+            self.setup_motor_trajectory(
+                y_motor_name,
+                start_pos=(x_start_fine, y_start_fine),
+                stop_pos=(x_stop_fine, y_stop_fine),
                 pixel_count=geometry["xPoints"],
                 pixel_dwell=pixel_dwell,
                 line_mode="continuous",
@@ -307,6 +329,8 @@ class LinearSpectrumScan(BaseScan):
 
         if await self.check_abort():
             return await self.handle_abort(region_index, "x_motor", "Flyscan aborted.")
+        if not await self.check_pause():
+            return await self.handle_abort(region_index, "x_motor", "Scan terminated — pause timeout.")
 
         # Move to line position
         #Force the vertical move to use coarse motors for large scans

@@ -7,6 +7,7 @@ import numpy as np
 import qdarktheme
 
 from pystxmcontrol.gui.analysis_widget_UI import Ui_Analysis2Widget
+from pystxmcontrol.gui.stack_files import describe_stack
 from pystxmcontrol.utils.script_recorder import ScriptRecorder, records
 
 
@@ -83,8 +84,43 @@ class Analysis2Widget(QtWidgets.QWidget):
         controller.live_data_ready.connect(self.ui.a2_stack_viewer.recv_live_data)
 
     def load_file(self, filepath: str):
-        """Load a .stxm file directly — called by the browser when a file is selected."""
+        """Load a file sent from the browser ("Send to Analysis").
+
+        A Line Spectrum scan goes to the Line Spectrum tab, which is the only view that
+        can use it: as a stack it is n_energies frames one pixel tall.  Anything else is
+        loaded as a stack.
+        """
+        if self._is_line_spectrum_file(filepath):
+            if self._ls_load_path(filepath):
+                self.ui.a2_workflowTabs.setCurrentWidget(self.ui.a2_tab_metadata)
+            return
         self.ui.a2_stack_viewer.receiveStack(filepath)
+
+    @staticmethod
+    def _is_line_spectrum_file(filepath: str) -> bool:
+        """True for a .stxm file whose recorded scan type is a line spectrum.
+
+        Reads only the scan-type field, so a large stack costs no extra read."""
+        if not str(filepath).lower().endswith(".stxm"):
+            return False
+        import h5py
+        try:
+            with h5py.File(filepath, "r") as f:
+                for path in ("entry0/default/stxm_scan_type",
+                             "entry0/counter0/stxm_scan_type"):
+                    if path in f:
+                        val = np.asarray(f[path][()]).ravel()
+                        val = val[0] if val.size else ""
+                        if isinstance(val, (bytes, np.bytes_)):
+                            val = val.decode()
+                        return "spectrum" in str(val).lower()
+        except Exception:
+            return False
+        return False
+
+    def _ls_tab_active(self) -> bool:
+        tab = self.ui.a2_workflowTabs.currentWidget()
+        return tab is not None and tab.objectName() == "a2_tab_metadata"
 
     # ── Theme ─────────────────────────────────────────────────────────────────
 
@@ -134,6 +170,8 @@ class Analysis2Widget(QtWidgets.QWidget):
     def _setup_connections(self):
         ui = self.ui
         ui.a2_openStackButton.clicked.connect(ui.a2_stack_viewer.getFileName)
+        ui.a2_regionCombo.currentIndexChanged.connect(self._on_a2_region_changed)
+        ui.a2_detectorCombo.currentTextChanged.connect(self._on_a2_detector_changed)
         ui.a2_saveDataButton.clicked.connect(self._on_a2_save_data)
         ui.a2_addToLogButton.clicked.connect(self._on_a2_add_to_log)
         ui.a2_savePngButton.clicked.connect(self._on_a2_save_png)
@@ -168,6 +206,37 @@ class Analysis2Widget(QtWidgets.QWidget):
         ui.a2_nmfDisplayCombo.currentTextChanged.connect(self._on_a2_nmf_display_changed)
         ui.a2_nmfPlotCombo.currentTextChanged.connect(self._on_a2_nmf_plot_changed)
         ui.a2_nmfCalcRGBMapButton.clicked.connect(self._on_a2_nmf_calc_rgb_map)
+
+        # "Add to Log" buttons next to Calculate PCA / Calculate NNMF — log the
+        # cluster map + cluster spectra. Created here (not in the generated UI)
+        # so regenerating the .ui doesn't drop them.
+        self._a2_pcaAddToLogButton = QtWidgets.QPushButton("Add to Log")
+        ui.a2_calc_pca_layout.insertWidget(1, self._a2_pcaAddToLogButton)
+        self._a2_pcaAddToLogButton.clicked.connect(self._on_a2_pca_add_to_log)
+        self._a2_nmfAddToLogButton = QtWidgets.QPushButton("Add to Log")
+        ui.a2_nmf_calc_layout.insertWidget(1, self._a2_nmfAddToLogButton)
+        self._a2_nmfAddToLogButton.clicked.connect(self._on_a2_nmf_add_to_log)
+
+        # Undo for the OD corrections (pre-edge subtraction / detrend), and the
+        # stale-result notes on the PCA/NMF tabs — created here, like the Add to Log
+        # buttons, when the UI class doesn't provide them.
+        if not hasattr(ui, 'a2_undoODCorrectionButton'):
+            ui.a2_undoODCorrectionButton = QtWidgets.QPushButton("Undo")
+            layout = ui.a2_process_buttons_layout
+            layout.insertWidget(layout.indexOf(ui.a2_detrendButton) + 1,
+                                ui.a2_undoODCorrectionButton)
+        ui.a2_undoODCorrectionButton.setEnabled(False)
+        ui.a2_undoODCorrectionButton.setToolTip(
+            "Remove the last pre-edge subtraction / detrend from the optical density")
+        ui.a2_undoODCorrectionButton.clicked.connect(self._on_a2_undo_od_correction)
+        for attr, layout_attr in (('a2_pcaStatusLabel', 'a2_tab_clustering_layout'),
+                                  ('a2_nmfStatusLabel', 'a2_tab_nnmf_layout')):
+            if not hasattr(ui, attr):
+                label = QtWidgets.QLabel()
+                label.setWordWrap(True)
+                getattr(ui, layout_attr).insertWidget(0, label)
+                setattr(ui, attr, label)
+            getattr(ui, attr).setVisible(False)
         ui.a2_workflowTabs.currentChanged.connect(self._on_a2_workflow_tab_changed)
 
         ui.a2_regStartButton.clicked.connect(self._on_a2_reg_start)
@@ -180,6 +249,7 @@ class Analysis2Widget(QtWidgets.QWidget):
         ui.a2_despikeButton.clicked.connect(self._on_a2_despike)
 
         ui.a2_stack_viewer.stack_loaded.connect(self._on_a2_stack_loaded)
+        ui.a2_stack_viewer.frames_changed.connect(self._a2_on_frames_changed)
         ui.a2_stack_viewer.auto_process_done.connect(self._on_a2_auto_process_done)
         ui.a2_stack_viewer.progress_updated.connect(ui.a2_progressBar.setValue)
         ui.a2_imageView.scene.sigMouseMoved.connect(self._on_a2_mouse_moved)
@@ -230,6 +300,164 @@ class Analysis2Widget(QtWidgets.QWidget):
         self._a2_crop_roi = None             # pg.RectROI used for the Crop tool
         self._recorder = ScriptRecorder()
         self._initialize_ls_tab()
+        self._initialize_reg_shift_plot()
+
+    # ── Registration shift / confidence plot ─────────────────────────────────
+
+    _A2_SHIFT_COLORS = {'dx': '#37d7ff', 'dy': '#ffc45e', 'conf': '#8ee06a', 'rejected': '#ff6b5e'}
+
+    def _initialize_reg_shift_plot(self):
+        """Twin-axis plot of the last registration: per-frame shifts (left, px) and
+        NCC confidence (right, sigma above the noise floor).  Only built when the UI
+        provides ``a2_regShiftPlot``."""
+        self._a2_shift_curves = None
+        if not hasattr(self.ui, 'a2_regShiftPlot'):
+            return
+        plot = self.ui.a2_regShiftPlot
+        pi = plot.getPlotItem()
+        pi.setLabel('left', 'Shift', units='px')
+        pi.setLabel('bottom', 'Energy', units='eV')
+        pi.setLabel('right', 'Confidence (σ)')
+        pi.showGrid(x=True, y=True, alpha=0.2)
+        pi.setMouseEnabled(x=False, y=False)
+        pi.hideButtons()
+        legend = pi.addLegend(offset=(8, 4), colCount=3)
+
+        # Confidence lives in its own ViewBox, x-linked to the main one and kept
+        # the same size, so it can have an independent right-hand axis.
+        conf_vb = pg.ViewBox()
+        conf_vb.setMouseEnabled(x=False, y=False)
+        pi.showAxis('right')
+        pi.scene().addItem(conf_vb)
+        pi.getAxis('right').linkToView(conf_vb)
+        conf_vb.setXLink(pi)
+
+        def _sync_views():
+            conf_vb.setGeometry(pi.vb.sceneBoundingRect())
+            conf_vb.linkedViewChanged(pi.vb, conf_vb.XAxis)
+        pi.vb.sigResized.connect(_sync_views)
+
+        def _curve(key, symbol, style=QtCore.Qt.SolidLine):
+            color = self._A2_SHIFT_COLORS[key]
+            return pg.PlotDataItem(pen=pg.mkPen(color, width=1.5, style=style),
+                                   symbol=symbol, symbolSize=6, symbolBrush=color,
+                                   symbolPen=None, connect='finite')
+        dx, dy = _curve('dx', 'o'), _curve('dy', 't')
+        conf = _curve('conf', 's', QtCore.Qt.DashLine)
+        pi.addItem(dx)
+        pi.addItem(dy)
+        conf_vb.addItem(conf)
+        # Frames whose shift was withheld (confidence below threshold), drawn over conf.
+        rejected = pg.ScatterPlotItem(symbol='s', size=7, pen=None,
+                                      brush=pg.mkBrush(self._A2_SHIFT_COLORS['rejected']))
+        conf_vb.addItem(rejected)
+        legend.addItem(dx, 'dx')
+        legend.addItem(dy, 'dy')
+        legend.addItem(conf, 'confidence')
+        legend.addItem(rejected, 'not shifted')
+        self._a2_rejected_pts = rejected
+
+        # Confidence threshold (from a2_regConfThresholdEdit), drawn on the confidence axis.
+        self._a2_conf_threshold_line = pg.InfiniteLine(
+            angle=0, movable=False,
+            pen=pg.mkPen(self._A2_SHIFT_COLORS['rejected'], width=1, style=QtCore.Qt.DotLine))
+        self._a2_conf_threshold_line.hide()
+        conf_vb.addItem(self._a2_conf_threshold_line, ignoreBounds=True)
+        if hasattr(self.ui, 'a2_regConfThresholdEdit'):
+            self.ui.a2_regConfThresholdEdit.textChanged.connect(self._a2_update_conf_threshold_line)
+
+        # Marks the frame currently shown in a2_imageView.
+        self._a2_shift_cursor = pg.InfiniteLine(angle=90, movable=False,
+                                                pen=pg.mkPen((200, 200, 200, 120), width=1))
+        self._a2_shift_cursor.hide()
+        pi.addItem(self._a2_shift_cursor, ignoreBounds=True)
+
+        self._a2_shift_conf_vb = conf_vb
+        self._a2_shift_curves = (dx, dy, conf)
+        self._a2_shift_x = None
+        plot.scene().sigMouseClicked.connect(self._on_a2_shift_plot_clicked)
+
+    def _a2_update_shift_plot(self):
+        """Redraw the shift plot from sv.stack.shifts / shift_confidence (cleared if absent)."""
+        if getattr(self, '_a2_shift_curves', None) is None:
+            return
+        dx_c, dy_c, conf_c = self._a2_shift_curves
+        sv = self.ui.a2_stack_viewer
+        shifts = getattr(sv.stack, 'shifts', None) if sv.haveStack else None
+        if not shifts:
+            for c in self._a2_shift_curves:
+                c.setData([], [])
+            self._a2_rejected_pts.setData([], [])
+            self._a2_shift_x = None
+            self._a2_shift_cursor.hide()
+            self._a2_conf_threshold_line.hide()
+            return
+        # During a live alignment, shifts holds only the frames done so far.
+        s = np.asarray(shifts, dtype=float)
+        k = len(s)
+        n = len(sv.stack.processedFrames)
+        energies = np.asarray(sv.stack.energies if sv.stack.energies is not None else [], dtype=float)
+        x_all = energies if energies.size == n else np.arange(n, dtype=float)
+        x = x_all[:k]
+        self._a2_shift_x = x
+        dy_c.setData(x, s[:, 0])
+        dx_c.setData(x, s[:, 1])
+        conf = getattr(sv.stack, 'shift_confidence', None)
+        if conf is not None and np.isfinite(conf[:k]).any():
+            conf = np.asarray(conf[:k], dtype=float)
+            rejected = getattr(sv.stack, 'shift_rejected', None)
+            rejected = np.zeros(k, bool) if rejected is None else np.asarray(rejected[:k], bool)
+            conf_c.setData(x, conf)
+            self._a2_rejected_pts.setData(x[rejected], conf[rejected])
+            # Anchor at 0 with a >=10 sigma span so an all-noise stack (everything
+            # ~3-5 sigma) reads as uniformly low instead of being stretched to fill.
+            top = max(10., 1.1 * np.nanmax(conf), 1.1 * self._a2_conf_threshold())
+            self._a2_shift_conf_vb.setYRange(0, top, padding=0)
+        else:
+            conf_c.setData([], [])   # modes without a confidence (Affine/Rigid/Homographic)
+            self._a2_rejected_pts.setData([], [])
+        pi = self.ui.a2_regShiftPlot.getPlotItem()
+        pi.enableAutoRange(axis=pg.ViewBox.YAxis)
+        if n > 1:
+            pi.setXRange(x_all.min(), x_all.max())   # full span, so a live run fills in left to right
+        self._a2_update_conf_threshold_line()
+        self._a2_update_shift_cursor(self.ui.a2_imageView.currentIndex)
+
+    def _a2_conf_threshold(self):
+        """Confidence Threshold edit as a float (0 = keep every shift)."""
+        if not hasattr(self.ui, 'a2_regConfThresholdEdit'):
+            return 0.0
+        try:
+            return max(float(self.ui.a2_regConfThresholdEdit.text()), 0.0)
+        except ValueError:
+            return 0.0
+
+    def _a2_update_conf_threshold_line(self, *_):
+        if getattr(self, '_a2_shift_curves', None) is None:
+            return
+        thr = self._a2_conf_threshold()
+        self._a2_conf_threshold_line.setValue(thr)
+        self._a2_conf_threshold_line.setVisible(thr > 0 and self._a2_shift_x is not None)
+
+    def _a2_update_shift_cursor(self, index):
+        x = getattr(self, '_a2_shift_x', None)
+        if x is None or not 0 <= index < len(x):
+            if getattr(self, '_a2_shift_curves', None) is not None:
+                self._a2_shift_cursor.hide()
+            return
+        self._a2_shift_cursor.setValue(x[index])
+        self._a2_shift_cursor.show()
+
+    def _on_a2_shift_plot_clicked(self, event):
+        """Click on the shift plot → show the nearest frame in a2_imageView."""
+        x = self._a2_shift_x
+        if x is None:
+            return
+        vb = self.ui.a2_regShiftPlot.getPlotItem().vb
+        if not vb.sceneBoundingRect().contains(event.scenePos()):
+            return
+        xv = vb.mapSceneToView(event.scenePos()).x()
+        self.ui.a2_imageView.setCurrentIndex(int(np.argmin(np.abs(x - xv))))
 
     # ── Single source of truth for OD frames ─────────────────────────────────
 
@@ -245,8 +473,108 @@ class Analysis2Widget(QtWidgets.QWidget):
         if sv.haveStack:
             sv.stack.odFrames = value
 
+    # ── Dataset lifecycle ────────────────────────────────────────────────────
+    #
+    # sv.stack is the one dataset every tab reads: processedFrames (transmission)
+    # → OD from I0 → the stack's odCorrections (pre-edge subtraction, detrend),
+    # which the stack replays on every OD recompute.  PCA/NMF only read it and keep
+    # their results in stack.pcaResult / stack.nmfResult, stamped with the
+    # odRevision they were computed from.
+    #
+    #   stack_loaded    a new dataset (file, region, detector, reset, crop):
+    #                   _on_a2_stack_loaded resets the per-dataset UI state.
+    #   frames_changed  processedFrames changed in place (filter, undo):
+    #                   _a2_on_frames_changed rebuilds OD, keeps ROIs/I0.
+    #   _a2_dataset_updated()  call after anything that changes OD, to refresh the
+    #                   dataset summary, the undo button and the stale-result notes.
+
+    def _a2_rebuild_od(self):
+        """Re-derive OD from the current processedFrames after they changed.
+
+        I0 is re-measured from the user's I0 selection (ROI, else histogram mask)
+        when there is one, otherwise the stored I0 spectrum is reused.  The stack
+        replays odCorrections, so pre-edge subtraction/detrend survive.  No-op if OD
+        has never been computed for this dataset.
+        """
+        sv = self.ui.a2_stack_viewer
+        st = sv.stack
+        if not sv.haveStack or (st.odFrames is None and st.I0 is None):
+            return
+        try:
+            if any(e['type'] == 'I0' for e in self._a2_rois):
+                self._a2_compute_od()
+                return
+            mask = self._a2_i0_mask
+            if mask is not None and mask.shape == st.processedFrames.shape[1:] and mask.any():
+                self._a2_i0_hist_spectrum = st.processedFrames[:, mask].mean(axis=1)
+                self._a2_compute_od()
+                return
+            st.recomputeOD()
+        except Exception:
+            import traceback
+            traceback.print_exc()
+
+    def _a2_on_frames_changed(self):
+        """processedFrames changed in place (filter, despike, undo): keep the dataset
+        consistent by rebuilding OD from them, and refresh the views.  ROIs and the
+        I0 selection are kept — this is the same dataset, not a new load."""
+        sv = self.ui.a2_stack_viewer
+        if not sv.haveStack:
+            return
+        self._a2_rebuild_od()
+        if self._a2_histogram_mode and self._a2_i0_hist_region is not None:
+            self._a2_update_i0_histogram()
+        self._a2_refresh_image_view()
+        self._a2_update_roi_curves()
+        self._update_a2_scale_bar()
+        self._update_a2_info_panel(sv.ui.verticalSlider.value())
+        self._a2_dataset_updated()
+
+    def _a2_dataset_summary(self):
+        """One-line description of what the Main-tab data is, e.g.
+        'Optical density · pre-edge subtracted 280.0–284.0 eV'."""
+        sv = self.ui.a2_stack_viewer
+        if not sv.haveStack:
+            return ""
+        if not self._a2_od_active():
+            return "Transmission"
+        labels = {'subtractPreEdge': 'pre-edge subtracted',
+                  'detrendPreEdge': 'detrended'}
+        parts = ["Optical density"]
+        for name, kw in sv.stack.odCorrections:
+            parts.append(f"{labels.get(name, name)} "
+                         f"{kw['energy_lo']:.1f}–{kw['energy_hi']:.1f} eV")
+        return " · ".join(parts)
+
+    def _a2_result_status(self, result, what):
+        """Status text for a PCA/NMF result: empty when current, a warning when the
+        OD it was computed from has since changed."""
+        sv = self.ui.a2_stack_viewer
+        if result is None or not sv.haveStack or result.revision == sv.stack.odRevision:
+            return ""
+        return (f"⚠ The optical density has changed since this {what} was "
+                f"calculated. Recalculate to update it.")
+
+    def _a2_dataset_updated(self):
+        """Refresh everything that describes the dataset (see the lifecycle note)."""
+        sv = self.ui.a2_stack_viewer
+        btn = getattr(self.ui, 'a2_undoODCorrectionButton', None)
+        if btn is not None:
+            btn.setEnabled(sv.haveStack and bool(sv.stack.odCorrections))
+        stack = sv.stack if sv.haveStack else None
+        for attr, result, what in (
+                ('a2_pcaStatusLabel', getattr(stack, 'pcaResult', None), 'PCA'),
+                ('a2_nmfStatusLabel', getattr(stack, 'nmfResult', None), 'NMF')):
+            label = getattr(self.ui, attr, None)
+            if label is not None:
+                text = self._a2_result_status(result, what)
+                label.setText(text)
+                label.setVisible(bool(text))
+
     def _on_a2_stack_loaded(self):
-        """Display the full stack in a2_imageView when a stack is loaded."""
+        """A new dataset was loaded (file, region, detector, reset, crop): reset the
+        per-dataset UI state and display it.  In-place changes to the current dataset
+        go through _a2_on_frames_changed instead."""
         if not hasattr(self.ui, 'a2_imageView'):
             return
         sv = self.ui.a2_stack_viewer
@@ -260,10 +588,9 @@ class Analysis2Widget(QtWidgets.QWidget):
                 self.ui.a2_selectI0FromHistogramCheckbox.blockSignals(True)
                 self.ui.a2_selectI0FromHistogramCheckbox.setChecked(False)
                 self.ui.a2_selectI0FromHistogramCheckbox.blockSignals(False)
-        # Sync OD checkbox with sv.stack.odFrames — do NOT clear sv.stack.odFrames here,
-        # because stack_loaded is also emitted after operations that just computed OD
-        # (e.g. autoProcess).  For a fresh file load sv.stack.odFrames is already None
-        # (reset() sets it to None), so the checkbox will be disabled correctly.
+        # Sync OD checkbox with sv.stack.odFrames — do NOT clear sv.stack.odFrames here:
+        # crop keeps the (cropped) OD.  For a fresh file load sv.stack.odFrames is
+        # already None (reset() sets it to None), so the checkbox is disabled correctly.
         has_od = sv.stack.odFrames is not None
         self._a2_i0_mask = None
         self._a2_update_mask_checkbox_state()
@@ -273,13 +600,11 @@ class Analysis2Widget(QtWidgets.QWidget):
             if not has_od:
                 self.ui.a2_odCheckbox.setChecked(False)
             self.ui.a2_odCheckbox.blockSignals(False)
-        # Reset clustering/decomposition combos only when results no longer exist.
-        # stack_loaded fires both on new file load AND after operations (applyPCA, align,
-        # etc.).  For a new load the stack's arrays are None; for a post-op signal they
-        # may still be valid and should not be cleared from the UI.
+        # Reset clustering/decomposition combos only when results no longer exist
+        # (a crop keeps them; stack.reset() clears them).
         stack = sv.stack
-        has_pca = getattr(stack, 'pcaImages', None) is not None
-        has_nmf = getattr(stack, 'nmfMaps', None) is not None
+        has_pca = getattr(stack, 'pcaResult', None) is not None
+        has_nmf = getattr(stack, 'nmfResult', None) is not None
         if hasattr(self.ui, 'a2_clusterImageCombo'):
             if not has_pca:
                 self.ui.a2_clusterImageCombo.setEnabled(False)
@@ -308,9 +633,27 @@ class Analysis2Widget(QtWidgets.QWidget):
             pi.legend = None
         self._a2_clear_all_rois()   # also calls _a2_update_map_button_state via _a2_update_od_checkbox_state
         self._a2_remove_crop_roi()
-        self.ui.a2_drawRoiCheckbox.blockSignals(True)
-        self.ui.a2_drawRoiCheckbox.setChecked(False)
-        self.ui.a2_drawRoiCheckbox.blockSignals(False)
+        self.ui.a2_drawRoiCheckbox.setChecked(True)
+        combo = self.ui.a2_regionCombo
+        combo.blockSignals(True)
+        combo.clear()
+        n = getattr(sv, 'nRegion', 1) or 1
+        for i in range(n):
+            combo.addItem(f"Region {i + 1}")
+        # Use regionSelect.currentIndex() rather than sv.iRegion: when stack_loaded is
+        # emitted from inside reset() (called by changeRegion()), sv.iRegion is still the
+        # old value but regionSelect is already at the new index.
+        combo.setCurrentIndex(sv.ui.regionSelect.currentIndex())
+        combo.setEnabled(n > 1)
+        combo.blockSignals(False)
+        combo = self.ui.a2_detectorCombo
+        combo.blockSignals(True)
+        combo.clear()
+        daqs = getattr(sv.stack, 'daq_list', None) or ["default"]
+        combo.addItems(daqs)
+        combo.setCurrentText(sv.daq)
+        combo.setEnabled(len(daqs) > 1)
+        combo.blockSignals(False)
         self.ui.a2_imageView.setImage(np.ascontiguousarray(frames.transpose(0, 2, 1)))  # → (n_e, nx, ny) for pg slider
         # Seek to the energy index that the stack viewer already has (e.g. from live data)
         energy_idx = sv.ui.verticalSlider.value()
@@ -321,6 +664,8 @@ class Analysis2Widget(QtWidgets.QWidget):
         self._on_a2_roi_changed()
         if hasattr(self.ui, 'a2_selectI0FromHistogramCheckbox'):
             self.ui.a2_selectI0FromHistogramCheckbox.setEnabled(True)
+        self._a2_update_shift_plot()
+        self._a2_dataset_updated()
 
     def _update_a2_info_panel(self, index=0):
         """Populate a2_metadataText with file metadata and the current energy line."""
@@ -383,12 +728,16 @@ class Analysis2Widget(QtWidgets.QWidget):
                 lines.append(f"X motor:       {m('x_motor')}")
             if m('y_motor'):
                 lines.append(f"Y motor:       {m('y_motor')}")
+        else:
+            # No NXstxm header (TIFF, HDR, CXI): describe the data itself instead.
+            lines += describe_stack(sv.stack)
 
         self.ui.a2_metadataText.setPlainText("\n".join(lines))
 
     def _on_a2_frame_changed(self, index, time):
         """Called when the a2_imageView slider moves to a new frame."""
         self._update_a2_info_panel(index)
+        self._a2_update_shift_cursor(index)
 
     def _on_a2_spectrum_mouse_moved(self, pos):
         """Hover on spectrum plot → seek imageView to the nearest energy frame."""
@@ -460,7 +809,10 @@ class Analysis2Widget(QtWidgets.QWidget):
             self._a2_scale_bar.hide()
             return
         dx = getattr(sv.stack, 'xpixelsize', None)
-        if not dx:
+        # A stack whose file recorded no pixel size (a bare TIFF) carries a placeholder
+        # so the analysis maths works; a bar drawn from it would be wrong by an unknown
+        # factor, which on an exported figure is worse than no bar.
+        if not dx or not getattr(sv.stack, 'pixelSizeKnown', True):
             self._a2_scale_bar.hide()
             return
         _, _, nx_pts = sv.stack.processedFrames.shape
@@ -539,6 +891,11 @@ class Analysis2Widget(QtWidgets.QWidget):
         viewport = self.ui.a2_imageView.ui.graphicsView.viewport()
         if obj is not viewport:
             return super().eventFilter(obj, event)
+        # Freehand ROIs belong to the stack view.  The filter stays installed while
+        # "Draw ROI" is checked, so on the Line Spectrum tab it must step aside or it
+        # swallows the drags meant for the spectrum's region selector.
+        if self._ls_tab_active() and not self._a2_drawing:
+            return super().eventFilter(obj, event)
 
         et = event.type()
         gv       = self.ui.a2_imageView.ui.graphicsView
@@ -611,9 +968,11 @@ class Analysis2Widget(QtWidgets.QWidget):
 
         entry = {'roi': roi, 'type': roi_type, 'color': color, 'curve': curve}
         self._a2_rois.append(entry)
-        roi.sigRegionChanged.connect(self._on_a2_roi_changed)
+        # Only the I0 ROI defines the dataset (via OD); Spectrum ROIs just read it.
+        handler = self._on_a2_i0_roi_changed if roi_type == 'I0' else self._on_a2_roi_changed
+        roi.sigRegionChanged.connect(handler)
         self._a2_update_od_checkbox_state()
-        self._on_a2_roi_changed()
+        handler()
 
     def _a2_clear_all_rois(self):
         """Remove every ROI from the image view and spectrum plot."""
@@ -662,6 +1021,7 @@ class Analysis2Widget(QtWidgets.QWidget):
         self._a2_refresh_image_view()
         self.ui.a2_imageView.setCurrentIndex(new_idx)
         self._a2_update_roi_curves()
+        self._a2_dataset_updated()
         return {"energy": energy}
         self._a2_update_od_checkbox_state()
 
@@ -812,12 +1172,53 @@ class Analysis2Widget(QtWidgets.QWidget):
             n_spectrum_rois = sum(1 for e in self._a2_rois if e['type'] == 'Spectrum')
             self.ui.a2_mapButton.setEnabled(2 <= n_spectrum_rois <= 3)
 
+    def _a2_od_active(self):
+        """True iff OD is actually displayable: checkbox checked AND OD data present.
+        This is the single authoritative condition — axis-label code must use it too,
+        or the label and the plotted values can disagree (e.g. after OD computation
+        fails but the checkbox is left checked)."""
+        return (hasattr(self.ui, 'a2_odCheckbox')
+                and self.ui.a2_odCheckbox.isChecked()
+                and self._a2_od_frames is not None)
+
+    def _a2_set_y_axis_od_mode(self, pi, od: bool):
+        """Set the spectrum plot's left axis to OD or Counts display, including SI-prefix state.
+
+        pyqtgraph's AxisItem recomputes its auto-SI-prefix tick scale from the axis's
+        *current* range every time enableAutoSIPrefix() is called — even when disabling
+        it — and the tick values are multiplied by that scale whether the feature is on
+        or off.  Since OD values are typically < 1 and this label has no units, they can
+        land on a x1000-ish rescale with no annotation in the label to reveal it (the
+        annotation IS gated by the flag; the rescale is not).  So disabling is not
+        enough: the scale is pinned to 1 afterwards, and the label redrawn from that.
+        Nothing recomputes it while the feature is off — setRange() and showLabel() both
+        check the flag first — which makes "OD, no rescale" durable.
+
+        setSIPrefixEnableRanges() is a newer AxisItem API that expresses the same thing
+        directly; it is used when present (and the pin still applies either way) because
+        this must not raise on the pyqtgraph the rig has.  It used to be called
+        unguarded: the AttributeError left the Qt slot that calls this — Auto Process
+        finishing, or the OD checkbox toggling — part-done, so the image view kept
+        showing transmission while the checkbox and the spectrum plot said OD.
+        """
+        axis = pi.getAxis('left')
+        if od:
+            if hasattr(axis, 'setSIPrefixEnableRanges'):
+                axis.setSIPrefixEnableRanges(())
+            axis.enableAutoSIPrefix(False)
+            axis.autoSIPrefixScale = 1.0
+            axis.labelUnitPrefix = ''
+            pi.setLabel('left', 'Optical Density')
+        else:
+            if hasattr(axis, 'setSIPrefixEnableRanges'):
+                axis.setSIPrefixEnableRanges(None)
+            pi.setLabel('left', 'Counts')
+            axis.enableAutoSIPrefix(True)
+
     def _a2_get_display_frames(self):
         """Return OD frames when the OD checkbox is active, otherwise raw frames."""
         sv = self.ui.a2_stack_viewer
-        if (hasattr(self.ui, 'a2_odCheckbox')
-                and self.ui.a2_odCheckbox.isChecked()
-                and self._a2_od_frames is not None):
+        if self._a2_od_active():
             return self._a2_od_frames
         return sv.stack.processedFrames
 
@@ -890,15 +1291,11 @@ class Analysis2Widget(QtWidgets.QWidget):
                 entry['curve'].setVisible(not od_on)
         # Update y-axis label and disable SI prefix multiplier for OD (values 0–5)
         pi = self.ui.a2_spectrumPlot.getPlotItem()
-        if od_on:
-            pi.setLabel('left', 'Optical Density')
-            pi.getAxis('left').enableAutoSIPrefix(False)
-        else:
-            pi.setLabel('left', 'Counts')
-            pi.getAxis('left').enableAutoSIPrefix(True)
+        self._a2_set_y_axis_od_mode(pi, self._a2_od_active())
         self._a2_refresh_image_view()
         self._on_a2_roi_changed()
         self._a2_update_norm_button_state()
+        self._a2_dataset_updated()
         # Record only when turning OD on — turning it off is not a scripted action
         if od_on and sv.stack.I0 is not None:
             if hist_bounds is not None:
@@ -960,19 +1357,22 @@ class Analysis2Widget(QtWidgets.QWidget):
             except Exception:
                 pass
 
-    def _on_a2_roi_changed(self):
-        """Recompute spectra for all ROIs using current display frames (raw or OD).
-        If OD is active and the I0 ROI moved, recompute OD first."""
+    def _on_a2_roi_changed(self, *_):
+        """Recompute spectra for all ROIs from the current display frames (raw or OD).
+        Never recomputes OD — only an I0 change does (_on_a2_i0_roi_changed)."""
+        self._a2_update_roi_curves()
+
+    def _on_a2_i0_roi_changed(self, *_):
+        """The I0 ROI was drawn or moved: if OD is on, rebuild it from the new I0
+        (the stack replays the pre-edge/detrend corrections), then redraw."""
         sv = self.ui.a2_stack_viewer
         if not sv.haveStack:
             return
-
-        # If OD is on, I0 ROI movement requires recomputing OD first
         if (hasattr(self.ui, 'a2_odCheckbox')
                 and self.ui.a2_odCheckbox.isChecked()):
             self._a2_compute_od()
             self._a2_refresh_image_view()
-
+            self._a2_dataset_updated()
         self._a2_update_roi_curves()
 
     # ── Analysis2 Registration tab ────────────────────────────────────────────
@@ -1013,45 +1413,51 @@ class Analysis2Widget(QtWidgets.QWidget):
             except ValueError:
                 pass
         reference_idx = self.ui.a2_imageView.currentIndex if align_method == 'reference' else 0
+        confidence_threshold = self._a2_conf_threshold()
 
         sv.progress_updated.emit(0)
         if use_od:
             sv.stack.alignODFrames(sobelFilter=sobel, mode=mode, autocrop=autocrop)
         elif use_custom:
-            sv.stack.alignFramesCustom(
-                mode=mode,
-                align_method=align_method,
-                reference_idx=reference_idx,
-                thresholded=thresholded,
-                threshold=threshold,
-                sobelFilter=sobel,
-                autocrop=autocrop,
-                progress_callback=lambda pct: sv.progress_updated.emit(pct),
-            )
-            has_i0 = (any(e['type'] == 'I0' for e in self._a2_rois)
-                      or self._a2_i0_hist_spectrum is not None)
-            if has_i0:
-                if self._a2_histogram_mode and self._a2_i0_hist_region is not None:
-                    self._a2_update_i0_mask_overlay()
-                else:
-                    self._a2_compute_od()
+            # Redraw the shift plot after every frame; disable Start meanwhile since
+            # processEvents() would otherwise let it be pressed again mid-run.
+            self.ui.a2_regStartButton.setEnabled(False)
+            try:
+                sv.stack.alignFramesCustom(
+                    mode=mode,
+                    align_method=align_method,
+                    reference_idx=reference_idx,
+                    thresholded=thresholded,
+                    threshold=threshold,
+                    sobelFilter=sobel,
+                    autocrop=autocrop,
+                    confidence_threshold=confidence_threshold,
+                    progress_callback=lambda pct: sv.progress_updated.emit(pct),
+                    frame_callback=self._a2_live_shift_update,
+                )
+            finally:
+                self.ui.a2_regStartButton.setEnabled(True)
         else:
             # Affine / Rigid / Homographic — use existing path (no new options apply)
             sv.stack.alignFrames(
                 mode=mode, sobelFilter=sobel, autocrop=autocrop,
                 progress_callback=lambda pct: sv.progress_updated.emit(pct),
             )
-            has_i0 = (any(e['type'] == 'I0' for e in self._a2_rois)
-                      or self._a2_i0_hist_spectrum is not None)
-            if has_i0:
-                self._a2_compute_od()
 
+        # Registered transmission → rebuild OD from it (corrections are replayed).
+        # Aligning the OD frames directly has nothing to rebuild from.
+        if not use_od:
+            if self._a2_histogram_mode and self._a2_i0_hist_region is not None:
+                self._a2_update_i0_histogram()
+            self._a2_rebuild_od()
         sv.progress_updated.emit(100)
         self._update_a2_scale_bar()
         energy_idx = sv.ui.verticalSlider.value()
         self._update_a2_info_panel(energy_idx)
         self._a2_refresh_image_view()
         self._on_a2_roi_changed()
+        self._a2_update_shift_plot()
+        self._a2_dataset_updated()
         if use_od:
             self._recorder.record("align_od_frames",
                                   mode=mode, sobel=sobel, autocrop=autocrop)
@@ -1059,13 +1465,23 @@ class Analysis2Widget(QtWidgets.QWidget):
             self._recorder.record("align_frames_custom",
                                   mode=mode, align_method=align_method,
                                   reference_idx=reference_idx, thresholded=thresholded,
-                                  threshold=threshold, sobel=sobel, autocrop=autocrop)
+                                  threshold=threshold, sobel=sobel, autocrop=autocrop,
+                                  confidence_threshold=confidence_threshold)
         else:
             self._recorder.record("align_frames",
                                   mode=mode, sobel=sobel, autocrop=autocrop)
 
+    def _a2_live_shift_update(self):
+        """frame_callback for alignFramesCustom: show the frames registered so far."""
+        self._a2_update_shift_plot()
+        QtWidgets.QApplication.processEvents()
+
     def _on_a2_reg_undo(self):
-        self.ui.a2_stack_viewer.undoFilter()
+        sv = self.ui.a2_stack_viewer
+        if sv.haveStack:
+            sv.stack.shifts = None             # the plotted registration is being undone
+            sv.stack.shift_confidence = None
+        sv.undoFilter()
 
     # ── Analysis2 Filtering tab ───────────────────────────────────────────────
 
@@ -1107,6 +1523,38 @@ class Analysis2Widget(QtWidgets.QWidget):
 
     # ── Analysis2 Map button ─────────────────────────────────────────────────
 
+    def _on_a2_region_changed(self, index: int):
+        """Switch the active scan region and sync a2_imageView with the new data.
+
+        changeRegion() calls reset() first, and reset() emits stack_loaded before the new
+        region's data is loaded.  We block sv's own signals so that premature emission
+        doesn't update a2_imageView with stale data.  sv.blockSignals() only affects sv
+        itself — sv.ui.regionSelect.currentIndexChanged still fires, so changeRegion()
+        runs fully.  Once it returns, sv.stack has the correct region data and we sync
+        manually.
+        """
+        sv = self.ui.a2_stack_viewer
+        if not sv.haveStack or index < 0:
+            return
+        sv.blockSignals(True)
+        sv.ui.regionSelect.setCurrentIndex(index)  # triggers changeRegion() internally
+        sv.blockSignals(False)
+        self._on_a2_stack_loaded()  # sync a2_imageView now that sv.stack is correct
+
+    def _on_a2_detector_changed(self, daq: str):
+        """Reload the current region from another detector in the file.
+
+        Same signal-blocking pattern as _on_a2_region_changed: changeDetector() goes
+        through reset(), which emits stack_loaded before the new data is in sv.stack.
+        """
+        sv = self.ui.a2_stack_viewer
+        if not sv.haveStack or not daq:
+            return
+        sv.blockSignals(True)
+        sv.changeDetector(daq)
+        sv.blockSignals(False)
+        self._on_a2_stack_loaded()
+
     def _on_a2_map(self):
         """Dispatch to dual-energy or ROI-RGB map depending on energy count."""
         sv = self.ui.a2_stack_viewer
@@ -1145,12 +1593,8 @@ class Analysis2Widget(QtWidgets.QWidget):
         if n < 2:
             return
         rgb = [1] * n + [0] * (3 - n)
-        # rgbMap always fits against stack.filteredImages; if PCA hasn't been run
-        # use the current display frames (OD or transmission) directly.
-        if sv.stack.filteredImages is None:
-            sv.stack.filteredImages = frames
-            sv.stack.nEnergies, sv.stack.nY, sv.stack.nX = frames.shape
-        sv.stack.rgbMap(spectra, rgb)
+        # Fit the frames on screen (OD or transmission) — never a PCA/NMF model.
+        sv.stack.rgbMap(spectra, rgb, frames=frames)
         if sv.stack.rgbImage is not None:
             self.ui.a2_imageView.setImage(
                 np.ascontiguousarray(sv.stack.rgbImage.transpose(1, 0, 2)))
@@ -1168,14 +1612,19 @@ class Analysis2Widget(QtWidgets.QWidget):
             self.ui.a2_odCheckbox.blockSignals(False)
         # Update spectrum plot axis label to match OD display
         pi = self.ui.a2_spectrumPlot.getPlotItem()
-        pi.setLabel('left', 'Optical Density')
-        pi.getAxis('left').enableAutoSIPrefix(False)
+        self._a2_set_y_axis_od_mode(pi, True)
         # Display OD frames in imageView
         frames = sv.stack.odFrames
         self.ui.a2_imageView.setImage(np.ascontiguousarray(frames.transpose(0, 2, 1)))
         energy_idx = sv.ui.verticalSlider.value()
         if energy_idx > 0:
             self.ui.a2_imageView.setCurrentIndex(energy_idx)
+        self._a2_dataset_updated()
+
+    # Auto-I0 fallback: when the user has not selected an I0, Auto Process picks
+    # the brightest (highest-transmission → substrate) pixels of the mean frame,
+    # above this percentile, as the I0 region.  Drawing an I0 ROI overrides it.
+    _A2_AUTO_I0_PERCENTILE = 90
 
     def _on_a2_auto_process(self):
         """Dispatch Auto Process: special pipeline for 2/4/6-energy map scans, else default."""
@@ -1185,7 +1634,110 @@ class Analysis2Widget(QtWidgets.QWidget):
         if len(sv.stack.energies) in (2, 4, 6):
             self._on_a2_map_scan_process()
         else:
-            sv.autoProcess()
+            self._a2_auto_process_default()
+
+    def _a2_auto_process_default(self):
+        """Auto Process through the same code path as the manual Registration/OD
+        controls, so a one-click run is reproducible from the individual tools.
+
+        Pipeline: despike (Filtering-tab parameters) → "Circular Image"
+        registration via ``alignFramesCustom`` (reference-to-frame-0 with the
+        circular field-of-view mask) → OD via the manual I0 machinery.
+
+        This replaces the old ``stackViewer.autoProcess`` path, which diverged in
+        three ways that changed results: it registered every frame to frame 0 via
+        ``registerFrameStack`` with *no* circular mask, cropped differently, and
+        derived I0 from the coarse 5-bin ``getIOMask`` instead of the histogram-mask
+        OD used here.
+        """
+        sv = self.ui.a2_stack_viewer
+        pb = self.ui.a2_progressBar
+        pb.setValue(0)
+        QtWidgets.QApplication.processEvents()
+
+        # ── Step 1: Despike (manual applyDespike path, Filtering-tab params) ──
+        try:
+            kernel = int(self.ui.a2_despikeKernelEdit.text())
+            n_sigma = float(self.ui.a2_despikeNSigmaEdit.text())
+        except (ValueError, AttributeError):
+            kernel, n_sigma = 3, 5
+        sv.applyDespike(kernel, n_sigma)
+        pb.setValue(20)
+        QtWidgets.QApplication.processEvents()
+
+        # ── Step 2: Circular Image registration (manual alignFramesCustom path) ──
+        # Reference-to-frame-0 + circular FOV mask, honouring the Registration
+        # tab's Sobel / Autocrop / Thresholded options.
+        sobel = (hasattr(self.ui, 'a2_regSobelCheckbox')
+                 and self.ui.a2_regSobelCheckbox.isChecked())
+        autocrop = (hasattr(self.ui, 'a2_regAutocropCheckbox')
+                    and self.ui.a2_regAutocropCheckbox.isChecked())
+        thresholded = (hasattr(self.ui, 'a2_regThresholdCheckbox')
+                       and self.ui.a2_regThresholdCheckbox.isChecked())
+        threshold = 0.0
+        if thresholded and hasattr(self.ui, 'a2_regThresholdEdit'):
+            try:
+                threshold = float(self.ui.a2_regThresholdEdit.text())
+            except ValueError:
+                pass
+        sv.stack.alignFramesCustom(
+            mode='manualtranslation',
+            align_method='reference',
+            reference_idx=0,
+            thresholded=thresholded,
+            threshold=threshold,
+            sobelFilter=sobel,
+            autocrop=autocrop,
+            confidence_threshold=self._a2_conf_threshold(),
+            progress_callback=lambda pct: (
+                pb.setValue(20 + int(pct * 0.6)),
+                QtWidgets.QApplication.processEvents(),
+            ),
+            frame_callback=self._a2_update_shift_plot,
+        )
+        self._a2_update_shift_plot()
+        pb.setValue(80)
+        QtWidgets.QApplication.processEvents()
+
+        # ── Step 3: Optical density (manual OD path) ─────────────────────────
+        # Prefer a user-selected I0 (ROI or histogram); otherwise auto-select the
+        # brightest substrate pixels and route them through the same
+        # computeODFromHistogramMask the GUI histogram selector uses.
+        i0_entries = [e for e in self._a2_rois if e['type'] == 'I0']
+        if i0_entries or self._a2_i0_hist_spectrum is not None:
+            self._a2_compute_od()
+        else:
+            # Clear first so a failed auto-I0 leaves odFrames None (the display
+            # handler then no-ops) rather than showing stale, wrong-shape OD.
+            sv.stack.odFrames = None
+            mean_frame = sv.stack.processedFrames.mean(axis=0)
+            nz = mean_frame[mean_frame > 0]
+            if nz.size:
+                thr = np.percentile(nz, self._A2_AUTO_I0_PERCENTILE)
+                try:
+                    sv.stack.computeODFromHistogramMask(mean_frame >= thr)
+                except ValueError:
+                    pass
+        pb.setValue(100)
+
+        # ── Step 4: Display OD (shared with the auto_process_done handler) ────
+        self._on_a2_auto_process_done()
+        self._update_a2_scale_bar()
+        self._on_a2_roi_changed()
+
+        # Record the individual manual steps (not a synthetic "auto_process"
+        # action) so Export Script yields a runnable, manual-equivalent script.
+        self._recorder.record("despike", kernel_size=kernel, n_sigma=n_sigma)
+        self._recorder.record(
+            "align_frames_custom", mode="manualtranslation",
+            align_method="reference", reference_idx=0, thresholded=thresholded,
+            threshold=threshold, sobel=sobel, autocrop=autocrop,
+        )
+        if sv.stack.odFrames is not None and sv.stack.I0 is not None:
+            self._recorder.record(
+                "compute_od",
+                i0_spectrum=np.asarray(sv.stack.I0, dtype=float).reshape(-1).tolist(),
+            )
 
     def _on_a2_map_scan_process(self):
         """Despike → Circular Image align → OD → difference map display for 2/4/6-energy stacks."""
@@ -1224,8 +1776,7 @@ class Analysis2Widget(QtWidgets.QWidget):
         self.ui.a2_odCheckbox.setChecked(True)
         self.ui.a2_odCheckbox.blockSignals(False)
         pi = self.ui.a2_spectrumPlot.getPlotItem()
-        pi.setLabel('left', 'Optical Density')
-        pi.getAxis('left').enableAutoSIPrefix(False)
+        self._a2_set_y_axis_od_mode(pi, True)
         pb.setValue(80)
         QtWidgets.QApplication.processEvents()
 
@@ -1260,6 +1811,7 @@ class Analysis2Widget(QtWidgets.QWidget):
             self.ui.a2_imageView.setImage(np.ascontiguousarray(rgb.transpose(1, 0, 2)))
 
         pb.setValue(100)
+        self._a2_dataset_updated()
 
     # ── Analysis2 Save ───────────────────────────────────────────────────────
 
@@ -1331,16 +1883,15 @@ class Analysis2Widget(QtWidgets.QWidget):
                             w.writerow([en] + [sp[j] for _, sp in s])
                 _try_save("roiSpectra.csv", _write_roi_spectra)
 
-        # ── PCA components ────────────────────────────────────────────────────
-        if stack.pcaImages is not None:
+        # ── PCA results (stack.pcaResult) ─────────────────────────────────────
+        pca = stack.pcaResult
+        if pca is not None:
             path = os.path.join(save_dir, "pcaComponents.tif")
             _try_save("pcaComponents.tif",
-                      lambda: tif_imsave(path, stack.pcaImages.astype('float32')))
+                      lambda p=path: tif_imsave(p, pca.pcaImages.astype('float32')))
 
-        # ── PCA eigenvalues ───────────────────────────────────────────────────
-        if hasattr(stack, 'eigenVals') and stack.eigenVals is not None:
             path = os.path.join(save_dir, "eigenvalues.csv")
-            def _write_eigenvals(p=path, ev=stack.eigenVals):
+            def _write_eigenvals(p=path, ev=pca.eigenVals):
                 with open(p, 'w', newline='') as f:
                     w = csv.writer(f)
                     w.writerow(["Component", "Eigenvalue"])
@@ -1348,16 +1899,16 @@ class Analysis2Widget(QtWidgets.QWidget):
                         w.writerow([i + 1, float(v)])
             _try_save("eigenvalues.csv", _write_eigenvals)
 
-        # ── NMF component maps and spectra ───────────────────────────────────
-        if hasattr(stack, 'nmfMaps') and stack.nmfMaps is not None:
+        # ── NMF component maps and spectra (stack.nmfResult) ─────────────────
+        nmf = stack.nmfResult
+        if nmf is not None:
             path = os.path.join(save_dir, "nmfMaps.tif")
             _try_save("nmfMaps.tif",
-                      lambda p=path, m=stack.nmfMaps: tif_imsave(p, m.astype('float32')))
+                      lambda p=path, m=nmf.maps: tif_imsave(p, m.astype('float32')))
 
-        if hasattr(stack, 'nmfComponents') and stack.nmfComponents is not None:
             path = os.path.join(save_dir, "nmfSpectra.csv")
             energies = stack.energies
-            comps = stack.nmfComponents
+            comps = nmf.components
             def _write_nmf_spectra(p=path, e=energies, c=comps):
                 with open(p, 'w', newline='') as f:
                     w = csv.writer(f)
@@ -1366,32 +1917,27 @@ class Analysis2Widget(QtWidgets.QWidget):
                         w.writerow([en] + [c[i][j] for i in range(len(c))])
             _try_save("nmfSpectra.csv", _write_nmf_spectra)
 
-        # ── Cluster label map ─────────────────────────────────────────────────
-        if hasattr(stack, 'clusters') and stack.clusters is not None:
-            path = os.path.join(save_dir, "clusterMap.tif")
-            _try_save("clusterMap.tif",
-                      lambda: tif_imsave(path, stack.clusters.astype('int32')))
+        # ── Cluster maps / spectra: PCA as clusterMap.*, NMF as nmfClusterMap.* ─
+        for prefix, res in (("cluster", pca), ("nmfCluster", nmf)):
+            if res is None:
+                continue
+            name = f"{prefix}Map.tif"
+            _try_save(name, lambda p=os.path.join(save_dir, name), c=res.clusters:
+                      tif_imsave(p, c.astype('int32')))
 
-        # ── Cluster spectra ───────────────────────────────────────────────────
-        if hasattr(stack, 'clusterSpectra') and stack.clusterSpectra:
-            path = os.path.join(save_dir, "clusterSpectra.csv")
-            energies = stack.energies
-            cs = stack.clusterSpectra
-            def _write_cluster_spectra(p=path, e=energies, c=cs):
+            name = f"{prefix}Spectra.csv"
+            def _write_cluster_spectra(p=os.path.join(save_dir, name),
+                                       e=stack.energies, c=res.clusterSpectra):
                 with open(p, 'w', newline='') as f:
                     w = csv.writer(f)
                     w.writerow(["Energy"] + [f"Cluster_{i+1}" for i in range(len(c))])
                     for j, en in enumerate(e):
                         w.writerow([en] + [c[i][j] for i in range(len(c))])
-            _try_save("clusterSpectra.csv", _write_cluster_spectra)
+            _try_save(name, _write_cluster_spectra)
 
-        # ── RGB cluster map ───────────────────────────────────────────────────
-        if hasattr(stack, 'clusters') and stack.clusters is not None:
-            path = os.path.join(save_dir, "rgbClusterMap.png")
-            def _write_rgb_cluster(p=path):
-                rgb = stack.rgbClusterMap()
-                PILImage.fromarray(rgb.astype('uint8')).save(p)
-            _try_save("rgbClusterMap.png", _write_rgb_cluster)
+            name = "rgbClusterMap.png" if prefix == "cluster" else "nmfRgbClusterMap.png"
+            _try_save(name, lambda p=os.path.join(save_dir, name), im=res.rgbClusterImage:
+                      PILImage.fromarray(im.astype('uint8')).save(p))
 
         # ── RGB component map (from Map button) ───────────────────────────────
         if stack.rgbImage is not None:
@@ -1434,7 +1980,7 @@ class Analysis2Widget(QtWidgets.QWidget):
 
         # ALS logo
         _here     = os.path.dirname(os.path.abspath(__file__))
-        logo_path = os.path.join(_here, '..', '..', 'icons', 'als-logo.png')
+        logo_path = os.path.join(_here, 'icons', 'als-logo.png')
         logo      = QtGui.QImage(logo_path)
         logo_w    = logo.width()  if not logo.isNull() else 0
         logo_h    = logo.height() if not logo.isNull() else 0
@@ -1520,7 +2066,8 @@ class Analysis2Widget(QtWidgets.QWidget):
             if sv.haveStack:
                 filepath = getattr(sv.stack, 'fileName', None) or getattr(sv.stack, 'nxFile', '')
                 region   = getattr(sv.stack, 'iRegion', 0)
-                self._recorder.record("load_stack", filepath=filepath, region=region)
+                daq      = getattr(sv.stack, 'daq', 'default')
+                self._recorder.record("load_stack", filepath=filepath, region=region, daq=daq)
             self.ui.a2_recordButton.setText("Stop")
             self.ui.a2_recordButton.setStyleSheet("color: red; font-weight: bold;")
 
@@ -1579,6 +2126,9 @@ class Analysis2Widget(QtWidgets.QWidget):
     def _on_a2_add_to_log(self):
         """Show the Add-to-Log dialog and append the chosen items to the logbook."""
         import os
+        if self._ls_tab_active():
+            self._ls_add_to_log()
+            return
         sv = self.ui.a2_stack_viewer
         if not sv.haveStack:
             QtWidgets.QMessageBox.warning(self, "No Data", "Load a stack before logging.")
@@ -1621,30 +2171,10 @@ class Analysis2Widget(QtWidgets.QWidget):
             )
             return
 
-        # ── Render image view ─────────────────────────────────────────────────
-        from pyqtgraph.exporters import ImageExporter
-
-        def _render_widget(view_item, target_width):
-            exp = ImageExporter(view_item)
-            exp.parameters()['width'] = target_width
-            return exp.export(toBytes=True)   # returns QImage
-
-        img_qimage  = _render_widget(self.ui.a2_imageView.getView(),       800) if want_image    else None
-        spec_qimage = _render_widget(self.ui.a2_spectrumPlot.getPlotItem(), 1200) if want_spectrum else None
-
-        # ── Composite side-by-side ────────────────────────────────────────────
-        parts = [q for q in (img_qimage, spec_qimage) if q is not None]
-        total_w = sum(p.width()  for p in parts)
-        total_h = max(p.height() for p in parts)
-
-        composite = QtGui.QImage(total_w, total_h, QtGui.QImage.Format_RGB32)
-        composite.fill(QtGui.QColor("white"))
-        painter = QtGui.QPainter(composite)
-        x = 0
-        for p in parts:
-            painter.drawImage(x, 0, p)
-            x += p.width()
-        painter.end()
+        # Render the selected views at a common width and stack them vertically.
+        img_qimage  = self._render_log_view(self.ui.a2_imageView.getView())        if want_image    else None
+        spec_qimage = self._render_log_view(self.ui.a2_spectrumPlot.getPlotItem()) if want_spectrum else None
+        composite = self._composite_vertical([img_qimage, spec_qimage])
 
         # ── Metadata text ─────────────────────────────────────────────────────
         detail_text = ""
@@ -1655,13 +2185,13 @@ class Analysis2Widget(QtWidgets.QWidget):
             if stack.energies is not None and len(stack.energies) > 0:
                 e = stack.energies
                 lines.append(f"Energies: {len(e)}  ({e[0]:.2f} – {e[-1]:.2f} eV)")
-            if stack.odFrames is not None:
-                lines.append("OD: computed")
-            if hasattr(stack, 'clusters') and stack.clusters is not None:
-                n_clusters = int(stack.clusters.max()) + 1
-                lines.append(f"Clusters: {n_clusters}")
-            if stack.pcaImages is not None:
-                lines.append(f"PCA components: {stack.pcaImages.shape[0]}")
+            lines.append(f"Data: {self._a2_dataset_summary()}")
+            if stack.pcaResult is not None:
+                lines.append(f"PCA: {stack.pcaResult.nPC} components, "
+                             f"{len(stack.pcaResult.clusterSpectra)} clusters")
+            if stack.nmfResult is not None:
+                lines.append(f"NMF: {stack.nmfResult.n_components} components, "
+                             f"{len(stack.nmfResult.clusterSpectra)} clusters")
             # ROI summary
             spectrum_rois = [e for e in self._a2_rois if e['type'] == 'Spectrum']
             if spectrum_rois:
@@ -1673,13 +2203,11 @@ class Analysis2Widget(QtWidgets.QWidget):
             "scan_type": "STXM Stack",
         }
 
-        folder = os.path.dirname(sv.stack.fileName)
         try:
-            from pystxmcontrol.utils.logbook import add_entry
-            index = add_entry(folder, composite, meta, comment, detail_text)
+            folder = self._add_image_to_logbook(composite, meta, comment, detail_text)
             QtWidgets.QMessageBox.information(
                 self, "Logbook updated",
-                f"Entry {index} added.\n\nLogbook: {os.path.join(folder, 'logbook.pdf')}",
+                f"Entry added.\n\nLogbook: {os.path.join(folder, 'logbook.pdf')}",
             )
         except Exception as exc:
             import traceback
@@ -1687,6 +2215,174 @@ class Analysis2Widget(QtWidgets.QWidget):
                 self, "Logbook error",
                 f"Could not add to logbook:\n{exc}\n\n{traceback.format_exc()}",
             )
+
+    # ── Logbook snapshot helpers (shared by the Add-to-Log buttons) ───────────
+    @staticmethod
+    def _render_log_view(view_item, width: int = 1000):
+        """Export a pyqtgraph view item to a QImage at the given pixel width."""
+        from pyqtgraph.exporters import ImageExporter
+        exp = ImageExporter(view_item)
+        exp.parameters()['width'] = width
+        return exp.export(toBytes=True)   # returns QImage
+
+    @staticmethod
+    def _composite_vertical(qimages):
+        """Stack QImages top-to-bottom (centred) on a white background.
+
+        A tall, narrow composite keeps a useful width once the logbook scales the
+        snapshot to its fixed display width; a side-by-side composite would shrink
+        each panel to half-size. Returns None if nothing to composite.
+        """
+        parts = [q for q in qimages if q is not None]
+        if not parts:
+            return None
+        total_w = max(p.width()  for p in parts)
+        total_h = sum(p.height() for p in parts)
+        composite = QtGui.QImage(total_w, total_h, QtGui.QImage.Format_RGB32)
+        composite.fill(QtGui.QColor("white"))
+        painter = QtGui.QPainter(composite)
+        y = 0
+        for p in parts:
+            x = (total_w - p.width()) // 2   # centre horizontally if widths differ
+            painter.drawImage(x, y, p)
+            y += p.height()
+        painter.end()
+        return composite
+
+    @staticmethod
+    def _composite_horizontal(qimages, height: int = 600):
+        """Place QImages left-to-right on a white background, each scaled to *height*.
+
+        A common height makes the panels read at the same size whatever aspect each
+        view was exported at. Returns None if nothing to composite.
+        """
+        parts = [q for q in qimages if q is not None and not q.isNull()]
+        if not parts:
+            return None
+        parts = [p if p.height() == height else
+                 p.scaledToHeight(height, QtCore.Qt.SmoothTransformation) for p in parts]
+        composite = QtGui.QImage(sum(p.width() for p in parts), height,
+                                 QtGui.QImage.Format_RGB32)
+        composite.fill(QtGui.QColor("white"))
+        painter = QtGui.QPainter(composite)
+        x = 0
+        for p in parts:
+            painter.drawImage(x, 0, p)
+            x += p.width()
+        painter.end()
+        return composite
+
+    def _add_image_to_logbook(self, composite, meta, comment="", detail_text="",
+                              data_file=None):
+        """Route a composite image to the active logbook, else the data file's day folder.
+
+        *data_file* names that file; it defaults to the loaded stack's.
+        Returns the logbook folder. Raises on failure (callers report it).
+        """
+        model = getattr(self, "logbook_model", None)
+        if model is not None and model.folder:
+            model.add(composite, meta, comment, detail_text, author="human")
+            return model.folder
+        from pystxmcontrol.utils.logbook import add_entry
+        folder = os.path.dirname(data_file or self.ui.a2_stack_viewer.stack.fileName)
+        add_entry(folder, composite, meta, comment, detail_text)
+        return folder
+
+    def _log_cluster_pair(self, *, image_combo, image_text, image_handler,
+                          plot_combo, plot_text, plot_handler,
+                          source_label, detail_lines):
+        """Render the cluster map + cluster-spectra views and add them to the logbook.
+
+        The image/spectrum views are shared across tabs, so force the requested
+        content (the combo is set for UI consistency and its handler is invoked
+        directly — signals blocked to avoid a double redraw) rather than trusting
+        the current display, which another tab may have changed.
+        """
+        sv = self.ui.a2_stack_viewer
+        try:
+            for combo, text, handler in (
+                (image_combo, image_text, image_handler),
+                (plot_combo,  plot_text,  plot_handler),
+            ):
+                combo.blockSignals(True)
+                combo.setCurrentText(text)
+                combo.blockSignals(False)
+                handler(text)
+            QtWidgets.QApplication.processEvents()   # flush deferred autorange before export
+            img_q  = self._render_log_view(self.ui.a2_imageView.getView())
+            spec_q = self._render_log_view(self.ui.a2_spectrumPlot.getPlotItem())
+            composite = self._composite_vertical([img_q, spec_q])
+            meta = {
+                "filename":  os.path.basename(sv.stack.fileName),
+                "scan_type": f"{source_label} Clustering",
+            }
+            folder = self._add_image_to_logbook(composite, meta, "",
+                                                "\n".join(detail_lines))
+            QtWidgets.QMessageBox.information(
+                self, "Logbook updated",
+                f"{source_label} cluster map + spectra added.\n\n"
+                f"Logbook: {os.path.join(folder, 'logbook.pdf')}",
+            )
+        except Exception as exc:
+            import traceback
+            QtWidgets.QMessageBox.critical(
+                self, "Logbook error",
+                f"Could not add to logbook:\n{exc}\n\n{traceback.format_exc()}",
+            )
+
+    def _on_a2_pca_add_to_log(self):
+        """Add the PCA cluster map + cluster spectra to the logbook."""
+        sv = self.ui.a2_stack_viewer
+        if not sv.haveStack:
+            QtWidgets.QMessageBox.warning(self, "No Data", "Load a stack before logging.")
+            return
+        stack = sv.stack
+        res = stack.pcaResult
+        if res is None:
+            QtWidgets.QMessageBox.warning(
+                self, "Clustering Required",
+                "Calculate PCA and clustering before adding the cluster map to the log.")
+            return
+        lines = [f"File: {os.path.basename(stack.fileName)}"]
+        if stack.energies is not None and len(stack.energies) > 0:
+            e = stack.energies
+            lines.append(f"Energies: {len(e)}  ({e[0]:.2f} – {e[-1]:.2f} eV)")
+        lines.append(f"Data: {self._a2_dataset_summary()}")
+        lines.append(f"PCA components: {res.nPC}")
+        lines.append(f"Clusters: {len(res.clusterSpectra)}")
+        self._log_cluster_pair(
+            image_combo=self.ui.a2_clusterImageCombo, image_text='Clusters',
+            image_handler=self._on_a2_cluster_image_changed,
+            plot_combo=self.ui.a2_clusterPlotCombo, plot_text='Cluster Spectra',
+            plot_handler=self._on_a2_cluster_plot_changed,
+            source_label="PCA", detail_lines=lines)
+
+    def _on_a2_nmf_add_to_log(self):
+        """Add the NNMF cluster map + cluster spectra to the logbook."""
+        sv = self.ui.a2_stack_viewer
+        if not sv.haveStack:
+            QtWidgets.QMessageBox.warning(self, "No Data", "Load a stack before logging.")
+            return
+        stack = sv.stack
+        res = stack.nmfResult
+        if res is None or not res.clusterSpectra:
+            QtWidgets.QMessageBox.warning(
+                self, "NNMF Required",
+                "Calculate NNMF (with clustering) before adding the cluster map to the log.")
+            return
+        lines = [f"File: {os.path.basename(stack.fileName)}"]
+        if stack.energies is not None and len(stack.energies) > 0:
+            e = stack.energies
+            lines.append(f"Energies: {len(e)}  ({e[0]:.2f} – {e[-1]:.2f} eV)")
+        lines.append(f"Data: {self._a2_dataset_summary()}")
+        lines.append(f"NMF components: {len(res.components)}")
+        lines.append(f"Clusters: {len(res.clusterSpectra)}")
+        self._log_cluster_pair(
+            image_combo=self.ui.a2_nmfDisplayCombo, image_text='Cluster Map',
+            image_handler=self._on_a2_nmf_display_changed,
+            plot_combo=self.ui.a2_nmfPlotCombo, plot_text='Cluster Spectra',
+            plot_handler=self._on_a2_nmf_plot_changed,
+            source_label="NNMF", detail_lines=lines)
 
     # ── Analysis2 Clustering tab ─────────────────────────────────────────────
 
@@ -1701,11 +2397,6 @@ class Analysis2Widget(QtWidgets.QWidget):
                 "Calculate optical density before clustering."
             )
             return
-        # Ensure stack.odFrames is populated so applyPCA can use it.
-        # Apply inverse I0 mask if requested (zeros out the I0 region).
-        use_mask = (self.ui.a2_pcaMaskI0Checkbox.isChecked()
-                    and self._a2_i0_mask is not None)
-        sv.stack.odFrames = od * (~self._a2_i0_mask)[np.newaxis] if use_mask else od
         try:
             n_components = int(self.ui.a2_nComponentsEdit.text())
             n_clusters   = int(self.ui.a2_nClustersEdit.text())
@@ -1713,26 +2404,18 @@ class Analysis2Widget(QtWidgets.QWidget):
             return
         reduce_mass  = self.ui.a2_reduceMassCheckbox.isChecked()
         remove_pre   = self.ui.a2_removePreEdgeCheckbox.isChecked()
+        # PCA reads the shared OD dataset; the I0 mask (zeros out the I0 region) is
+        # applied to a copy, so the dataset the other tabs see is untouched.
+        use_mask = (self.ui.a2_pcaMaskI0Checkbox.isChecked()
+                    and self._a2_i0_mask is not None)
+        frames = od * (~self._a2_i0_mask)[np.newaxis] if use_mask else od
 
-        # applyPCA emits stack_loaded which wipes _a2_od_frames and disables the OD
-        # checkbox.  Save state now and restore it afterwards.
-        saved_od       = self._a2_od_frames
-        saved_i0_hist  = self._a2_i0_hist_spectrum
-        od_was_checked = (hasattr(self.ui, 'a2_odCheckbox')
-                          and self.ui.a2_odCheckbox.isChecked())
-
-        sv.applyPCA(n_components, n_clusters, reduce_mass, remove_pre)
-
-        # Restore OD state so the Main tab remains functional
-        self._a2_od_frames        = saved_od
-        self._a2_i0_hist_spectrum = saved_i0_hist
-        self._a2_update_od_checkbox_state()
-        if od_was_checked and hasattr(self.ui, 'a2_odCheckbox'):
-            self.ui.a2_odCheckbox.setChecked(True)
+        sv.applyPCA(n_components, n_clusters, reduce_mass, remove_pre, frames=frames)
 
         # Enable combos now that PCA results exist
         self.ui.a2_clusterImageCombo.setEnabled(True)
         self.ui.a2_clusterPlotCombo.setEnabled(True)
+        self._a2_dataset_updated()
         return {"n_components": n_components, "n_clusters": n_clusters}
 
     def _on_a2_cluster_image_changed(self, text):
@@ -1741,6 +2424,7 @@ class Analysis2Widget(QtWidgets.QWidget):
         if not sv.haveStack:
             return
         stack = sv.stack
+        res = stack.pcaResult
         if text == 'Transmission':
             frames = stack.processedFrames
             self.ui.a2_imageView.setImage(np.ascontiguousarray(frames.transpose(0, 2, 1)))
@@ -1749,23 +2433,21 @@ class Analysis2Widget(QtWidgets.QWidget):
                 return
             frames = stack.odFrames
             self.ui.a2_imageView.setImage(np.ascontiguousarray(frames.transpose(0, 2, 1)))
+        elif res is None:
+            return
         elif text == 'Principal Components':
-            if stack.pcaImages is None:
-                return
-            frames = stack.pcaImages
+            frames = res.pcaImages
             self.ui.a2_imageView.setImage(np.ascontiguousarray(frames.transpose(0, 2, 1)))
         elif text == 'Clusters':
-            if not hasattr(stack, 'rgbClusterImage') or stack.rgbClusterImage is None:
-                return
             # RGB image: (ny, nx, 3) → transpose to (nx, ny, 3) for pyqtgraph
             self.ui.a2_imageView.setImage(np.ascontiguousarray(
-                stack.rgbClusterImage.transpose(1, 0, 2)))
+                res.rgbClusterImage.transpose(1, 0, 2)))
         elif text == 'RGB Map':
-            if stack.rgbImage is None:
+            if res.rgbImage is None:
                 return
             # rgbImage is (ny, nx, 3) → transpose to (nx, ny, 3) for pyqtgraph
             self.ui.a2_imageView.setImage(np.ascontiguousarray(
-                stack.rgbImage.transpose(1, 0, 2)))
+                res.rgbImage.transpose(1, 0, 2)))
 
     def _on_a2_cluster_plot_changed(self, text):
         """Switch the spectrum plot between ROI spectra, cluster spectra, and eigenvalues."""
@@ -1776,19 +2458,17 @@ class Analysis2Widget(QtWidgets.QWidget):
         if text == 'ROI Spectra':
             self._a2_set_roi_curves_visible(True)
             pi.setLabel('bottom', 'Energy', units='eV')
-            pi.setLabel('left', 'Counts' if not (
-                hasattr(self.ui, 'a2_odCheckbox') and self.ui.a2_odCheckbox.isChecked()
-            ) else 'Optical Density')
+            self._a2_set_y_axis_od_mode(pi, self._a2_od_active())
             self._on_a2_roi_changed()
 
         elif text == 'Cluster Spectra':
             self._a2_set_roi_curves_visible(False)
-            if not sv.haveStack or not sv.stack.clusterSpectra:
+            if not sv.haveStack or sv.stack.pcaResult is None:
                 return
             energies = sv.stack.energies
             pen_colors = sv.stack.penColors
             pi.addLegend(offset=(10, 10))
-            for i, spectrum in enumerate(sv.stack.clusterSpectra):
+            for i, spectrum in enumerate(sv.stack.pcaResult.clusterSpectra):
                 r, g, b = pen_colors[i % len(pen_colors)]
                 color = (int(r * 255), int(g * 255), int(b * 255))
                 curve = pi.plot(energies, spectrum,
@@ -1796,13 +2476,13 @@ class Analysis2Widget(QtWidgets.QWidget):
                                 name=f'Cluster {i + 1}')
                 self._a2_cluster_curves.append(curve)
             pi.setLabel('bottom', 'Energy', units='eV')
-            pi.setLabel('left', 'Optical Density')
+            self._a2_set_y_axis_od_mode(pi, True)
 
         elif text == 'PCA Eigenvalues':
             self._a2_set_roi_curves_visible(False)
-            if not sv.haveStack or not hasattr(sv.stack, 'eigenVals') or sv.stack.eigenVals is None:
+            if not sv.haveStack or sv.stack.pcaResult is None:
                 return
-            eigen_vals = sv.stack.eigenVals
+            eigen_vals = sv.stack.pcaResult.eigenVals
             log_vals = np.log(eigen_vals[eigen_vals > 0])
             x = np.arange(1, len(log_vals) + 1)
             curve = pi.plot(x, log_vals,
@@ -1816,7 +2496,7 @@ class Analysis2Widget(QtWidgets.QWidget):
     def _on_a2_calc_rgb_map(self):
         """Parse target spectra indices and compute the RGB map."""
         sv = self.ui.a2_stack_viewer
-        if not sv.haveStack or not sv.stack.clusterSpectra:
+        if not sv.haveStack or sv.stack.pcaResult is None:
             QtWidgets.QMessageBox.warning(
                 self, "Clustering Required",
                 "Calculate PCA and clustering before computing the RGB map."
@@ -1833,9 +2513,6 @@ class Analysis2Widget(QtWidgets.QWidget):
                                           "At least 2 target spectra are required for an RGB map.")
             return
         sv.applyRGBMap(indices)
-        # applyRGBMap emits stack_loaded which disables the combos — re-enable them
-        self.ui.a2_clusterImageCombo.setEnabled(True)
-        self.ui.a2_clusterPlotCombo.setEnabled(True)
         # Switch display to RGB Map automatically
         if hasattr(self.ui, 'a2_clusterImageCombo'):
             idx = self.ui.a2_clusterImageCombo.findText('RGB Map')
@@ -1902,9 +2579,10 @@ class Analysis2Widget(QtWidgets.QWidget):
                                           "No energy frames fall within the pre-edge region.")
             return
         energy_lo, energy_hi = self._a2_pre_edge_region.getRegion()
-        sv.stack.subtractPreEdgeBackground(energy_lo, energy_hi)
+        sv.stack.subtractPreEdgeBackground(float(energy_lo), float(energy_hi))
         self._a2_refresh_image_view()
         self._a2_update_roi_curves()
+        self._a2_dataset_updated()
         return {"energy_lo": float(energy_lo), "energy_hi": float(energy_hi)}
 
     @records("detrend_pre_edge")
@@ -1922,10 +2600,22 @@ class Analysis2Widget(QtWidgets.QWidget):
                                           "No energy frames fall within the pre-edge region.")
             return
         energy_lo, energy_hi = self._a2_pre_edge_region.getRegion()
-        sv.stack.detrendPreEdge(energy_lo, energy_hi)
+        sv.stack.detrendPreEdge(float(energy_lo), float(energy_hi))
         self._a2_refresh_image_view()
         self._a2_update_roi_curves()
+        self._a2_dataset_updated()
         return {"energy_lo": float(energy_lo), "energy_hi": float(energy_hi)}
+
+    @records("undo_od_correction")
+    def _on_a2_undo_od_correction(self):
+        """Remove the most recent pre-edge subtraction / detrend from the OD."""
+        sv = self.ui.a2_stack_viewer
+        if not sv.haveStack or sv.stack.undoODCorrection() is None:
+            return
+        self._a2_refresh_image_view()
+        self._a2_update_roi_curves()
+        self._a2_dataset_updated()
+        return {}
 
     def _on_a2_reset(self):
         """Uncheck pre-edge selection then delegate to the stack viewer reset."""
@@ -2054,6 +2744,7 @@ class Analysis2Widget(QtWidgets.QWidget):
             self._a2_compute_od()
             self._a2_refresh_image_view()
             self._on_a2_roi_changed()
+            self._a2_dataset_updated()
 
         # Blue mask overlay on the imageView
         mask_T = mask.T                                # (nx, ny) to match imageView transpose
@@ -2117,20 +2808,21 @@ class Analysis2Widget(QtWidgets.QWidget):
             self._a2_clear_cluster_curves()
             self._a2_set_roi_curves_visible(True)
             self._a2_set_roi_overlays_visible(True)
+            # The I0 ROI (and its curve) must stay hidden while OD is active —
+            # _a2_set_roi_overlays_visible/_a2_set_roi_curves_visible above just
+            # unhid it again, so re-apply that invariant here.
+            if self._a2_od_active():
+                for entry in self._a2_rois:
+                    if entry['type'] == 'I0':
+                        entry['roi'].setVisible(False)
+                        entry['curve'].setVisible(False)
             # Refresh display from existing _a2_od_frames without recomputing OD,
             # so post-OD modifications (e.g. pre-edge subtraction) are preserved.
             self._a2_refresh_image_view()
             self._a2_update_roi_curves()
             # Restore axis labels to match the current OD/Transmission state
             pi = self.ui.a2_spectrumPlot.getPlotItem()
-            od_on = (hasattr(self.ui, 'a2_odCheckbox')
-                     and self.ui.a2_odCheckbox.isChecked())
-            if od_on:
-                pi.setLabel('left', 'Optical Density')
-                pi.getAxis('left').enableAutoSIPrefix(False)
-            else:
-                pi.setLabel('left', 'Counts')
-                pi.getAxis('left').enableAutoSIPrefix(True)
+            self._a2_set_y_axis_od_mode(pi, self._a2_od_active())
             pi.setLabel('bottom', 'Energy', units='eV')
 
         elif name == 'a2_tab_clustering':
@@ -2195,11 +2887,11 @@ class Analysis2Widget(QtWidgets.QWidget):
             pb.setValue(pct)
             QtWidgets.QApplication.processEvents()
 
-        # Apply inverse I0 mask if requested (zeros out the I0 region).
-        use_mask = (self.ui.a2_nmfMaskI0Checkbox.isChecked()
-                    and self._a2_i0_mask is not None)
-        if use_mask:
-            sv.stack.odFrames = sv.stack.odFrames * (~self._a2_i0_mask)[np.newaxis]
+        # Apply inverse I0 mask if requested (zeros out the I0 region) — to a copy,
+        # so the shared OD dataset is untouched.
+        frames = sv.stack.odFrames
+        if self.ui.a2_nmfMaskI0Checkbox.isChecked() and self._a2_i0_mask is not None:
+            frames = frames * (~self._a2_i0_mask)[np.newaxis]
 
         try:
             sv.stack.calcNMF(
@@ -2208,6 +2900,7 @@ class Analysis2Widget(QtWidgets.QWidget):
                 max_iter=max_iter,
                 init=init,
                 progress_callback=_progress,
+                frames=frames,
             )
         except Exception as exc:
             import traceback
@@ -2224,25 +2917,31 @@ class Analysis2Widget(QtWidgets.QWidget):
         self.ui.a2_nmfPlotCombo.setCurrentIndex(0)
         self._show_nmf_components()
         self._plot_nmf_component_spectra()
+        self._a2_dataset_updated()
         return {"n_components": n_components, "n_clusters": n_clusters,
                 "max_iter": max_iter, "init": init}
 
     def _show_nmf_components(self):
         """Display the NMF spatial weight maps in the image view."""
         sv = self.ui.a2_stack_viewer
-        maps = sv.stack.nmfMaps   # (n_components, nY, nX)
+        maps = sv.stack.nmfResult.maps   # (n_components, nY, nX)
         self.ui.a2_imageView.setImage(np.ascontiguousarray(maps.transpose(0, 2, 1)))
 
     def _show_nmf_cluster_map(self):
         """Display the kmeans cluster map derived from NMF weights."""
         sv = self.ui.a2_stack_viewer
-        cluster_img = sv.stack.rgbClusterMap()
+        cluster_img = sv.stack.nmfResult.rgbClusterImage
         self.ui.a2_imageView.setImage(np.ascontiguousarray(cluster_img.transpose(1, 0, 2)))
 
     def _show_nmf_rgb_map(self):
-        """Display first 3 NMF component maps composited as RGB."""
+        """Display the target-spectra RGB map if one was calculated, else the first 3
+        NMF component maps composited as RGB."""
         sv = self.ui.a2_stack_viewer
-        maps = sv.stack.nmfMaps   # (n_components, nY, nX)
+        if sv.stack.nmfResult.rgbImage is not None:
+            self.ui.a2_imageView.setImage(np.ascontiguousarray(
+                sv.stack.nmfResult.rgbImage.transpose(1, 0, 2)))
+            return
+        maps = sv.stack.nmfResult.maps   # (n_components, nY, nX)
         n = min(3, maps.shape[0])
         rgb = np.zeros((maps.shape[1], maps.shape[2], 3), dtype='uint8')
         for i in range(n):
@@ -2259,7 +2958,7 @@ class Analysis2Widget(QtWidgets.QWidget):
         self._a2_clear_cluster_curves()
         self._a2_set_roi_curves_visible(False)
         energies = sv.stack.energies
-        components = sv.stack.nmfComponents
+        components = sv.stack.nmfResult.components
         pi.addLegend(offset=(10, 10))
         for i, spec in enumerate(components):
             raw_color = sv.stack.penColors[i % len(sv.stack.penColors)]
@@ -2277,18 +2976,26 @@ class Analysis2Widget(QtWidgets.QWidget):
         self._a2_set_roi_curves_visible(False)
         energies = sv.stack.energies
         pi.addLegend(offset=(10, 10))
-        for i, spec in enumerate(sv.stack.clusterSpectra):
+        for i, spec in enumerate(sv.stack.nmfResult.clusterSpectra):
             raw_color = sv.stack.penColors[i % len(sv.stack.penColors)]
             color = tuple(int(c * 255) for c in raw_color)
             curve = pi.plot(energies, spec, pen=pg.mkPen(color, width=1.5), name=f"Cluster {i+1}")
             self._a2_cluster_curves.append(curve)
-        pi.setLabel('left', 'Optical Density')
-        pi.getAxis('left').enableAutoSIPrefix(False)
+        self._a2_set_y_axis_od_mode(pi, True)
 
     def _on_a2_nmf_calc_rgb_map(self):
-        """Parse NMF target component indices and compute an RGB map using those components."""
+        """Compute an NMF RGB map using the selected target spectra.
+
+        Cluster Spectra mode: runs NNLS fitting of the OD stack against the selected
+        cluster mean spectra.  Each RGB channel is the NNLS coefficient map — "how much
+        of this cluster's spectral signature is at each pixel."  This is identical to
+        the PCA-based RGB Map workflow (stack.nnls).
+
+        Component Spectra mode: uses the NMF spatial weight maps directly as channels.
+        """
         sv = self.ui.a2_stack_viewer
-        if not sv.haveStack or not hasattr(sv.stack, 'nmfComponents') or sv.stack.nmfComponents is None:
+        res = sv.stack.nmfResult if sv.haveStack else None
+        if res is None:
             QtWidgets.QMessageBox.warning(
                 self, "NMF Required", "Calculate NMF before computing the RGB map."
             )
@@ -2303,20 +3010,47 @@ class Analysis2Widget(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(self, "Invalid Input",
                                           "At least 2 target spectra are required for an RGB map.")
             return
-        n = min(len(indices), 3)
-        indices = indices[:n]
-        # Build RGB image directly from the selected NMF component maps
-        maps = sv.stack.nmfMaps   # (n_components, nY, nX)
-        nY, nX = maps.shape[1], maps.shape[2]
+        indices = indices[:3]
+
+        plot_mode = self.ui.a2_nmfPlotCombo.currentText()
+
+        if plot_mode == 'Cluster Spectra' and res.clusterSpectra:
+            # Build list of selected cluster mean spectra and fit each pixel's OD
+            # spectrum against them using NNLS.  Produces continuous coefficient maps.
+            cluster_spectra = res.clusterSpectra
+            targets = []
+            for idx in indices:
+                i = idx - 1   # 1-based → 0-based
+                if 0 <= i < len(cluster_spectra):
+                    targets.append(cluster_spectra[i])
+            if not targets:
+                QtWidgets.QMessageBox.warning(self, "Invalid Indices",
+                                              "None of the entered indices match available clusters.")
+                return
+            sv.stack.nnls(sv.stack.odFrames, targets)
+            raw_maps = sv.stack.targetSVDmaps   # (n_targets, nY, nX)
+        else:
+            # Component Spectra mode: index directly into NMF spatial weight maps
+            nmf_maps = res.maps   # (n_components, nY, nX)
+            selected = []
+            for idx in indices:
+                i = idx - 1   # 1-based → 0-based
+                if 0 <= i < nmf_maps.shape[0]:
+                    selected.append(nmf_maps[i])
+            if not selected:
+                return
+            raw_maps = np.array(selected)   # (n_selected, nY, nX)
+
+        nY, nX = raw_maps.shape[1], raw_maps.shape[2]
         rgb = np.zeros((nY, nX, 3), dtype='uint8')
-        for ch, idx in enumerate(indices):
-            i = idx - 1   # 1-based → 0-based
-            if 0 <= i < maps.shape[0]:
-                ch_map = maps[i]
-                ch_max = ch_map.max()
-                if ch_max > 0:
-                    rgb[:, :, ch] = (255 * ch_map / ch_max).astype('uint8')
+        for ch in range(min(raw_maps.shape[0], 3)):
+            ch_map = raw_maps[ch]
+            ch_max = ch_map.max()
+            if ch_max > 0:
+                rgb[:, :, ch] = (255 * ch_map / ch_max).astype('uint8')
+
         sv.stack.rgbImage = rgb
+        res.rgbImage = rgb
         self.ui.a2_imageView.setImage(np.ascontiguousarray(rgb.transpose(1, 0, 2)))
         # Switch display combo to RGB Map
         if hasattr(self.ui, 'a2_nmfDisplayCombo'):
@@ -2328,7 +3062,7 @@ class Analysis2Widget(QtWidgets.QWidget):
 
     def _on_a2_nmf_display_changed(self, text):
         sv = self.ui.a2_stack_viewer
-        if not sv.haveStack or not hasattr(sv.stack, 'nmfMaps') or sv.stack.nmfMaps is None:
+        if not sv.haveStack or sv.stack.nmfResult is None:
             return
         if text == 'NMF Components':
             self._show_nmf_components()
@@ -2339,7 +3073,7 @@ class Analysis2Widget(QtWidgets.QWidget):
 
     def _on_a2_nmf_plot_changed(self, text):
         sv = self.ui.a2_stack_viewer
-        if not sv.haveStack or not hasattr(sv.stack, 'nmfComponents') or sv.stack.nmfComponents is None:
+        if not sv.haveStack or sv.stack.nmfResult is None:
             return
         if text == 'Component Spectra':
             self._plot_nmf_component_spectra()
@@ -2385,6 +3119,7 @@ class Analysis2Widget(QtWidgets.QWidget):
         self._ls_data     = None   # (n_spatial, n_energies) raw counts
         self._ls_energies = None   # (n_energies,)
         self._ls_i0       = None   # (n_energies,) I0 spectrum
+        self._ls_file     = None   # path of the loaded line scan
         self._ls_roi      = None   # pg.LinearRegionItem added to imageView when tab active
 
         # dedicated spectrum curve (hidden until LS tab active)
@@ -2403,19 +3138,25 @@ class Analysis2Widget(QtWidgets.QWidget):
         )
         if not filepath:
             return
+        self._ls_load_path(filepath)
+
+    def _ls_load_path(self, filepath) -> bool:
+        """Load a Line Spectrum .stxm file into the tab.  Returns False, after telling
+        the user why, when the file cannot be read or is not a line spectrum."""
         try:
             data, energies, scan_type = self._ls_read_stxm(filepath)
         except Exception as exc:
             QtWidgets.QMessageBox.critical(self, "Load Error", f"Could not read file:\n{exc}")
-            return
+            return False
         if "spectrum" not in scan_type.lower():
             QtWidgets.QMessageBox.warning(
                 self, "Wrong Scan Type",
                 f"Expected a Line Spectrum scan but got: '{scan_type}'\n\nFile not loaded."
             )
-            return
+            return False
         self._ls_data     = data
         self._ls_energies = energies
+        self._ls_file     = filepath
         self._ls_i0       = None
         self._ls_od_cb.blockSignals(True)
         self._ls_od_cb.setChecked(False)
@@ -2427,9 +3168,9 @@ class Analysis2Widget(QtWidgets.QWidget):
         self._ls_i0_cb.blockSignals(False)
         self._ls_save_btn.setEnabled(True)
         # Refresh immediately if the LS tab is already visible
-        current = self.ui.a2_workflowTabs.currentWidget()
-        if current and current.objectName() == 'a2_tab_metadata':
+        if self._ls_tab_active():
             self._ls_show()
+        return True
 
     def _ls_read_stxm(self, filepath):
         """Read a .stxm file; return (data, energies, scan_type).
@@ -2532,20 +3273,19 @@ class Analysis2Widget(QtWidgets.QWidget):
         # Set spectrum plot axes
         pi = self.ui.a2_spectrumPlot.getPlotItem()
         pi.setLabel('bottom', 'Energy', units='eV')
-        if self._ls_od_cb.isChecked():
-            pi.setLabel('left', 'Optical Density')
-            pi.getAxis('left').enableAutoSIPrefix(False)
-        else:
-            pi.setLabel('left', 'Counts')
-            pi.getAxis('left').enableAutoSIPrefix(True)
+        self._a2_set_y_axis_od_mode(pi, self._ls_od_cb.isChecked())
         self._ls_curve.setVisible(True)
         self._ls_update_spectrum()
 
     def _ls_hide(self):
-        """Remove the LS ROI and hide the LS spectrum curve."""
+        """Remove the LS ROI and hide the LS spectrum curve.  If the line spectrum was
+        on screen, put the stack's frames back in the shared image view."""
+        was_shown = self._ls_roi is not None
         self._ls_remove_roi()
         if self._ls_curve is not None:
             self._ls_curve.setVisible(False)
+        if was_shown and self.ui.a2_stack_viewer.haveStack:
+            self._a2_refresh_image_view()
 
     def _ls_remove_roi(self):
         if self._ls_roi is not None:
@@ -2615,11 +3355,11 @@ class Analysis2Widget(QtWidgets.QWidget):
         self._ls_od_cb.blockSignals(False)
         self._ls_update_image_view()
         pi = self.ui.a2_spectrumPlot.getPlotItem()
-        pi.setLabel('left', 'Counts')
-        pi.getAxis('left').enableAutoSIPrefix(True)
+        self._a2_set_y_axis_od_mode(pi, False)
         self._ls_update_spectrum()
 
     def _on_ls_od_toggled(self, state):
+        pi = self.ui.a2_spectrumPlot.getPlotItem()
         if state:
             if self._ls_i0 is None:
                 self._ls_od_cb.blockSignals(True)
@@ -2629,13 +3369,9 @@ class Analysis2Widget(QtWidgets.QWidget):
             self._ls_i0_cb.blockSignals(True)
             self._ls_i0_cb.setChecked(False)
             self._ls_i0_cb.blockSignals(False)
-            pi = self.ui.a2_spectrumPlot.getPlotItem()
-            pi.setLabel('left', 'Optical Density')
-            pi.getAxis('left').enableAutoSIPrefix(False)
+            self._a2_set_y_axis_od_mode(pi, True)
         else:
-            pi = self.ui.a2_spectrumPlot.getPlotItem()
-            pi.setLabel('left', 'Counts')
-            pi.getAxis('left').enableAutoSIPrefix(True)
+            self._a2_set_y_axis_od_mode(pi, False)
         self._ls_update_image_view()
         self._ls_update_spectrum()
 
@@ -2676,6 +3412,82 @@ class Analysis2Widget(QtWidgets.QWidget):
             )
         except Exception as exc:
             QtWidgets.QMessageBox.critical(self, "Save Error", f"Could not save:\n{exc}")
+
+    def _ls_render_image_panel(self, width: int = 1000):
+        """The line-spectrum image with its row selection, cropped to the image.
+
+        The view box is usually far taller or wider than the image (the view keeps the
+        pixel aspect), so exporting it whole yields a small image adrift in background.
+        Export the view box, then cut out the image item's footprint.
+        """
+        view = self.ui.a2_imageView.getView()
+        full = self._render_log_view(view, width=width)
+        vb_rect = view.sceneBoundingRect()
+        img_rect = self.ui.a2_imageView.getImageItem().sceneBoundingRect() & vb_rect
+        if full.isNull() or vb_rect.width() <= 0 or img_rect.isEmpty():
+            return full
+        sx = full.width() / vb_rect.width()
+        sy = full.height() / vb_rect.height()
+        crop = QtCore.QRect(int((img_rect.left() - vb_rect.left()) * sx),
+                            int((img_rect.top() - vb_rect.top()) * sy),
+                            max(1, int(img_rect.width() * sx)),
+                            max(1, int(img_rect.height() * sy)))
+        return full.copy(crop & full.rect())
+
+    def _ls_add_to_log(self):
+        """Log the line-spectrum image (with its row selection) beside the spectrum plot."""
+        if self._ls_data is None:
+            QtWidgets.QMessageBox.warning(self, "No Data",
+                                          "Load a Line Spectrum scan before logging.")
+            return
+
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Add to Log")
+        dlg.setMinimumWidth(320)
+        layout = QtWidgets.QVBoxLayout(dlg)
+        cb_meta = QtWidgets.QCheckBox("Metadata", checked=True)
+        layout.addWidget(cb_meta)
+        layout.addWidget(QtWidgets.QLabel("Comment:"))
+        comment_edit = QtWidgets.QLineEdit()
+        layout.addWidget(comment_edit)
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+
+        name = os.path.basename(self._ls_file or "") or "line spectrum"
+        od = self._ls_od_cb.isChecked() and self._ls_i0 is not None
+        detail_text = ""
+        if cb_meta.isChecked():
+            e = self._ls_energies
+            lines = [f"File: {name}",
+                     f"Energies: {len(e)}  ({e[0]:.2f} – {e[-1]:.2f} eV)",
+                     f"Line points: {self._ls_data.shape[0]}",
+                     f"Display: {'Optical density' if od else 'Counts'}"]
+            sl = self._ls_get_roi_slice()
+            if sl is not None:
+                lines.append(f"Spectrum rows: {sl[0]}–{sl[1] - 1}")
+            detail_text = "\n".join(lines)
+
+        try:
+            QtWidgets.QApplication.processEvents()   # flush deferred autorange before export
+            img_q = self._ls_render_image_panel()
+            spec_q = self._render_log_view(self.ui.a2_spectrumPlot.getPlotItem())
+            composite = self._composite_horizontal([img_q, spec_q])
+            meta = {"filename": name, "scan_type": "Line Spectrum"}
+            folder = self._add_image_to_logbook(composite, meta, comment_edit.text(),
+                                                detail_text, data_file=self._ls_file)
+            QtWidgets.QMessageBox.information(
+                self, "Logbook updated",
+                f"Entry added.\n\nLogbook: {os.path.join(folder, 'logbook.pdf')}")
+        except Exception as exc:
+            import traceback
+            QtWidgets.QMessageBox.critical(
+                self, "Logbook error",
+                f"Could not add to logbook:\n{exc}\n\n{traceback.format_exc()}")
 
     # ── end Line Spectrum tab ─────────────────────────────────────────────────
 

@@ -1,22 +1,61 @@
 from PySide6.QtCore import QObject, Signal, QThread
 from typing import Dict, Any, Optional
+import logging
 import os
 import re
 import time
 import sys
 import numpy as np
+from collections import deque
 from queue import Queue
+
+log = logging.getLogger(__name__)
 
 from ..models.scan_model import ScanModel
 from ..models.motor_model import MotorModel
 from ..models.image_model import ImageModel
+from ..models.logbook_model import LogbookModel
 from ...controller.client import stxm_client
 from ...utils.writeNX import stxm
 
 
+class TaskAgentThread(QThread):
+    """Runs TaskAgent.run() in a background thread."""
+
+    message = Signal(str)        # streaming status/trace lines
+    finished_text = Signal(str)  # final text response
+
+    def __init__(self, agent, goal: str):
+        QThread.__init__(self)
+        self._agent = agent
+        self._goal = goal
+
+    def cancel(self):
+        self._agent.cancel()
+
+    def run(self):
+        result = self._agent.run(self._goal, publish_fn=lambda msg: self.message.emit(msg))
+        self.finished_text.emit(result)
+
+
+def command_failure_text(response):
+    """The server's reason for a refused command, as a line for the user, or None.
+
+    The server puts the reason in ``data`` as a string (moveMotor's limit errors, for
+    one); replies whose ``data`` is anything else carry no reason to show.
+    """
+    data = (response or {}).get("data")
+    if not isinstance(data, str) or not data.strip():
+        return None
+    command = response.get("command") or "Command"
+    if command == "moveMotor" and response.get("axis"):
+        return f"Move of {response['axis']} failed: {data.strip()}"
+    return f"{command} failed: {data.strip()}"
+
+
 class ControlThread(QThread):
     """Thread for handling client communication."""
-    
+
     controlResponse = Signal(object)
     
     def __init__(self, client, message_queue):
@@ -56,7 +95,15 @@ class MainController(QObject):
     motor_scan_updated = Signal()                # single motor scan data ready to plot
     live_data_ready = Signal(object, object)     # (stxm object, raw message dict) for stack viewer
     external_scan_started = Signal(str)          # scan started externally (carries scan_type string)
-    
+    intelligence_suggestion_received = Signal(dict)  # agent suggestion or anomaly diagnosis
+    shutter_state_changed = Signal(str)             # gate mode changed: "open", "close", "auto"
+    scan_pause_changed = Signal(bool)               # pause toggled: True=paused, False=resumed
+    task_agent_status = Signal(str)                 # streaming trace from TaskAgent
+    task_agent_done = Signal(str)                   # final TaskAgent response
+    agent_confirmation_requested = Signal(dict)     # {id, summary, details} — agent awaits Approve/Decline
+    agent_script_saved = Signal(str, str)           # (path, description) — agent saved a script draft
+    scan_region_geometry_updated = Signal(dict, str)  # (scan config dict, scan_type) for external scans
+
     def __init__(self):
         super().__init__()
         
@@ -64,6 +111,9 @@ class MainController(QObject):
         self.scan_model = ScanModel()
         self.motor_model = MotorModel()
         self.image_model = ImageModel()
+        # Shared logbook: the GUI view, the Browser/Analysis writers, and the task agent
+        # all operate on this one model so entries appear live wherever they originate.
+        self.logbook_model = LogbookModel()
         
         # Initialize client and communication
         self.client = stxm_client()
@@ -74,6 +124,15 @@ class MainController(QObject):
         self.scanning = False
         self.server_status = False
         self.exiting = False
+        self._gate_mode = ""
+        self._scan_paused = False
+        # time.monotonic() of a GUI cancel whose scan_complete hasn't arrived yet, else
+        # None.  The server keeps streaming the frames already in flight after a cancel;
+        # while this is set they must not be mistaken for an externally started scan
+        # (see _cancel_in_flight).
+        self._cancel_pending_since = None
+        self._task_agent = None
+        self._agent_thread = None
 
         # Display throttle — limit image redraws to this interval (seconds).
         # Scan data is always stored in the model; only the display is rate-limited.
@@ -188,8 +247,12 @@ class MainController(QObject):
             self.control_thread.start()
             self.control_thread.controlResponse.connect(self._handle_client_response)
             
-            # Get configuration
-            self.client.get_config()
+            # Get configuration.  Bounded: this runs while the GUI is still
+            # building its window, so an unreachable or wedged server must fail
+            # into the offline path below rather than hang before anything is
+            # shown.  (The client's own connect-time handshake is bounded the
+            # same way; this is the second attempt, on the same socket.)
+            self.client.get_config(timeout_ms=stxm_client.HANDSHAKE_TIMEOUT_MS)
             self.motor_model.set_motor_info(self.client.motorInfo)
 
             # Seed scan model with the daq_list for the default scan type
@@ -204,6 +267,7 @@ class MainController(QObject):
             
             self.server_status = True
             self.status_updated.emit("Connected to server")
+            self._initialize_task_agent()
             return True
         except Exception as e:
             self.error_occurred.emit(f"Failed to connect to server: {str(e)}")
@@ -232,28 +296,109 @@ class MainController(QObject):
         try:
             # Connect to scan data monitor for motor positions and image updates
             self.client.monitor.scan_data.connect(self._handle_monitor_message)
-            
-            # Try to connect to other monitors
-            try:
-                self.client.ccd.framedata.connect(self._handle_ccd_data)
-            except:
-                pass  # CCD monitor not available
+
+            #NOT USED
+            # # Try to connect to other monitors
+            # try:
+            #     self.client.ccd.framedata.connect(self._handle_ccd_data)
+            # except:
+            #     pass  # CCD monitor not available
                 
-            try:
-                self.client.ptycho.ptychoData.connect(self._handle_ptycho_data)
-            except:
-                pass  # Ptycho monitor not available
+            # try:
+            #     self.client.ptycho.ptychoData.connect(self._handle_ptycho_data)
+            # except:
+            #     pass  # Ptycho monitor not available
                 
         except Exception as e:
             print(f"Warning: Could not connect all monitors: {e}")
             
     def _handle_client_response(self, response):
-        """Handle responses from client commands."""
+        """Handle responses from client commands.
+
+        A refusal that carries the server's reason (a move out of limits, say) is
+        reported as an error with that reason; other False replies (cancel with no
+        scan running) keep the plain status-bar note.
+        """
         if response["status"]:
-            pass
+            return
+        reason = command_failure_text(response)
+        if reason:
+            self.error_occurred.emit(reason)
         else:
             self.status_updated.emit(f"Command response: {response.get('status', 'Unknown')}")
         
+    def _buffer_completed_scan(self):
+        """Push the just-finished _live_stxm into a bounded ring buffer.
+
+        Keeps the last N completed multi-energy scans in memory so the task agent can
+        analyse them after the fact (two-energy element maps, particle counting) without
+        filesystem access to the server's save location.  No copy is needed: the next
+        scan start (start_scan) assigns a *new* stxm object to self._live_stxm, so the
+        buffered reference is never mutated afterward.  Only Image scans build a
+        _live_stxm; for everything else it is None and nothing is buffered.
+        """
+        live = self._live_stxm
+        if live is None:
+            return
+        try:
+            depth = int((self.client.main_config or {}).get(
+                "task_agent", {}).get("scan_buffer_depth", 8))
+        except Exception:
+            depth = 8
+        if depth < 1:
+            return
+        buf = self.image_model._data.get('scan_buffer')
+        if not isinstance(buf, deque) or buf.maxlen != depth:
+            # (Re)create with the configured depth, preserving any existing entries.
+            buf = deque(buf or [], maxlen=depth)
+            self.image_model._data['scan_buffer'] = buf
+        try:
+            energies = list(np.asarray(live.energies.get("default", [])).ravel())
+        except Exception:
+            energies = []
+        scan_id = (getattr(live, 'NXfile', '') or
+                   self.image_model.get('scan_file_name') or '')
+        buf.append({
+            'stxm': live,
+            'scan_id': scan_id,
+            'energies': energies,
+            'scan_type': self.image_model.get('scan_type', ''),
+            'timestamp': time.time(),
+        })
+
+    def _create_live_stxm(self, scan_config, scan_type):
+        """Build the live stxm data object for an Image scan, or None otherwise.
+
+        Shared by the GUI path (start_scan) and the agent path
+        (_on_agent_scan_started) so both buffer completed scans identically. Only
+        Image scans build a _live_stxm; for everything else it is None.
+        """
+        if scan_type and 'Image' in scan_type:
+            try:
+                return stxm(scan_config)
+            except Exception as e:
+                print(f"Warning: could not create live stxm object: {e}")
+        return None
+
+    def _on_agent_scan_started(self, scan_config):
+        """Called by the TaskAgent when it launches a scan straight to the server.
+
+        The task agent bypasses start_scan (it sends {"command": "scan"} via the
+        client), so _live_stxm is never created and the completed scan is never
+        buffered — leaving the agent unable to run post-scan analysis (two-energy
+        element maps, particle counting) on its own scans. Building _live_stxm here,
+        before the scan command is sent, lets the existing monitor handler fill it
+        frame-by-frame and _buffer_completed_scan retain it on scan_complete, exactly
+        as for a GUI scan. Runs in the agent worker thread; the assignment is atomic
+        and agent/GUI scans are mutually exclusive, so no lock is needed.
+        """
+        try:
+            scan_type = scan_config.get('scan_type', '') if isinstance(scan_config, dict) else ''
+            self._live_stxm = self._create_live_stxm(scan_config, scan_type)
+        except Exception as e:
+            log.debug("Could not prepare live stxm for agent scan: %s", e)
+            self._live_stxm = None
+
     def _handle_monitor_message(self, message):
         """Handle real-time monitor messages from client.  These messages are python dictionaries which
         contain the data and it's definition for live display.  It may either be the idle monitor stream
@@ -261,12 +406,17 @@ class MainController(QObject):
         # Handle scan completion
         if message == "scan_complete":
             self.scanning = False
+            self._cancel_pending_since = None
+            self.reset_pause_state()
             self.status_updated.emit("Scan completed")
             # Force a final display update so the last partial image is always shown
             final_image = self.image_model.get('current_image')
             if final_image is not None:
                 self._last_display_time = 0.0  # reset throttle
                 self.image_model.set_current_image(final_image)
+            # Retain the completed multi-energy scan so the task agent can analyse it
+            # later (e.g. two-energy element maps) even after newer scans run.
+            self._buffer_completed_scan()
             self.scan_state_changed.emit(False)  # Signal scan completed
             return  # Early return - nothing else to do
 
@@ -274,7 +424,47 @@ class MainController(QObject):
         if not isinstance(message, dict):
             return
 
+        # Server pushed the authoritative last-scan parameters at scan end (see
+        # dataHandler.sendScanData).  Refresh the client's cached main_config so the
+        # task agent and the "last scan" prefill see the just-run parameters without a
+        # get_config() round-trip.  The agent shares this stxm_client, so its
+        # self._client.main_config["lastScan"] updates in place.
+        if message.get("type") == "scan_config_update":
+            scan_type = message.get("scan_type")
+            scan = message.get("scan")
+            if scan_type and scan is not None and self.client is not None:
+                cfg = getattr(self.client, "main_config", None)
+                if isinstance(cfg, dict):
+                    cfg.setdefault("lastScan", {})[scan_type] = scan
+            return
+
+        # Intelligence agent suggestion — route directly, skip scan data processing
+        if message.get("type") == "intelligence_suggestion":
+            # Anomaly diagnoses (beam loss, focus decline, …) also feed the task agent's
+            # alarm queue so its wait_for_scan() can break out mid-scan and let the user
+            # decide whether to abort. User-query answers are not alarms — skip those.
+            if message.get("anomaly_type") not in (None, "user_query"):
+                alarms = list(self.image_model.get("pending_alarms") or [])
+                alarms.append(message)
+                self.image_model.set("pending_alarms", alarms)
+            self.intelligence_suggestion_received.emit(message)
+            return
+
+        # Intelligence recommendation for the task agent — append to the shared queue
+        if message.get("type") == "task_recommendation":
+            pending = list(self.image_model.get("pending_recommendations") or [])
+            pending.append(message)
+            self.image_model.set("pending_recommendations", pending)
+            self.intelligence_suggestion_received.emit(message)
+            return
+
         try:
+            # Gate/shutter state — emit when it changes
+            gate_mode = message.get("gate_mode")
+            if gate_mode and gate_mode != self._gate_mode:
+                self._gate_mode = gate_mode
+                self.shutter_state_changed.emit(gate_mode)
+
             # Extract motor positions and status
             if 'motorPositions' in message:
                 motor_positions = message['motorPositions']
@@ -316,6 +506,7 @@ class MainController(QObject):
                     raw = message["rawData"]
                     daq_cfg = getattr(self.client, 'daqConfig', {})
                     monitor_data = self.image_model.get('monitor_data', {}).copy()
+                    monitor_frames = {}   # latest full 2-D frame per image-type DAQ
                     for daq_key, daq_data in raw.items():
                         if isinstance(daq_data, dict) and "data" in daq_data:
                             data = daq_data["data"]
@@ -328,10 +519,18 @@ class MainController(QObject):
                                 value = float(np.sum(data))
                                 buf = monitor_data.get(daq_key, []) + [value]
                                 monitor_data[daq_key] = buf[-500:]
+                                # The monitor trace keeps only the scalar sum; retain the
+                                # full frame too so a live-detector view can show it
+                                # without having to make it the selected channel.
+                                if isinstance(data, np.ndarray) and data.ndim >= 2:
+                                    monitor_frames[daq_key] = data
                             else:
                                 value = float(data[0])
                                 buf = monitor_data.get(daq_key, []) + [value]
                                 monitor_data[daq_key] = buf[-500:]
+                    # Silent write (no extra signal): consumers read it when the
+                    # monitor_data_updated signal fires for the trace update below.
+                    self.image_model._data['latest_monitor_frames'] = monitor_frames
                     if self.PROFILE_IMAGE_UPDATE:
                         self._prof_tick('2a_monitor_data_accumulate', time.perf_counter() - _t0)
                         _t0 = time.perf_counter()
@@ -365,6 +564,7 @@ class MainController(QObject):
                 time_remaining = message.get('time_remaining')
                 if time_remaining is not None:
                     self.estimated_time_updated.emit(float(time_remaining))
+                    self.image_model.set('time_remaining', float(time_remaining))
                 
             # Handle Single Motor scan — data arrives as rawData points, not images
             if (message.get('mode') == 'point' and
@@ -422,6 +622,7 @@ class MainController(QObject):
                     'dwell': message.get('dwell'),
                     'scan_region': message.get('scanRegion'),
                     'energy_index': message.get('energyIndex'),
+                    'line_index': message.get('lineIndex'),
                     'scan_id': message.get('scanID', ''),
                     'type': message.get('type'),
                     'mode': message.get('mode'),
@@ -466,6 +667,14 @@ class MainController(QObject):
                             if (daq in self._live_stxm.interp_counts and
                                     region_num < len(self._live_stxm.interp_counts[daq]) and
                                     isinstance(img, np.ndarray) and img.ndim >= 2):
+                                # Only the pixel-grid images belong in the stack viewer.
+                                # Image-type DAQs (e.g. the CCD) publish full detector
+                                # frames (960x960) that don't match the interp_counts
+                                # pixel grid (y_points x x_points); skip them instead of
+                                # letting the assignment raise a broadcast error.
+                                slot = self._live_stxm.interp_counts[daq][region_num][energy_index]
+                                if img.shape != slot.shape:
+                                    continue
                                 self._live_stxm.interp_counts[daq][region_num][energy_index] = img
                         self._live_stxm.NXfile = message.get('scanID', '')
                         self.live_data_ready.emit(self._live_stxm, message)
@@ -474,20 +683,67 @@ class MainController(QObject):
 
                 # Detect scan that started externally (update_image_data has already written
                 # scan_type into image_model, so the view will read the correct type).
-                self._on_external_scan_detected(message.get('type', ''))
+                scan_type_str = message.get('type', '')
+                if self._cancel_in_flight():
+                    scan_type_str = ''
+                if not self.scanning and scan_type_str:
+                    x_center = message.get('xCenter')
+                    x_range  = message.get('xRange')
+                    x_pts    = message.get('xPoints')
+                    y_center = message.get('yCenter')
+                    y_range  = message.get('yRange')
+                    y_pts    = message.get('yPoints')
+                    if None not in (x_center, x_range, x_pts, y_center, y_range, y_pts):
+                        # The broadcast xRange/yRange is the position SPAN (xStop-xStart) =
+                        # (N-1)*step (see base_scan.get_scan_region_geometry). The scan-region
+                        # widget uses the full field (N*step), one pixel larger, so convert by
+                        # adding one step. Without this, a live/external scan — and the in-flight
+                        # messages that arrive after a scan is cancelled — push the routine range
+                        # into the widget, leaving it one pixel too small.
+                        x_step = x_range / (x_pts - 1) if x_pts and x_pts > 1 else 0.0
+                        y_step = y_range / (y_pts - 1) if y_pts and y_pts > 1 else 0.0
+                        region = {
+                            'xCenter': x_center, 'yCenter': y_center,
+                            'xRange':  x_range + x_step, 'yRange':  y_range + y_step,
+                            'xPoints': x_pts,    'yPoints': y_pts,
+                            'xStep':   round(x_step, 4), 'yStep':   round(y_step, 4),
+                        }
+                        # For focus scans, populate the focus (z) fields from the broadcast's
+                        # explicit z geometry — NOT from y_center. The two focus drivers disagree
+                        # on what the y-axis means (osa_focus_scan sets yCenter=zCenter for the
+                        # display, but linear_focus keeps yCenter=SampleY), so reusing y_center
+                        # stuffs SampleY into the Focus Center widget. This is also why an
+                        # in-flight message arriving after a cancel could corrupt the Z center.
+                        if 'Focus' in scan_type_str:
+                            z_center = message.get('zCenter')
+                            z_range  = message.get('zRange')
+                            z_pts    = message.get('zPoints')
+                            if None not in (z_center, z_range, z_pts):
+                                z_step = z_range / (z_pts - 1) if z_pts and z_pts > 1 else 0.0
+                                region.update({
+                                    'zCenter': z_center,
+                                    'zRange':  z_range + z_step,
+                                    'zPoints': z_pts,
+                                    'zStep':   round(z_step, 4),
+                                })
+                        geo_config = {'scan_regions': {'Region1': region}}
+                        self.scan_region_geometry_updated.emit(geo_config, scan_type_str)
+                self._on_external_scan_detected(scan_type_str)
 
         except Exception as e:
             print(f"Error handling monitor message: {e}")
-            
-    def _handle_ccd_data(self, ccd_data):
-        """Handle CCD frame data."""
-        # Update image model with CCD data
-        self.image_model.set('ccd_data', ccd_data)
-        
-    def _handle_ptycho_data(self, ptycho_data):
-        """Handle ptychography data."""
-        # Update image model with ptycho data
-        self.image_model.set('ptycho_data', ptycho_data)
+
+    #NOT USED            
+    # def _handle_ccd_data(self, ccd_data):
+    #     """Handle CCD frame data."""
+    #     # Update image model with CCD data
+    #     self.image_model.set('ccd_data', ccd_data)
+    
+    #NOT USED
+    # def _handle_ptycho_data(self, ptycho_data):
+    #     """Handle ptychography data."""
+    #     # Update image model with ptycho data
+    #     self.image_model.set('ptycho_data', ptycho_data)
 
     def _on_external_scan_detected(self, scan_type: str):
         """Called when scan data arrives while self.scanning is False.
@@ -499,13 +755,33 @@ class MainController(QObject):
         Sets the controller scanning state and emits external_scan_started so
         the view can configure itself exactly as if the user had pressed Begin.
         """
-        if not self.scanning and scan_type:
+        if not self.scanning and scan_type and not self._cancel_in_flight():
             self.scanning = True
             self.image_model._data['motor_scan_x_data'] = []
             self.image_model._data['motor_scan_y_data'] = {}
             self.status_updated.emit(f"External scan detected: {scan_type}")
             self.external_scan_started.emit(scan_type)
-            
+
+    # A cancelled scan's server-side scan_complete normally lands within a line or
+    # two; past this the cancel is treated as settled so a genuinely new external
+    # scan is still picked up even if that message was lost.
+    _CANCEL_SETTLE_SECONDS = 30.0
+
+    def _cancel_in_flight(self) -> bool:
+        """True between a GUI cancel and the server's scan_complete for it.
+
+        The frames the server streams in that window belong to the cancelled scan.
+        Treating them as an external scan would re-enter scanning and make the view
+        re-prefill its energy regions from the cached ``lastScan`` — clobbering the
+        operator's multi-region energy definition on every cancel."""
+        t = self._cancel_pending_since
+        if t is None:
+            return False
+        if time.monotonic() - t > self._CANCEL_SETTLE_SECONDS:
+            self._cancel_pending_since = None
+            return False
+        return True
+
     def get_available_motors(self) -> list:
         """Get list of available motors for display."""
         motor_info = self.motor_model.get('motor_info', {})
@@ -868,8 +1144,14 @@ class MainController(QObject):
             "enable_coarse_only": bool(geometry.get("enable_coarse_only", True)),
         }
 
-    def start_scan(self) -> bool:
-        """Start a scan based on current scan model."""
+    def start_scan(self, preview: bool = False) -> bool:
+        """Start a scan based on current scan model.
+
+        ``preview=True`` marks an abridged sanity-check scan (first region, single
+        energy): it runs on the server like any scan but is NOT pushed to the
+        TaskAgent as the "last GUI scan", so "repeat the last scan" still refers to
+        the full definition.
+        """
         if not self.scan_model.validate():
             self.error_occurred.emit("Invalid scan configuration")
             return False
@@ -891,20 +1173,22 @@ class MainController(QObject):
             scan_config = self.scan_model.to_dict()
             message = {"command": "scan", "scan": scan_config}
             self.message_queue.put(message)
+            # Push the just-launched parameters into the TaskAgent so it can repeat or
+            # modify this scan without a get_config()/update_scan() round-trip.  Skip
+            # this for previews so the agent's "last scan" stays the full definition.
+            if not preview and getattr(self, "_task_agent", None) is not None:
+                try:
+                    self._task_agent.set_last_gui_scan(scan_config)
+                except Exception as e:
+                    log.debug("Could not push scan to TaskAgent: %s", e)
             self.scanning = True
+            self._cancel_pending_since = None
             # Reset motor scan data so a new Single Motor scan starts fresh
             self.image_model._data['motor_scan_x_data'] = []
             self.image_model._data['motor_scan_y_data'] = {}
             # Create stxm data object for Image-type scans (used by stack viewer live display)
             scan_type = self.scan_model.get('scan_type', '')
-            if 'Image' in scan_type:
-                try:
-                    self._live_stxm = stxm(scan_config)
-                except Exception as e:
-                    print(f"Warning: could not create live stxm object: {e}")
-                    self._live_stxm = None
-            else:
-                self._live_stxm = None
+            self._live_stxm = self._create_live_stxm(scan_config, scan_type)
             self.status_updated.emit("Scan started")
             self.scan_state_changed.emit(True)  # Signal scan started
             return True
@@ -918,14 +1202,177 @@ class MainController(QObject):
             message = {"command": "cancel"}
             self.message_queue.put(message)
             self.scanning = False
+            self._cancel_pending_since = time.monotonic()
+            self._scan_paused = False
             self.status_updated.emit("Scan cancelled")
             self.scan_state_changed.emit(False)  # Signal scan completed
         else:
             self.error_occurred.emit("No scan in progress")
 
+    def pause_scan(self):
+        """Toggle pause state on the current scan."""
+        if self.scanning:
+            self.message_queue.put({"command": "pause"})
+            self._scan_paused = not self._scan_paused
+            self.scan_pause_changed.emit(self._scan_paused)
+
+    def reset_pause_state(self):
+        """Clear local pause tracking (called when scan ends)."""
+        if self._scan_paused:
+            self._scan_paused = False
+            self.scan_pause_changed.emit(False)
+
     def set_gate(self, mode: str):
         """Set the shutter/gate mode. mode must be 'auto', 'open', or 'closed'."""
         self.message_queue.put({"command": "setGate", "mode": mode})
+
+    def _initialize_task_agent(self):
+        """Create a TaskAgent if task_agent.enabled=true in main_config.
+
+        main_config comes from the server (over the network on a split GUI/server setup),
+        but the TaskAgent and its LLM client run in THIS (GUI) process — so the API-key
+        env var named by provider.api_key_env must be present in the GUI process, not just
+        in an interactive shell. Logs the resolved config and the full traceback on failure
+        so a silent init failure (which would otherwise route queries to the server's
+        intelligence module) is diagnosable from the log.
+        """
+        cfg = (self.client.main_config or {}).get("task_agent", {})
+        if not cfg.get("enabled", False):
+            log.info("TaskAgent disabled (task_agent.enabled is not true); free-form "
+                     "queries will route to the server intelligence module.")
+            return
+        provider = cfg.get("provider", {}) or {}
+        api_key_env = provider.get("api_key_env", "OPENAI_API_KEY")
+        log.info("Initializing TaskAgent: model=%s base_url=%s api_key_env=%s (present in "
+                 "GUI process=%s)", cfg.get("model"), provider.get("base_url"),
+                 api_key_env, bool(os.environ.get(api_key_env)))
+        # Operator-confirmation gate state: the request_confirmation tool (agent thread)
+        # emits agent_confirmation_requested and blocks on a per-request Event until a GUI
+        # button click calls resolve_agent_confirmation() (GUI thread).
+        import threading
+        self._confirm_lock = threading.Lock()
+        self._confirm_events: dict = {}
+        self._confirm_results: dict = {}
+        self._confirm_counter = 0
+        backend = str(cfg.get("backend", "openai")).lower()
+        try:
+            if backend in ("sdk", "claude_code", "claude-code"):
+                # Prototype Claude Code backend (Agent SDK). Same run()/cancel()/
+                # confirm surface as TaskAgent, so the thread + signal wiring below
+                # is unchanged. project_dir = repo root (holds .mcp.json / .claude).
+                from ...controller.task_agent.sdk_agent import SDKAgent
+                project_dir = os.path.dirname(os.path.dirname(os.path.dirname(
+                    os.path.dirname(os.path.abspath(__file__)))))
+                self._task_agent = SDKAgent(self.client.main_config, project_dir,
+                                            confirm_fn=self._agent_confirm,
+                                            dev_dir=cfg.get("dev_checkout"))
+                log.info("SDKAgent (Claude Code) initialized (project_dir=%s)", project_dir)
+                self.status_updated.emit("Claude Code agent initialized")
+            else:
+                from ...controller.task_agent import TaskAgent
+                self._task_agent = TaskAgent(self.client.main_config, self.client,
+                                             image_model=self.image_model,
+                                             logbook_model=self.logbook_model,
+                                             on_scan_started=self._on_agent_scan_started,
+                                             confirm_fn=self._agent_confirm,
+                                             script_sink=_ScriptsTabSink(self))
+                log.info("TaskAgent initialized (model=%s)", self._task_agent.model)
+                self.status_updated.emit("TaskAgent initialized")
+        except Exception as e:
+            self._task_agent = None
+            log.exception("TaskAgent init failed")
+            self.error_occurred.emit(f"TaskAgent init failed: {e}")
+
+    def _agent_confirm(self, request: dict) -> bool:
+        """Called on the TaskAgent thread by the request_confirmation tool.
+
+        Emit the request to the GUI (which shows Approve/Decline buttons) and BLOCK this
+        thread until the operator resolves it, a Stop/cancel is requested, or a safety
+        timeout elapses.  Returns True if approved, else False (Decline / cancel / timeout).
+        """
+        import threading
+        with self._confirm_lock:
+            self._confirm_counter += 1
+            req_id = self._confirm_counter
+            ev = threading.Event()
+            self._confirm_events[req_id] = ev
+        self.agent_confirmation_requested.emit({
+            "id": req_id,
+            "summary": request.get("summary", "Confirm this action?"),
+            "details": request.get("details", ""),
+        })
+        # Poll so a Stop (cancel) breaks the wait; cap the total wait so a closed GUI can
+        # never wedge the agent thread forever.
+        waited = 0.0
+        while not ev.wait(0.1):
+            waited += 0.1
+            if self._task_agent is not None and self._task_agent.is_cancelled():
+                break
+            if waited >= 3600.0:
+                break
+        with self._confirm_lock:
+            self._confirm_events.pop(req_id, None)
+            approved = self._confirm_results.pop(req_id, False)
+        return bool(approved)
+
+    def resolve_agent_confirmation(self, req_id: int, approved: bool):
+        """Called on the GUI thread when the operator clicks Approve/Decline.
+
+        Records the decision and wakes the blocked TaskAgent thread (see _agent_confirm).
+        """
+        with self._confirm_lock:
+            self._confirm_results[req_id] = bool(approved)
+            ev = self._confirm_events.get(req_id)
+        if ev is not None:
+            ev.set()
+
+    def run_task(self, goal: str):
+        """Submit a goal to the TaskAgent and run it in a background thread."""
+        if self._task_agent is None:
+            self.status_updated.emit("TaskAgent not configured (set task_agent.enabled=true)")
+            return
+        if self._agent_thread is not None and self._agent_thread.isRunning():
+            self.status_updated.emit("TaskAgent is already running — please wait")
+            return
+        self._agent_thread = TaskAgentThread(self._task_agent, goal)
+        self._agent_thread.message.connect(self.task_agent_status.emit)
+        self._agent_thread.finished_text.connect(self.task_agent_done.emit)
+        self._agent_thread.finished.connect(self._on_agent_thread_finished)
+        self._agent_thread.start()
+        self.task_agent_running.emit(True)
+
+    task_agent_running = Signal(bool)   # True when thread starts, False when done
+
+    def cancel_task(self):
+        """Request cancellation of the running TaskAgent task."""
+        if self._agent_thread and self._agent_thread.isRunning():
+            self._agent_thread.cancel()
+            self.task_agent_status.emit("[Cancellation requested — waiting for current step to finish]")
+
+    def reset_task_history(self):
+        """Clear the TaskAgent conversation history to start a fresh session."""
+        if self._task_agent is not None:
+            self._task_agent.reset_history()
+        self.task_agent_status.emit("[Conversation cleared — ready for new topic]")
+
+    def _on_agent_thread_finished(self):
+        self._agent_thread = None
+        self.task_agent_running.emit(False)
+
+    def send_agent_query(self, text: str):
+        """Route a free-form query to TaskAgent if available, otherwise to the server's intelligence module."""
+        if self._task_agent is not None:
+            self.run_task(text)
+        elif (self.client.main_config or {}).get("task_agent", {}).get("enabled", False):
+            # Enabled in config but never initialized — do NOT silently fall through to the
+            # intelligence module (it can't drive the instrument and its 'no session events'
+            # reply masks the real problem). Surface the failure instead.
+            msg = ("Task agent is enabled but failed to initialize — see the log for "
+                   "'TaskAgent init failed'. Query not sent.")
+            log.warning(msg)
+            self.error_occurred.emit(msg)
+        else:
+            self.message_queue.put({"command": "agent_query", "query": text})
 
     def move_motor(self, motor_name: str, position: float) -> bool:
         """Move a motor to the specified position."""
@@ -986,6 +1433,8 @@ class MainController(QObject):
             silent['scan_region_index'] = metadata['scan_region']
         if 'energy_index' in metadata:
             silent['energy_index'] = metadata['energy_index']
+        if metadata.get('line_index') is not None:
+            silent['line_index'] = metadata['line_index']
         if 'type' in metadata:
             silent['scan_type'] = metadata['type']
         if 'scan_id' in metadata and metadata['scan_id']:
@@ -1020,37 +1469,44 @@ class MainController(QObject):
         if parts:
             self.scan_progress_updated.emit(' | '.join(parts))
 
-        # Compute image geometry — prefer scan_regions dict (GUI), fall back to
-        # per-message fields for tiled scans where the server generates sub-regions
-        # ("Region2", "Region3", …) that are not in the GUI's scan_regions dict.
+        # Compute image geometry.
+        # Priority:
+        #   1. Focus scan  → must use scan_model: y display axis = ZonePlateZ,
+        #      so we need zCenter/zRange which the message does not carry.
+        #   2. Message geometry → always accurate; correct for agent/script/tiled
+        #      scans where scan_model may hold stale values from a previous GUI scan.
+        #   3. scan_model region → fallback for drivers that omit geometry.
         scan_regions = self.scan_model.get('scan_regions', {})
         if 'scan_region' in metadata:
             region_name = metadata['scan_region']
             scan_type = self.scan_model.get('scan_type', '')
+            region_data = (scan_regions.get(region_name, {})
+                           if scan_regions else {})
+            msg_has_geometry = metadata.get('msg_x_center') is not None
 
-            if scan_regions and region_name in scan_regions:
-                region_data = scan_regions[region_name]
+            if 'Focus' in scan_type and region_data:
                 x_center = region_data.get('xCenter', 0.0)
                 x_range  = region_data.get('xRange',  70.0)
                 x_pts    = region_data.get('xPoints', 100)
+                y_center = region_data.get('zCenter', 0.0)
+                y_range  = region_data.get('zRange',  70.0)
+                y_pts    = region_data.get('zPoints', 100)
 
-                if 'Focus' in scan_type:
-                    y_center = region_data.get('zCenter', 0.0)
-                    y_range  = region_data.get('zRange',  70.0)
-                    y_pts    = region_data.get('zPoints', 100)
-                else:
-                    y_center = region_data.get('yCenter', 0.0)
-                    y_range  = region_data.get('yRange',  70.0)
-                    y_pts    = region_data.get('yPoints', 100)
-
-            elif metadata.get('msg_x_center') is not None:
-                # Tiled scan: use geometry the scan driver put in the message
+            elif msg_has_geometry:
                 x_center = metadata['msg_x_center']
                 y_center = metadata['msg_y_center']
                 x_range  = metadata['msg_x_range']
                 y_range  = metadata['msg_y_range']
                 x_pts    = metadata.get('msg_x_pts', 100)
                 y_pts    = metadata.get('msg_y_pts', 100)
+
+            elif region_data:
+                x_center = region_data.get('xCenter', 0.0)
+                x_range  = region_data.get('xRange',  70.0)
+                x_pts    = region_data.get('xPoints', 100)
+                y_center = region_data.get('yCenter', 0.0)
+                y_range  = region_data.get('yRange',  70.0)
+                y_pts    = region_data.get('yPoints', 100)
 
             else:
                 region_name = None  # Nothing to update
@@ -1064,6 +1520,7 @@ class MainController(QObject):
                     'y_center':    y_center,
                     'x_range':     x_range,
                     'y_range':     y_range,
+                    'y_points':    y_pts,
                     'image_scale': (pixel_size_x, pixel_size_y),
                     'pixel_size':  pixel_size_x,
                 })
@@ -1263,3 +1720,23 @@ class MainController(QObject):
             time.sleep(0.1)
             
         self.status_updated.emit(f"Simulated {num_points} monitor data points")
+
+
+class _ScriptsTabSink:
+    """Hands the scripts the task agent writes to the Scripts tab (see agent_ports).
+
+    Drafts go in ``<scripts_dir>/agent``, read from main.json on every save so a folder
+    configured after startup is picked up.  ``saved`` runs on the agent's thread; the
+    signal is queued across to the GUI thread.
+    """
+
+    def __init__(self, controller):
+        self._controller = controller
+
+    def folder(self):
+        from ..dashboard.scan_files import runtime_main_config
+        from ..dashboard.script_library import agent_drafts_dir
+        return agent_drafts_dir(runtime_main_config())
+
+    def saved(self, path, description):
+        self._controller.agent_script_saved.emit(path, description or "")

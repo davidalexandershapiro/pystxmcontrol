@@ -2,11 +2,14 @@ import json, time, traceback
 import threading
 from pystxmcontrol.drivers import *
 import os, sys
-from pystxmcontrol.controller.zmqFrameMonitor import zmqFrameMonitor
 from pystxmcontrol.drivers.derivedEnergy import derivedEnergy
 from pystxmcontrol.controller.dataHandler import dataHandler
 from pystxmcontrol.controller.scans import *
 from pystxmcontrol.controller.operation_logger import OperationLogger
+from pystxmcontrol.controller.intelligence import IntelligenceModule, EventRecorder
+from pystxmcontrol.controller.beamline_database import BeamlineDatabase
+from pystxmcontrol.controller.orbit_database import OrbitDatabase
+from pystxmcontrol.controller.move_outcomes import ScanOutcome, check_move_limits
 import asyncio
 import atexit
 import numpy as np
@@ -41,15 +44,35 @@ class controller:
         self.dataSocket = None
         self.scanDef = None
         self.scanning = False
+        # How the last scan ended, reported by getStatus (see move_outcomes).
+        self.scan_outcome = ScanOutcome()
         self.pause = False
+        self._pause_start_time: float | None = None
+        self.pause_timeout_seconds: float = 120
         self.autoZonePlate = True
         self.lock = asyncio.Lock()
         self._log_motors = True
         self._logger = logger
         self.readConfig()
+        self.pause_timeout_seconds = self.main_config.get("scan", {}).get("pause_timeout_seconds", 120)
         self.initialize()
         self.operation_logger = OperationLogger(db_path = self.main_config["server"]["data_dir"], logger=logger,readonly=False)
-        self.operation_logger.start() 
+        self.operation_logger.start()
+        # Beamline parameter database lives server-side so remote GUIs can read/write it
+        # over the network (via the "beamline_db" command) instead of needing filesystem
+        # access to the server machine.
+        self.beamline_db = BeamlineDatabase(data_dir = self.main_config["server"]["data_dir"])
+        # Rotation-orbit history for non-eucentric tomography; same arrangement ("orbit_db").
+        self.orbit_db = OrbitDatabase(data_dir = self.main_config["server"]["data_dir"])
+        intel_cfg = self.main_config.get("intelligence", {})
+        self._event_recorder = EventRecorder(
+            channels=intel_cfg.get("channels", None)
+        )
+        self.dataHandler.intelligence = IntelligenceModule(
+            self.main_config,
+            self._event_recorder,
+            publish_fn=self.dataHandler.zmq_publisher.publish_stxm_data,
+        )
         time.sleep(1)
         self._confirm_motor_positions()
         self.startMonitor()
@@ -95,10 +118,12 @@ class controller:
         for key in self.motorConfig.keys():
             setattr(self.motors[key]["motor"], "config", self.motorConfig[key])
 
-    def addController(self, config):
+    def addController(self, config, simulation=True):
         """
         :param config: motor configuration dictionary
         :type config: dict
+        :param simulation: whether the controller should run in simulation mode
+        :type simulation: bool
         :return: None
         Adds to an existing dictionary with a newly defined controller.  For
         | controller = config["controller"]
@@ -106,26 +131,44 @@ class controller:
         | port = config['port']
         | This executes: controllerType(address = address, port = port) which initializes the controller class
         and communication with the device.
+
+        A controller runs live if *any* motor on it is live; it is only simulated when
+        every one of its axes is simulated.  The caller computes this and passes it in.
         """
-        print("Adding controller type %s with ID %s" %(config["controller"],config["controllerID"]))
+        print("Adding controller type %s with ID %s (simulation=%s)" %(config["controller"],config["controllerID"],bool(simulation)))
         self.controllers[config["controllerID"]] = {}
         self.controllers[config["controllerID"]]["device"] = eval("%s(address = '%s', port = %i, simulation = %i)" \
-                                      %(config["controller"], config["controllerID"], config["port"], config["simulation"]))
+                                      %(config["controller"], config["controllerID"], config["port"], int(simulation)))
 
     def initialize(self):
+        # Simulation is per-axis.  Fold the global CLI --simulation flag into each motor's
+        # config (global sim forces every axis simulated; when the server runs live each
+        # axis' own config decides) and default a missing entry to True (safe default).
+        for key, mc in self.motorConfig.items():
+            if mc["type"] == "primary":
+                mc["simulation"] = bool(self.simulation) or bool(mc.get("simulation", True))
+
+        # A controller is simulated only if ALL of its primary motors are simulated;
+        # if any axis is live the controller must open its real connection.
+        controller_sim = {}
+        for mc in self.motorConfig.values():
+            if mc["type"] == "primary":
+                cid = mc["controllerID"]
+                controller_sim[cid] = controller_sim.get(cid, True) and bool(mc["simulation"])
+
         for key in self.motorConfig.keys():
             if self.motorConfig[key]["type"] == "primary":
+                cid = self.motorConfig[key]["controllerID"]
                 ##for this motor, add the controller if it doesn't exist
-                if self.motorConfig[key]["controllerID"] not in self.controllers.keys():
-                    self.addController(self.motorConfig[key])
-                    simulation = bool(self.motorConfig[key]["simulation"])
-                    self.controllers[self.motorConfig[key]["controllerID"]]["device"].initialize(simulation = simulation)
+                if cid not in self.controllers.keys():
+                    self.addController(self.motorConfig[key], simulation=controller_sim[cid])
+                    self.controllers[cid]["device"].initialize(simulation=controller_sim[cid])
                 else:
-                    print("controller %s already available" %self.motorConfig[key]["controllerID"])
+                    print("controller %s already available" % cid)
 
                 ##initialize the motor driver and add the controller
                 self.motors[key] = {"motor": eval(self.motorConfig[key]["driver"] + '()')} #{"motor":xpsMotor()}
-                self.motors[key]["motor"].controller = self.controllers[self.motorConfig[key]["controllerID"]]["device"]
+                self.motors[key]["motor"].controller = self.controllers[cid]["device"]
 
                 ##add the config to the motor, then connect
                 setattr(self.motors[key]["motor"], "config", self.motorConfig[key])
@@ -190,12 +233,16 @@ class controller:
                     self.operation_logger.log_motor_position(motor,self.allMotorPositions[motor],
                                                          motor_offset = self.motors[motor]["motor"].config["offset"])
 
+    # Motors worth recording to the intelligence event log regardless of scan state.
+    # Fine piezos (SampleX/Y) are excluded — they move every line during a scan.
+    _INTEL_MOTORS = {"Energy", "ZonePlateZ", "SampleZ"}
+
     def moveMotor(self, axis, pos, log=True, **kwargs):
 
         # Determine if we should log this move
         # If log is explicitly set, use that. Otherwise, auto-detect: log if NOT scanning
         should_log = log if log is not None else not self.scanning or self.main_config["server"]["log motors while scanning"]
- 
+
         # Log the move start
         if should_log:
             self.operation_logger.log_motor_move(axis, pos)
@@ -224,6 +271,20 @@ class controller:
                     axis, actual_position=actual_pos,
                     motor_offset = self.motors[axis]["motor"].config.get("offset",0)
                 )
+
+            # Record to intelligence event log for key motors and all manual moves
+            record_intel = axis in self._INTEL_MOTORS or not self.scanning
+            if record_intel:
+                try:
+                    actual_pos = self.motors[axis]["motor"].getPos()
+                except Exception:
+                    actual_pos = None
+                self.dataHandler.record_event(
+                    "motor_moved",
+                    motor=axis, target=pos, actual=actual_pos,
+                    during_scan=self.scanning,
+                )
+
         except Exception as e:
             # Log failed move
             print(e)
@@ -234,6 +295,11 @@ class controller:
                     success=False, error_message=str(e)
                 )
             raise
+
+    def check_move_limits(self, axis, pos):
+        """Raise SoftwareLimitError if a manual move of *axis* to *pos* would be
+        refused for limits; the server calls this before a ``moveMotor`` command."""
+        check_move_limits(axis, pos, self.motors[axis]["motor"], self.motorConfig.get(axis))
 
     def changeMotorConfig(self, c):
         key = c["config"]
@@ -402,17 +468,21 @@ class controller:
                     )
                 except Exception:
                     pass
-                self.dataHandler.zmq_send_string({'event': 'stxm', 'data': {"identifier":os.path.basename(file_path)}})
                 #end scan loop here
 
-            scan_status = "completed"
+            # Only the cancel command clears self.scanning before this point.
+            scan_status = "completed" if self.scanning else "cancelled"
 
         except Exception as e:
             print(e)
             scan_status = "failed"
-            scan_error = str(e)
+            scan_error = f"{type(e).__name__}: {e}"
             raise
         finally:
+            # "started" here means something other than an Exception (e.g. SystemExit)
+            # ended the scan.
+            self.scan_outcome.finish(
+                "failed" if scan_status == "started" else scan_status, scan_error)
             # Log scan end
             scan_duration = time.time() - scan_start_time
             file_path = getattr(self.dataHandler.data, 'file_name', None) if hasattr(self, 'dataHandler') else None
@@ -442,9 +512,18 @@ class controller:
         scan["source_type"] = self.main_config["source"]["type"]
         scan["source_name"] = self.main_config["source"]["name"]
         scan["source_probe"] = self.main_config["source"]["probe"]
+        # trigger_mode is now a per-scan setting (scan.json), not a per-daq one.  Inject it
+        # here so every scan path (GUI, scripter, agent) carries it on the scan dict.
+        scan["trigger_mode"] = self.scanConfig.get(scan["scan_type"], {}).get("trigger_mode", "line")
+        # daq_master selects the fly-scan pixel-clock direction (persistent instrument
+        # config in scan.json, set once per rig): False (default) = stage emits the
+        # clock, DAQ triggered "EXT" (e.g. MCL); True = DAQ masters the clock via its
+        # gate output and drives the (slave) stage stream (e.g. SmarAct MCS2).
+        scan["daq_master"] = self.scanConfig.get(scan["scan_type"], {}).get("daq_master", False)
         def run_scan():
             asyncio.run(self.scan_helper(scan))
         if not self.scanThread.is_alive():
+            self.scan_outcome.begin(scan.get("scan_type"))
             self.scanThread = threading.Thread(target=run_scan, args=())
             self.scanThread.start()
 
@@ -459,8 +538,8 @@ class controller:
                 d = dwell
                 s = samples
             else:
-                d = dwell / self.daqConfig[daq].get("oversamling_factor",1)
-                s = samples * self.daqConfig[daq].get("oversamling_factor",1)
+                d = dwell / self.daqConfig[daq].get("oversampling_factor",1)
+                s = samples * self.daqConfig[daq].get("oversampling_factor",1)
             self.daq[daq].config(d, count = count, samples = s, trigger = trigger)
 
     async def read_daq(self, daq, dwell, shutter = True):

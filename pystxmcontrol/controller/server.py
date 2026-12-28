@@ -1,6 +1,8 @@
 import threading, traceback, zmq
 from pystxmcontrol.controller.controller import controller
 from pystxmcontrol.utils.logger import logger
+from pystxmcontrol.controller import scan_files
+from pystxmcontrol.controller import orbit_database
 import time, os, datetime, sys
 import asyncio
 import atexit
@@ -8,7 +10,7 @@ from optparse import OptionParser
 import zmq.asyncio
 
 parser = OptionParser()
-parser.add_option('--simulation', dest = 'simulation', default = '1', help = 'use simulation motor moves and data. ON by default.')
+parser.add_option('--simulation', dest = 'simulation', default = '0', help = 'use simulation motor moves and data. OFF by default.')
 parser.add_option('--tty', dest = 'TTYNAME', default = '/dev/pts/0')
 (options, args) = parser.parse_args()
 options = vars(options)
@@ -68,7 +70,32 @@ class stxmServer:
         while self.running:
 
             message={"command":None}
-            message = await self.command_sock.recv_pyobj()
+            try:
+                message = await self.command_sock.recv_pyobj()
+            except zmq.Again:
+                # libzmq can flag POLLIN and then discard the frame (a malformed or
+                # half-sent message, e.g. a port scanner or a client dropping
+                # mid-send), so the non-blocking recv finds nothing.  The REP socket
+                # is still waiting for a request; just wait again.
+                self._logger.log("Spurious EAGAIN on command socket; ignoring", level="info")
+                continue
+            except Exception as e:
+                # A complete frame arrived but did not unpickle (garbage from a stray
+                # connection, or a client pickling a class the server can't import).
+                # The REP socket now owes a reply, so send an error before receiving
+                # again or every later recv would fail with EFSM.
+                self._logger.log(f"Undecodable message on command socket: {e!r}", level="error")
+                self.command_sock.send_pyobj({"command": None, "status": False,
+                                              "data": "Could not decode request.",
+                                              "time": str(datetime.datetime.now())})
+                continue
+            if not isinstance(message, dict):
+                # Unpickled fine but isn't a command dict; reply so REP stays in step.
+                self._logger.log(f"Non-dict message on command socket: {type(message).__name__}", level="error")
+                self.command_sock.send_pyobj({"command": None, "status": False,
+                                              "data": "Request must be a dict.",
+                                              "time": str(datetime.datetime.now())})
+                continue
 
             # Record start time for command logging
             cmd_start_time = time.time()
@@ -80,8 +107,14 @@ class stxmServer:
                 self.controller.readConfig()
                 self.controller.updateMotorConfig()
                 message["status"] = True
+                # Strip staff-password secrets from the outgoing config: no client
+                # reads them from here (both GUIs authenticate against their local
+                # main.json), so the hash/salt must never leave the server.  Shallow
+                # copy of the top level only — do not mutate the in-memory config.
+                safe_main_config = {k: v for k, v in self.controller.main_config.items()
+                                    if k not in ("staff_password_hash", "staff_password_salt")}
                 message["data"] = self.controller.motorConfig, self.controller.scanConfig, \
-                    self.controller.allMotorPositions,self.controller.daqConfig, self.controller.main_config
+                    self.controller.allMotorPositions,self.controller.daqConfig, safe_main_config
                 message["mode"] = "idle"
                 message["time"] = str(datetime.datetime.now())
                 self.command_sock.send_pyobj(message)
@@ -115,10 +148,15 @@ class stxmServer:
                 message["status"] = True
                 error_msg = None
                 try:
+                    # Most drivers only print when a move is out of limits; check
+                    # first so the client gets the refusal (manual moves only, scans
+                    # move through controller.moveMotor directly).
+                    self.controller.check_move_limits(message["axis"], message["pos"])
                     message["data"] = self.controller.moveMotor(message["axis"], message["pos"])
                 except Exception as e:
                     message['data'] = str(e)
                     message['status'] = False
+                    error_msg = str(e)
                 message["mode"] = "idle"
                 message["time"] = str(datetime.datetime.now())
                 self.command_sock.send_pyobj(message)
@@ -132,6 +170,14 @@ class stxmServer:
                     error_message=error_msg,
                     duration=time.time() - cmd_start_time
                 )
+                # Intelligence: manual motor move (controller.moveMotor already records
+                # key motors; this catches the user-initiated context explicitly)
+                if not scanning:
+                    self.controller.dataHandler.record_event(
+                        "manual_motor_move",
+                        motor=message.get("axis"), target=message.get("pos"),
+                        success=message["status"],
+                    )
             elif message["command"] == "stop_monitor":
                 message["status"] = True
                 error_msg = None
@@ -194,6 +240,66 @@ class stxmServer:
                     mode=message["mode"],
                     duration=time.time() - cmd_start_time
                 )
+                # Intelligence: manual measurement records shutter state explicitly
+                self.controller.dataHandler.record_event(
+                    "manual_measurement",
+                    daq=message.get("daq"),
+                    dwell=message.get("dwell"),
+                    shutter=message.get("shutter"),
+                )
+            elif message["command"] == "list_scans":
+                # Metadata only: an agent can see what scans exist without moving any
+                # image data, which matters because the client may be on another host.
+                try:
+                    data_dir = self.controller.main_config["server"]["data_dir"]
+                    message["data"] = scan_files.list_scans(
+                        data_dir, limit=int(message.get("limit", 20) or 20))
+                    message["status"] = True
+                except Exception as e:
+                    message["status"] = False
+                    message["data"] = f"Could not list scans: {e}"
+                message["mode"] = "scanning" if scanning else "idle"
+                message["time"] = str(datetime.datetime.now())
+                self.command_sock.send_pyobj(message)
+
+            elif message["command"] == "get_scan_data":
+                # The whole point: a client with no filesystem access to data_dir gets
+                # the arrays from here. frames=None returns the full dataset; pass an
+                # int for the last N energy frames when that is all that is needed.
+                try:
+                    path = message.get("path")
+                    if not path:
+                        data_dir = self.controller.main_config["server"]["data_dir"]
+                        listing = scan_files.list_scans(data_dir, limit=1)
+                        path = listing[0]["path"] if listing else None
+                    result = scan_files.read_scan(
+                        path, frames=message.get("frames"),
+                        detector=message.get("detector", "default"),
+                        region=int(message.get("region") or 0)) if path else None
+                    message["status"] = result is not None
+                    message["data"] = result if result is not None else \
+                        f"No scan data available for {path!r}"
+                except Exception as e:
+                    message["status"] = False
+                    message["data"] = f"Could not read scan data: {e}"
+                message["mode"] = "scanning" if scanning else "idle"
+                message["time"] = str(datetime.datetime.now())
+                self.command_sock.send_pyobj(message)
+
+            elif message["command"] == "get_beam_quality":
+                # Answered from the in-progress scan data, and answered IMMEDIATELY:
+                # the caller polls n_filled_rows to decide when enough fresh lines have
+                # arrived, so waiting here would hold the command socket (and therefore
+                # every other client's commands) for the length of a scan line.
+                stats = self.controller.dataHandler.beam_quality(
+                    daq=message.get("daq", "default"),
+                    lines=int(message.get("lines", 5) or 5))
+                message["status"] = stats is not None
+                message["data"] = stats
+                message["mode"] = "scanning" if scanning else "idle"
+                message["time"] = str(datetime.datetime.now())
+                self.command_sock.send_pyobj(message)
+
             elif message["command"] == "getMotorPositions":
                 message["status"] = True
                 self.controller.getMotorPositions()
@@ -218,6 +324,9 @@ class stxmServer:
                 else:
                     message["status"] = True
                     message["mode"] = "idle"
+                    # How the last scan ended, so a client waiting on it can tell a
+                    # failure from a finish: {"status", "error", "scan_type"}.
+                    message["last_scan"] = self.controller.scan_outcome.snapshot()
                 message["time"] = str(datetime.datetime.now())
                 self.command_sock.send_pyobj(message)
 
@@ -335,6 +444,7 @@ class stxmServer:
                 if self.controller.scanning:
                     message["status"] = True
                     message["mode"] = "idle"
+                    self.controller.dataHandler.record_event("scan_cancelled")
                     self.controller.end_scan()
                 else:
                     message["status"] = False
@@ -355,6 +465,13 @@ class stxmServer:
                     message["status"] = True
                     message["mode"] = "idle"
                     self.controller.pause = not (self.controller.pause)
+                    if self.controller.pause:
+                        self.controller._pause_start_time = time.time()
+                    else:
+                        self.controller._pause_start_time = None
+                    self.controller.dataHandler.record_event(
+                        "scan_paused" if self.controller.pause else "scan_resumed"
+                    )
                 else:
                     message["status"] = False
                     message["mode"] = "idle"
@@ -421,14 +538,12 @@ class stxmServer:
                 self.command_sock.send_pyobj(message)
 
             elif message["command"] == "setGate":
+                message["status"] = True
                 if message["mode"] == "open":
-                    status = True
                     self.controller.daq["default"].gate.mode = "open"
                 elif message["mode"] == "closed":
-                    status = False
                     self.controller.daq["default"].gate.mode = "close"
                 elif message["mode"] == "auto":
-                    status = False
                     self.controller.daq["default"].gate.mode = "auto"
                 message["time"] = str(datetime.datetime.now())
                 self.controller.daq["default"].gate.setStatus()
@@ -442,6 +557,83 @@ class stxmServer:
                     mode="idle",
                     duration=time.time() - cmd_start_time
                 )
+                self.controller.dataHandler.record_event(
+                    "shutter_changed",
+                    mode=message.get("mode"),
+                    during_scan=scanning,
+                )
+            elif message["command"] == "beamline_db":
+                # Server-side access to the beamline parameter database so remote GUIs
+                # don't need filesystem access. action selects the operation.
+                action = message.get("action")
+                try:
+                    db = self.controller.beamline_db
+                    if action == "list_energies":
+                        message["data"] = db.get_desired_energies()
+                    elif action == "get_entry":
+                        message["data"] = db.get_entry(message["energy"])
+                    elif action == "upsert_entry":
+                        db.upsert_entry(message["energy"],
+                                        modified_by=message.get("modified_by", "staff"),
+                                        **message.get("fields", {}))
+                        message["data"] = True
+                    elif action == "delete_entry":
+                        db.delete_entry(message["energy"])
+                        message["data"] = True
+                    else:
+                        raise ValueError(f"unknown beamline_db action '{action}'")
+                    message["status"] = True
+                except Exception as e:
+                    message["status"] = False
+                    message["data"] = None
+                    message["error"] = str(e)
+                message["mode"] = "idle"
+                message["time"] = str(datetime.datetime.now())
+                self.command_sock.send_pyobj(message)
+
+                self.controller.operation_logger.log_command(
+                    command=command_name,
+                    parameters={"action": action, "energy": message.get("energy")},
+                    status=message["status"],
+                    mode="idle",
+                    duration=time.time() - cmd_start_time,
+                )
+            elif message["command"] == "orbit_db":
+                # Rotation-orbit database, reached remotely like beamline_db. The action is
+                # an OrbitDatabase method from an allowlist; args are its keyword arguments.
+                action = message.get("action")
+                try:
+                    message["data"] = orbit_database.dispatch(
+                        self.controller.orbit_db, action, message.get("args"))
+                    message["status"] = True
+                except Exception as e:
+                    message["status"] = False
+                    message["data"] = None
+                    message["error"] = str(e)
+                message["mode"] = "scanning" if scanning else "idle"
+                message["time"] = str(datetime.datetime.now())
+                self.command_sock.send_pyobj(message)
+
+                self.controller.operation_logger.log_command(
+                    command=command_name,
+                    parameters={"action": action},
+                    status=message["status"],
+                    mode="idle",
+                    duration=time.time() - cmd_start_time,
+                )
+            elif message["command"] == "agent_query":
+                message["status"] = True
+                message["mode"] = "idle"
+                message["time"] = str(datetime.datetime.now())
+                self.command_sock.send_pyobj(message)
+                query_text = message.get("query", "")
+                intel = getattr(self.controller.dataHandler, "intelligence", None)
+                if intel and intel.enabled and intel._agent:
+                    recent = intel.recorder.recent("events", 30)
+                    publish_fn = self.controller.dataHandler.zmq_publisher.publish_stxm_data
+                    asyncio.create_task(
+                        intel._agent.query(query_text, recent, publish_fn=publish_fn)
+                    )
             else:
                 message["status"] = False
                 message["mode"] = "idle"
@@ -465,7 +657,7 @@ class stxmServer:
             message["time"] = str(datetime.datetime.now())
             self.command_sock.send_pyobj(message)
 
-if __name__=="__main__":
+def main():
     a = stxmServer(simulation = options['simulation'])
     try:
         asyncio.run(a.command_handler())
@@ -474,3 +666,6 @@ if __name__=="__main__":
         a.cleanup()
         print("Server stopped")
         sys.exit(0)
+
+if __name__=="__main__":
+    main()

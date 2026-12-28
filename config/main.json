@@ -1,11 +1,17 @@
 {
+    "gui": {
+        "theme": "light",
+        "icon": "als-logo.png",
+        "font_scale": 0.85,
+        "scripts_dir": "",
+        "tabs": ["acquisition", "browser", "analysis", "agent", "scripts"]
+    },
     "server": {
         "allowedSubnets": ["127.0.0"],
-        "host": "127.0.0.1",
+        "stxm_address": "127.0.0.1",
         "name": "My STXM",
         "command_port": 9999,
         "stxm_data_port": 9998,
-        "ccd_data_port": 9997,
         "stxm_file_port": 9996,
         "publish_zmq": false,
         "data_dir": "/data",
@@ -26,7 +32,8 @@
     "source": {
         "type": "Synchrotron X-ray Source",
         "name": "Beamline X.X.X.X",
-        "probe": "x-ray"
+        "probe": "x-ray",
+        "beamline": "X.X.X.X"
     },
     "monitor": {
         "dwell": 100
@@ -34,7 +41,11 @@
     "ptychography": {
         "position_jitter": 0.25,
         "defocus": 15.0,
-        "streaming": false
+        "ccd_dwell_pad_ms": 10.0
+    },
+    "scan": {
+        "pause_timeout_seconds": 120,
+        "osa_velocity_mm_s": 0.25
     },
     "geometry": {
         "distance": 200.0,
@@ -49,6 +60,50 @@
         "energy overhead": 1,
         "point overhead": 0.0,
         "max line length": 100
+    },
+    "intelligence": {
+        "enabled": false,
+        "channels": {
+            "events": 500,
+            "metrics": 200
+        },
+        "anomaly": {
+            "zscore_threshold": 3.0,
+            "zscore_window": 20,
+            "drift_window": 15,
+            "drift_threshold": -0.05,
+            "focus_decline_pct": 30.0
+        },
+        "agent": {
+            "enabled": false,
+            "provider": "anthropic",
+            "model": "claude-haiku-4-5-20251001",
+            "base_url": null,
+            "api_key_env": "ANTHROPIC_API_KEY",
+            "cooldown_seconds": 60,
+            "max_context_events": 30
+        },
+        "recommendations": {
+            "offcenter_threshold_fov": 0.2
+        }
+    },
+    "simulation": {
+        "sample_type": "particles"
+    },
+    "task_agent": {
+        "enabled": false,
+        "model": "claude-opus-4-7",
+        "max_iterations": 20,
+        "scan_buffer_depth": 8,
+        "logbook_context": {
+            "enabled": false,
+            "max_entries": 50,
+            "authors": null
+        },
+        "provider": {
+            "base_url": null,
+            "api_key_env": "OPENAI_API_KEY"
+        }
     },
     "lastScan": {
         "Image": {

@@ -5,7 +5,6 @@
     "type": "point",
     "driver": "keysight53230A",
     "address": "USB::0x0957::0x1907::INSTR",
-    "trigger_mode": "line",
     "measurement_mode": "TOT",
     "port": 5025,
     "channel": 1,
@@ -13,6 +12,9 @@
     "ndim": 0,
     "gate": true,
     "gate address": "/dev/arduino",
+    "minimum_dwell": 1,
+    "dwell_pad": 0,
+    "time_resolution": 1,
     "record": true,
     "simulation": true
   }

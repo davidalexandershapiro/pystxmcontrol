@@ -4,6 +4,7 @@ from .stack_mainwindow import Ui_stackViewer
 from pystxmcontrol.utils.general import find_nearest
 from pystxmcontrol.utils.stack import stack
 from pystxmcontrol.utils.image import image
+from pystxmcontrol.gui.stack_files import STACK_FILE_FILTER, describe_stack
 from skimage.io import imsave
 import os
 import numpy as np
@@ -63,7 +64,8 @@ class scaleBar(pg.GraphicsObject):
 
 class stackViewerWidget(QtWidgets.QWidget):
 
-    stack_loaded = QtCore.Signal()        # emitted after a stack is fully loaded/updated
+    stack_loaded = QtCore.Signal()        # emitted when a new dataset is loaded (file, region, detector, reset)
+    frames_changed = QtCore.Signal()      # emitted when processedFrames of the current dataset change (filter/undo)
     progress_updated = QtCore.Signal(int) # emitted during alignment with percent 0-100
     auto_process_done = QtCore.Signal()   # emitted specifically after autoProcess (OD ready)
 
@@ -125,6 +127,7 @@ class stackViewerWidget(QtWidgets.QWidget):
         self.pointPens = []
         self.roiPens = []
         self.iRegion = 0
+        self.daq = "default"
         self.mainPlotPen = pg.mkPen('w',width=self.plotLineWidth, style = QtCore.Qt.SolidLine)
         self.penStyles = [QtCore.Qt.SolidLine, QtCore.Qt.DashLine]
         self.ui.specPlot.showGrid(x = True, y = True)
@@ -173,12 +176,20 @@ class stackViewerWidget(QtWidgets.QWidget):
     def changeRegion(self):
         self.reset()
         print(self.ui.regionSelect.currentIndex())
-        self.stack = stack(fileName = self.stack_file, iRegion = self.ui.regionSelect.currentIndex())
+        self.stack = stack(fileName = self.stack_file, iRegion = self.ui.regionSelect.currentIndex(), daq = self.daq)
         self.iRegion = self.ui.regionSelect.currentIndex()
+        self.daq = self.stack.daq
         self.haveStack = True
         self.ui.verticalSlider.setMaximum(len(self.stack.energies) - 1)
         self.updateMainImage()
         self._populate_metadata()
+
+    def changeDetector(self, daq):
+        """Reload the current region of the open .stxm file from detector ``daq``."""
+        if not self.haveStack or not self.stack_file or daq == self.daq:
+            return
+        self.daq = daq
+        self.changeRegion()
 
     def toggleTrackMouse(self):
         if self.haveStack:
@@ -243,11 +254,15 @@ class stackViewerWidget(QtWidgets.QWidget):
         self.clickPoint = False
 
     def getFileName(self):
-        self.stack_file = str(QtWidgets.QFileDialog.getOpenFileName(self, \
-            'Open File', '/')[0])
+        self.stack_file = str(QtWidgets.QFileDialog.getOpenFileName(
+            self, 'Open Stack', '', STACK_FILE_FILTER)[0])
         if self.stack_file != '':
-            try: self.receiveStack(self.stack_file)
-            except IOError:print("No Such File or Directory.")
+            try:
+                self.receiveStack(self.stack_file)
+            except (IOError, ValueError) as e:
+                # A TIFF with no energy list, a mismatched one, an unreadable file: say
+                # which file and why, rather than printing to a console nobody is reading.
+                QtWidgets.QMessageBox.warning(self, "Could not open stack", str(e))
 
     def mapROIspectra(self):
         if self.haveStack:
@@ -449,7 +464,7 @@ class stackViewerWidget(QtWidgets.QWidget):
             self.progress_updated.emit(0)
             self.stack.subtractDarkField()
             self.stack.despike()
-            self.stack.alignFrames(mode='translation',
+            self.stack.alignFrames(mode='manualtranslation',
                                    progress_callback=lambda pct: self.progress_updated.emit(pct))
             self.stack.calcOD()
             self.ui.toggleOD.setCheckState(QtCore.Qt.Checked)
@@ -463,51 +478,65 @@ class stackViewerWidget(QtWidgets.QWidget):
         if self.haveStack:
             self.stack.update()
             self.stack.processedFrames = self.stack.processedFrames - value
-            self.stack_loaded.emit()
+            self.frames_changed.emit()
 
     def undoFilter(self):
         """Restore processedFrames from lastFrames via stack.undo()."""
         if self.haveStack:
             self.stack.undo()
-            self.stack_loaded.emit()
+            self.frames_changed.emit()
 
     def applyMedianFilter(self, size):
         """Apply median filter with given kernel size (saves undo state first)."""
         if self.haveStack:
             self.stack.medianFilter(size=size)
-            self.stack_loaded.emit()
+            self.frames_changed.emit()
 
     def applyDespike(self, kernel_size, n_sigma):
         """Apply despike with given kernel size and sigma threshold (saves undo state first)."""
         if self.haveStack:
             self.stack.despike(kernel_size=kernel_size, n_sigma=n_sigma)
-            self.stack_loaded.emit()
+            self.frames_changed.emit()
 
-    def applyPCA(self, n_components, n_clusters, reduce_mass_effects, remove_pre_edge):
-        """Run PCA and k-means clustering.  Optionally remove pre-edge background first."""
+    def applyPCA(self, n_components, n_clusters, reduce_mass_effects, remove_pre_edge,
+                 frames=None):
+        """Run PCA and k-means clustering on *frames* (default: the stack's OD).
+
+        Analysis only: the OD dataset is never modified, so this does not emit
+        stack_loaded.  remove_pre_edge subtracts a PCA-filtered pre-edge frame from the
+        PCA input only.
+        """
         if not self.haveStack:
             return
-        if self.stack.odFrames is None:
-            self.stack.calcOD()
+        if frames is None:
+            if self.stack.odFrames is None:
+                self.stack.calcOD()
+            frames = self.stack.odFrames
         pca_offset = 1 if reduce_mass_effects else 0
         if remove_pre_edge:
-            self.stack.removePreEdge()
-        self.stack.calcPCA(nPC=n_components, pcaOffset=pca_offset, nClusters=n_clusters)
-        self.stack.rgbClusterImage = self.stack.rgbClusterMap()
-        self.stack_loaded.emit()
+            # Same background as stack.removePreEdge(), applied to a copy.
+            self.stack.pcaFilterImages(nPC=5, frames=frames)
+            frames = frames - self.stack.filteredImages[0]
+        self.stack.calcPCA(nPC=n_components, pcaOffset=pca_offset, nClusters=n_clusters,
+                           frames=frames)
 
     def applyRGBMap(self, cluster_indices):
-        """Compute the RGB map from the selected cluster spectra (1-based indices)."""
-        if not self.haveStack or not self.stack.clusterSpectra:
+        """Compute the PCA RGB map from the selected PCA cluster spectra (1-based indices).
+
+        Fits the PCA-filtered images of the last PCA run, regardless of any NMF run
+        since; the result is stored on stack.pcaResult.rgbImage.
+        """
+        res = self.stack.pcaResult if self.haveStack else None
+        if res is None or not res.clusterSpectra:
             return
-        spectra = [self.stack.clusterSpectra[i - 1] for i in cluster_indices
-                   if 0 < i <= len(self.stack.clusterSpectra)]
+        spectra = [res.clusterSpectra[i - 1] for i in cluster_indices
+                   if 0 < i <= len(res.clusterSpectra)]
         n = len(spectra)
         if n < 2:
             return
         rgb = [1] * n + [0] * (3 - n)
-        self.stack.rgbMap(spectra, rgb)
-        self.stack_loaded.emit()
+        self.stack.rgbMap(spectra, rgb, frames=res.filteredImages)
+        res.rgbImage = self.stack.rgbImage
 
     def applyRegistration(self, mode, sobel_filter=False, autocrop=True):
         """Run frame registration with the given mode and options."""
@@ -532,6 +561,11 @@ class stackViewerWidget(QtWidgets.QWidget):
             return
         nx = getattr(self.stack, 'nx', None)
         if nx is None:
+            # A stack with no NXstxm header (TIFF, HDR, CXI) still has a shape, an
+            # energy axis and a file name worth showing.
+            header = [f"File:          {os.path.basename(self.stack_file or '')}",
+                      "\u2500" * 44]
+            self.metadata_edit.setPlainText("\n".join(header + describe_stack(self.stack)))
             return
         meta = getattr(nx, 'meta', {})
 
@@ -584,14 +618,21 @@ class stackViewerWidget(QtWidgets.QWidget):
         self.initializeGUI()
         self.stack_file = fileName
         self.stack = stack(fileName = self.stack_file)
+        self.daq = self.stack.daq
         self.haveStack = True
         self.ui.verticalSlider.setMaximum(len(self.stack.energies) - 1)
         self.ui.frameEnergy.setText("Energy = %s eV" %str(self.stack.energies[self.ui.verticalSlider.value()]))
         self.ui.fileName.setText(self.stack_file)
-        if ".hdr" in fileName:
-            self.nRegion = self.stack.hdr['nRegions']
-        elif ".stxm" in fileName:
-            self.nRegion = self.stack.nx.nRegions
+        # Region count comes from whichever header the stack loaded, not from the file
+        # extension: a format with no region concept (TIFF, CXI) is a single region.
+        nx = getattr(self.stack, 'nx', None)
+        hdr = getattr(self.stack, 'hdr', None)
+        if nx is not None:
+            self.nRegion = nx.nRegions
+        elif isinstance(hdr, dict):
+            self.nRegion = hdr.get('nRegions', 1)
+        else:
+            self.nRegion = 1
         self.updateMainImage()
         self.updateRegionCombo()
         self._populate_metadata()
@@ -634,6 +675,7 @@ class stackViewerWidget(QtWidgets.QWidget):
                 self._update_stack(nxdata)
             else:
                 self.stack_from_nx(nxdata)
+                self.daq = "default"
                 self.stack_file = scanInfo["scanID"]
                 self.haveStack = True
             self.ui.verticalSlider.setMaximum(len(self.stack.energies) - 1)
@@ -693,9 +735,14 @@ class stackViewerWidget(QtWidgets.QWidget):
                 self.ui.mainImage.removeItem(self.scaleBar)
             if self.ui.toggleOD.isChecked(): color = 'w'
             else: color = 'k'
-            self.scaleBar = scaleBar((self.stack.processedFrames.shape[1::]), \
-                self.stack.scaleBarLength(), self.stack.xpixelsize, color)
-            if self.ui.scaleBox.isChecked(): self.ui.mainImage.addItem(self.scaleBar)
+            # No bar when the file recorded no pixel size: the stack carries a
+            # placeholder so the maths works, and a bar drawn from it would be wrong.
+            if getattr(self.stack, 'pixelSizeKnown', True):
+                self.scaleBar = scaleBar((self.stack.processedFrames.shape[1::]), \
+                    self.stack.scaleBarLength(), self.stack.xpixelsize, color)
+                if self.ui.scaleBox.isChecked(): self.ui.mainImage.addItem(self.scaleBar)
+            else:
+                self.scaleBar = None
             if self.ui.toggleOD.isChecked():
                 self.ui.mainImage.setImage(np.ascontiguousarray(self.stack.odFrames[self.ui.verticalSlider.value()].T))
             else:

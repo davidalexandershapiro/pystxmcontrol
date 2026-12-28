@@ -4,6 +4,13 @@ import serial
 import time
 
 class shutter(gate):
+    """The gate Arduino: opens the shutter and triggers the CCD.
+
+    ``address`` is normally a serial device.  A ``tcp://host:port`` address sends the
+    same status strings over a ZMQ PUSH socket instead, to a software camera such as
+    cosmic_spark's ``cosmic-spark-camera-sim``.  That socket is used even when the
+    owning DAQ runs in simulation, since its purpose is to drive a simulated detector.
+    """
 
     def __init__(self, address):
         self._port = address
@@ -13,13 +20,31 @@ class shutter(gate):
         self.dwell2 = 0
         self.shutterMASK = 1
         self.softGATE = 0
+        self._sock = None
 
     def connect(self, simulation = False):
         self.simulation = simulation
-        if not(self.simulation):
+        if str(self._port).startswith("tcp://"):
+            import zmq
+            self._sock = zmq.Context.instance().socket(zmq.PUSH)
+            # Only queue to a connected camera: with none listening, a trigger is
+            # reported as lost now rather than delivered late when one appears.
+            self._sock.setsockopt(zmq.IMMEDIATE, 1)
+            self._sock.setsockopt(zmq.LINGER, 0)
+            self._sock.connect(self._port)
+            print("Gate triggers go to software camera at %s" % self._port)
+        elif not(self.simulation):
             self.ser = serial.Serial(self._port, 115200)
             time.sleep(0.1)
             print(self.ser.readline().decode())
+
+    def _send(self, statusStr):
+        import zmq
+        try:
+            self._sock.send_string(statusStr, zmq.NOBLOCK)
+        except zmq.Again:
+            if statusStr.endswith(',1'):  # a trigger, not just a dwell update
+                print("Gate trigger not sent: no software camera listening at %s" % self._port)
 
     def setStatus(self,softGATE = None, shutterMASK = None):
         if softGATE == None:
@@ -57,7 +82,9 @@ class shutter(gate):
         else:
             dwell2Str = '999'
         statusStr = dwell1Str + ',' + dwell2Str + ',' + shutterMASK + ',' + softGATE
-        if not(self.simulation):
+        if self._sock is not None:
+            self._send(statusStr)
+        elif not(self.simulation):
             self.ser.write(statusStr.encode())
 
 

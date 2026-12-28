@@ -54,19 +54,20 @@ class ZMQPublisher:
         atexit.register(self.cleanup)
 
     def _setup_ccd_publisher(self, config):
-        """Setup CCD frame publisher socket"""
-        #This is actually a misnomer because it publishes everything except the data going to the STXM GUI
-        host = config.get("zmq_publish_address", "localhost")
-        port = config.get("ccd_data_port", 9997)
 
-        host = config.get("ccd_address", "127.0.0.1")
-        port = config.get("ccd_data_port", 9998)
-        self.ccd_pub_address = f'tcp://{host}:{port}'
+        """Setup CCD frame publisher socket"""
+        # The downstream pipeline manager's "CXI ready" (ccd_data) event is
+        # published by cosmic_spark, once the CXI file is closed.
+
+        #This publishes to the combined frameserver/preprocessor (cosmic_spark) to indicate scan events.
+        host = config.get("fccd_control_bind", "*")  # SUB connects, so we bind
+        port = config.get("fccd_control_port", 37012)  # must match cosmic_spark control_sub
+        self.ccd_pub_address = f"tcp://{host}:{port}"
         self.ccd_pub_socket = self.context.socket(zmq.PUB)
-        self.ccd_pub_socket.set_hwm(2000)  # High water mark for buffering
+        self.ccd_pub_socket.set_hwm(2000)
         self.ccd_pub_socket.bind(self.ccd_pub_address)
 
-        print(f"Publishing CCD frames on: {self.ccd_pub_address}")
+        print(f"Publishing FCCD control events on: {self.ccd_pub_address}")
         if self._logger:
             self._logger.log(f"CCD publisher bound to {self.ccd_pub_address}", level="info")
 
@@ -114,26 +115,6 @@ class ZMQPublisher:
                 self._logger.log(f"Error publishing STXM data: {e}", level="error")
             else:
                 print(f"Error publishing STXM data: {e}")
-
-    def publish_stxm_string(self, data):
-        """
-        Publish STXM data as JSON string
-
-        :param data: Dictionary to be sent as JSON
-        """
-        if not self._publish_zmq or self.stxm_pub_socket is None:
-            return
-
-        try:
-            import json
-            #Not currently using stxm socket.
-            #self.stxm_pub_socket.send_string(json.dumps(data))
-            self.ccd_pub_socket.send_string(json.dumps(data))
-        except Exception as e:
-            if self._logger:
-                self._logger.log(f"Error publishing STXM string: {e}", level="error")
-            else:
-                print(f"Error publishing STXM string: {e}")
 
     def send_scan_start_event(self, scan, metadata=None):
         """

@@ -5,11 +5,12 @@ pylibftdi
 pyvisa-py
 scipy
 scikit-image
+tifffile
 pyqtdarktheme
 pyepics
 pyserial
 pyzmq
-PySide6==6.8.2.1
+PySide6
 matplotlib
 h5py
 pyqtgraph
@@ -18,6 +19,10 @@ opencv-python-headless
 scikit-learn
 PIPython
 reportlab
+markdown
+anthropic
+openai
+pydantic>=2.0
 
 [dev]
 pytest>=7.0
@@ -30,3 +35,6 @@ mypy>=1.0
 [docs]
 sphinx>=6.0
 sphinx-rtd-theme>=1.2
+
+[mcp]
+mcp<3,>=2

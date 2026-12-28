@@ -7,7 +7,7 @@ scan range and executes a fine scan smaller than the max piezo scan range.
 """
 
 from pystxmcontrol.controller.scans.base_scan import BaseScan
-from pystxmcontrol.controller.scans.scan_utils import doFlyscanLine, terminateFlyscan
+from pystxmcontrol.controller.scans.scan_utils import doFlyscanLine, terminateFlyscan, set_scan_energy
 from numpy import ones
 from time import sleep
 
@@ -89,14 +89,13 @@ class LinearFocusScan(BaseScan):
         self.scanInfo["energyIndex"] = energy_index
         self.scanInfo["dwell"] = actual_daq_dwell
 
-        # Move energy motor if multi-energy scan
-        if len(energies) > 1:
-            self.controller.moveMotor(self.scan["energy_motor"], energy)
-        else:
-            # Single energy - just handle autofocus
-            if self.scan.get("autofocus", False):
-                calibrated_pos = self.controller.motors["Energy"]["motor"].calibratedPosition
-                self.controller.moveMotor("ZonePlateZ", calibrated_pos)
+        # Move energy motor (deadband for single-energy) and record actual energy.
+        set_scan_energy(self.controller, self.scan, self.scanInfo, energy, energies)
+        # Single-energy autofocus (multi-energy tracks the zone plate via the
+        # energy move itself).
+        if len(energies) == 1 and self.scan.get("autofocus", False):
+            calibrated_pos = self.controller.motors["Energy"]["motor"].calibratedPosition
+            self.controller.moveMotor("ZonePlateZ", calibrated_pos)
 
         # Store motor dwell for trajectory setup
         self.scanInfo["_motor_dwell"] = actual_motor_dwell
@@ -152,12 +151,12 @@ class LinearFocusScan(BaseScan):
         if energy == energies[0]:
             self.dataHandler.data.updateArrays(region_index, self.scanInfo)
 
-        if self.controller.daq["default"].meta.get("trigger_mode","line") == "point":
-            self.scanInfo["trigger_count"] = self.scanInfo["numLineDAQPoints"]
-            self.scanInfo["trigger_samples"] = 1
-        elif self.controller.daq["default"].meta.get("trigger_mode","line") == "line":
+        if self.scan.get("trigger_mode","line") == "point":
+           self.scanInfo["trigger_count"] = self.scanInfo["numLineDAQPoints"]
+           self.scanInfo["trigger_samples"] = 1
+        elif self.scan.get("trigger_mode","line") == "line":
             self.scanInfo["trigger_count"] = 1
-            self.scanInfo["trigger_samples"] = self.scanInfo["numLineDAQPoints"]   
+            self.scanInfo["trigger_samples"] = self.scanInfo["numLineDAQPoints"]
 
         # Configure DAQs
         self.configure_daqs(

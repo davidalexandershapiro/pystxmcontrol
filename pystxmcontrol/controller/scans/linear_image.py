@@ -7,7 +7,7 @@ scan range and executes a fine scan smaller than the max piezo scan range.
 """
 
 from pystxmcontrol.controller.scans.base_scan import BaseScan
-from pystxmcontrol.controller.scans.scan_utils import doFlyscanLine, terminateFlyscan
+from pystxmcontrol.controller.scans.scan_utils import doFlyscanLine, terminateFlyscan, set_scan_energy
 from numpy import ones
 from time import sleep,time
 
@@ -97,14 +97,13 @@ class LinearImageScan(BaseScan):
         self.scanInfo["energyIndex"] = energy_index
         self.scanInfo["dwell"] = actual_daq_dwell
 
-        # Move energy motor if multi-energy scan
-        if len(energies) > 1:
-            self.controller.moveMotor(self.scan["energy_motor"], energy)
-        else:
-            # Single energy - just handle autofocus
-            if self.scan.get("autofocus", False):
-                calibrated_pos = self.controller.motors["Energy"]["motor"].calibratedPosition
-                self.controller.moveMotor("ZonePlateZ", calibrated_pos)
+        # Move energy motor (deadband for single-energy) and record actual energy.
+        set_scan_energy(self.controller, self.scan, self.scanInfo, energy, energies)
+        # Single-energy autofocus (multi-energy tracks the zone plate via the
+        # energy move itself).
+        if len(energies) == 1 and self.scan.get("autofocus", False):
+            calibrated_pos = self.controller.motors["Energy"]["motor"].calibratedPosition
+            self.controller.moveMotor("ZonePlateZ", calibrated_pos)
 
         # Store motor dwell for trajectory setup
         self.scanInfo["_motor_dwell"] = actual_motor_dwell
@@ -160,12 +159,12 @@ class LinearImageScan(BaseScan):
         trigger_axis, _ = self.setup_position_trigger(self.scan["x_motor"])
         self.scanInfo["trigger_axis"] = trigger_axis
     
-        if self.controller.daq["default"].meta.get("trigger_mode","line") == "point":
+        if self.scan.get("trigger_mode","line") == "point":
             self.scanInfo["trigger_count"] = self.scanInfo["numLineDAQPoints"]
             self.scanInfo["trigger_samples"] = 1
-        elif self.controller.daq["default"].meta.get("trigger_mode","line") == "line":
+        elif self.scan.get("trigger_mode","line") == "line":
             self.scanInfo["trigger_count"] = 1
-            self.scanInfo["trigger_samples"] = self.scanInfo["numLineDAQPoints"]   
+            self.scanInfo["trigger_samples"] = self.scanInfo["numLineDAQPoints"]
 
         # Configure DAQs
         self.configure_daqs(
@@ -299,9 +298,11 @@ class LinearImageScan(BaseScan):
         wait_time = base_wait + geometry["xPoints"] * 0.0001
 
         for line_index, y_pos in enumerate(geometry["yPos"]):
-            # Check for abort
+            # Check for abort or pause
             if await self.check_abort():
                 return await self.handle_abort(region_index, "x_motor", "Flyscan aborted.")
+            if not await self.check_pause():
+                return await self.handle_abort(region_index, "x_motor", "Scan terminated — pause timeout.")
 
             # Move to line position
             #Force the vertical move to use coarse motors for large scans

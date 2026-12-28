@@ -1,5 +1,6 @@
 from pystxmcontrol.utils.writeNX import stxm
 from pystxmcontrol.utils.test_sample import test_sample
+from pystxmcontrol.utils import tomo_sample
 from pystxmcontrol.controller.zmq_publisher import ZMQPublisher
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time, os, datetime, threading
@@ -30,6 +31,9 @@ class dataHandler:
         self.monitorDaq = True
         self.pause = False
         self._framenum = 0
+        self._pending_points = []     # frames held by getPoint(defer=True) awaiting commit
+        self.frames_lost = False      # set when a scan ends early due to repeated dropped CCD frames
+        self.kept_point_indices = []  # exposure point indices actually recorded (drops removed)
         self._logger = logger
         self._lock = lock
 
@@ -99,8 +103,6 @@ class dataHandler:
 
 
     def interpolate_points(self, scanInfo, daq):
-        ###TODO: need to get the oversampling factor into a config file and have it used by both the MCL and the DAQ.  Currently
-        ###it is only used by the MCL and is hard coded.
 
         #For linear trajectories we only interpolate one line at a time and pass that to the STXM file and GUI
         #positions and data are measured along a well defined time coordinate since each point is sampled with the same dwell time.
@@ -457,6 +459,35 @@ class dataHandler:
             scan = self.tiled_scan(scan)
         scan["file_name"] = self.currentScanID
         scan["start_time"] = datetime.datetime.now().isoformat()
+        # No client puts A0 in the scan it submits, so stamp the live zone-plate
+        # calibration here (changeMotorConfig keeps it current) for writeNX to record.
+        energy = self.controller.motors.get("Energy")
+        if energy is not None and "A0" in energy["motor"].config:
+            scan["A0"] = float(energy["motor"].config["A0"])
+        self._current_scan_type = scan.get("scan_type", "")
+        # Push the just-submitted scan parameters so every subscribed client refreshes
+        # its cached main_config["lastScan"] at scan START (not only at scan end, see
+        # sendScanData).  This lets an externally launched scan (task agent / remote
+        # script) reflect its real spatial + energy regions in an attached GUI while it
+        # runs.  controller.scan() already deep-copied the submitted scan into the shared
+        # main_config keyed by scan_type; that copy carries no un-serializable handles
+        # (e.g. synch_event is added only afterwards), so it is safe to publish.
+        last = (self.main_config.get("lastScan", {}) or {}).get(self._current_scan_type)
+        if last is not None:
+            # The record clients read back is the deepcopy controller.scan() made before
+            # the file existed, so the path this scan is being saved to is written onto it
+            # here.  Without it an agent that just ran a scan has no way to name the file
+            # for get_scan_data, and would have to ask the operator where the data landed.
+            last["file_name"] = self.currentScanID
+            self.controller.write_config()
+            self.zmq_publisher.publish_stxm_data({
+                "type": "scan_config_update",
+                "scan_type": self._current_scan_type,
+                "scan": last,
+            })
+        intel = getattr(self, 'intelligence', None)
+        if intel and intel.enabled:
+            intel.on_scan_start(scan)
         self.data = stxm(scan)
         #for DAQs that define the energy range, like energy dispersives, get their energy list
         #into the data structure
@@ -491,13 +522,16 @@ class dataHandler:
             scanInfo["elapsedTime"] = time.time()
             self.daq["default"].autoGateOpen(shutter=0)
             t0 = time.time()
-            await self.getPoint(scanInfo)
+            # require_data=False: keep the live monitor publishing even when the CCD
+            # frame server stalls (a dropped CCD frame must not freeze the display).
+            await self.getPoint(scanInfo, require_data=False)
             self.daq["default"].autoGateClosed()
 
             #self.controller.getMotorPositions(log = False) #this happens too frequently for logging
             self.controller.getMotorPositions(log=False, monitor_only=True)  # too frequent to log; respects "monitor" flag in motorConfig
             scanInfo = await self.dataQueue.get()
             scanInfo['motorPositions'] = self.controller.allMotorPositions
+            scanInfo['gate_mode'] = self.controller.daq["default"].gate.mode
             scanInfo['zonePlateCalibration'] = self.controller.motors["Energy"]["motor"].getZonePlateCalibration()
             #this must be gotten from the current motor config so updates are applied
             scanInfo['zonePlateOffset'] = self.controller.motors["ZonePlateZ"]["motor"].config.get("offset")
@@ -510,24 +544,29 @@ class dataHandler:
                 await scanQueue.get()
                 return
 
-    def processFrame(self, frame,threshold=0.1):
-        point = ((frame>threshold) * frame).sum()
-        return point
+    def processFrame(self, frame,threshold=1):
+        #point = ((frame>threshold) * np.exp(frame)).sum()
+        #return point
+        return ((frame > threshold) * frame).sum()
 
-    def zmq_start_event(self, scan, metadata=None):
-        """Send scan start event via ZMQ publisher"""
+    async def zmq_start_event(self, scan, metadata=None):
+        """Send scan start event via ZMQ publisher, then wait for the CCD
+        processor to arm. Must be awaited."""
         #load the ACME config
-        config_file = '/global/software/ptycholive/ACME_Data_Cleaning_And_Assembly/src/acme_data_cleaning/config.json'
-        acme_config = json.loads(open(config_file).read())
-        metadata['preprocessor_config'] = acme_config
-
-        #load a probe
-        #probe_file = '/cosmic-dtn/groups/cosmic/Data/2026/03/260311/NS_260311008_ccdframes_0_0.h5'
-        #f = h5py.File(probe_file,'r')
-        #probe = f['probe'][()]
-        #f.close()
-        #metadata['illumination'] = probe.tolist()
+        # config_file = '/global/software/ptycholive/ACME_Data_Cleaning_And_Assembly/src/acme_data_cleaning/config.json'
+        # acme_config = json.loads(open(config_file).read())
+        # metadata['preprocessor_config'] = acme_config
+        # Restart the CCD stream watchdog's grace period: the frame source
+        # (cosmic_spark) is being armed now, so the stall clock starts here.
+        ccd = self.daq.get("CCD") if isinstance(self.daq, dict) else None
+        if ccd is not None and hasattr(ccd, "reset_watchdog"):
+            ccd.reset_watchdog()
         self.zmq_publisher.send_scan_start_event(scan, metadata)
+        # cosmic-spark discards anything that arrives while it arms, which
+        # takes up to ~250 ms (its 50 ms worker poll + 200 ms recv_timeout_ms);
+        # the first dark frame must not be triggered before then. Awaited, not
+        # time.sleep, so the event loop (data handler, aborts) keeps running.
+        await asyncio.sleep(1)
 
     def zmq_stop_event(self):
         """Send scan stop event via ZMQ publisher"""
@@ -537,26 +576,22 @@ class dataHandler:
         """Send CCD frame data via ZMQ publisher"""
         self.zmq_publisher.publish_ccd_frame(info)
 
-    def zmq_send_string(self, info):
-        """Send STXM data as JSON string via ZMQ publisher"""
-        self.zmq_publisher.publish_stxm_string(info)
-
     # --- Data processors for sendScanData ---
     # Each processor populates scanInfo["data"] and scanInfo["image"] for its scan mode.
 
     def _process_ptycho(self, scanInfo):
         """Ptychography frame: store CCD frame, compute point intensity, update stack."""
-        self.ptychodata.addFrame(scanInfo["rawData"]["CCD"]["data"],
-                                 scanInfo["ccd_frame_num"], mode=scanInfo["ccd_mode"])
-        if self.controller.main_config["ptychography"]["streaming"]:
-            scanInfo["ccd_frame"] = scanInfo["rawData"]["CCD"]["data"]
-            self.zmq_send({"event": "frame", "data": scanInfo})
+        # self.ptychodata.addFrame(scanInfo["rawData"]["CCD"]["data"],
+        #                          scanInfo["ccd_frame_num"], mode=scanInfo["ccd_mode"])
         if scanInfo["ccd_mode"] == "exp":
+            # Use the per-point intensity snapshotted at acquisition time (getPoint),
+            # not the live detector attribute, so the value stays aligned with this
+            # point's (lineIndex, columnIndex) even when this processor runs late.
             if scanInfo["doubleExposure"]:
                 if scanInfo["ccd_frame_num"] % 2 == 0:
-                    self._ptycho_point_data = self.processFrame(self.daq["CCD"].display_data)
+                    self._ptycho_point_data = scanInfo["ccd_point"]
             else:
-                self._ptycho_point_data = self.processFrame(self.daq["CCD"].display_data)
+                self._ptycho_point_data = scanInfo["ccd_point"]
             scanInfo["data"]["default"] = self._ptycho_point_data
             scanInfo["rawData"]["default"]["data"][0] = self._ptycho_point_data #over write rawData since the diode measurement which is meaningless here
             scanInfo["data"]["CCD"] = self.daq["CCD"].display_data
@@ -589,19 +624,49 @@ class dataHandler:
     async def sendScanData(self, event):
         t0 = time.time()
         self._ptycho_point_data = 0.
+        intel = getattr(self, 'intelligence', None)
         event.set()  # asyncio.Event from the controller to synchronize with the scan routine
         while True:
             scanInfo = await self.dataQueue.get()
             if scanInfo == "endOfScan":
                 self.regionComplete = True
+                # Push the authoritative last-scan parameters so every subscribed client
+                # refreshes its cached main_config["lastScan"] WITHOUT a get_config()
+                # round-trip (the server never otherwise pushes config changes, so a
+                # client's snapshot goes stale the moment a scan runs after it connected).
+                # controller.scan() wrote this entry — a deepcopy of the submitted scan —
+                # into the shared main_config before the run, keyed by _current_scan_type.
+                scan_type = getattr(self, '_current_scan_type', '') or ''
+                last = (self.main_config.get("lastScan", {}) or {}).get(scan_type)
+                if last is not None:
+                    self.zmq_publisher.publish_stxm_data({
+                        "type": "scan_config_update",
+                        "scan_type": scan_type,
+                        "scan": last,
+                    })
                 self.zmq_publisher.publish_stxm_data("scan_complete")
+                if intel and intel.enabled:
+                    intel.on_scan_complete(scan_id=getattr(self, 'currentScanID', None))
                 return
             elif scanInfo == "endOfRegion":
                 self.regionComplete = True
                 self.data.saveRegion(region)
+                if intel and intel.enabled:
+                    image = self.data.interp_counts.get("default", [None])[region]
+                    if image is not None and len(image) > 0:
+                        intel.on_region_complete(
+                            image=image[last_energy_index] if image.ndim == 3 else image,
+                            scan_type=getattr(self, '_current_scan_type', ''),
+                            region=f"Region{region + 1}",
+                            energy_index=last_energy_index,
+                        )
+                        # Two-energy elemental-map analysis was removed from the intelligence
+                        # module: the task agent now owns that computation (count_element_particles)
+                        # so the map/image is produced where it is also saved to the logbook.
             else:
                 self.regionComplete = False
                 region = int(scanInfo["scanRegion"].split("Region")[1]) - 1
+                last_energy_index = scanInfo.get("energyIndex", 0)
                 scanInfo["elapsedTime"] = time.time() - t0
                 scanInfo["data"] = {}
                 scanInfo["image"] = {}
@@ -609,35 +674,77 @@ class dataHandler:
                 # Run the processor in a thread executor so that blocking file I/O
                 # (h5py writes to NFS mounts) does not stall the event loop and delay
                 # asyncio.sleep callbacks in the scan loop, causing timing errors.
-                await asyncio.get_event_loop().run_in_executor(
+                await asyncio.get_running_loop().run_in_executor(
                     None, getattr(self, processor_name), scanInfo
                 )
+                if intel and intel.enabled:
+                    intel.on_scan_data(scanInfo)
                 await self.sendDataToSock(scanInfo)
 
     async def sendDataToSock(self, scan_info):
         scan_info["scanID"] = self.currentScanID
+        scan_info.setdefault("gate_mode", self.controller.daq["default"].gate.mode)
         self.zmq_publisher.publish_stxm_data(scan_info)
 
-    async def getPoint(self, scanInfo):
+    async def getPoint(self, scanInfo, defer=False, require_data=True):
         daq_tasks = []
         for daq in scanInfo["daq_list"]:
             if self.controller.daqConfig[daq]["record"]:
                 daq_tasks.append(self.daq[daq].getPoint())
 
-        t0 = time.time()
         await asyncio.gather(*daq_tasks)
-        t1 = time.time()
+
+        # A None payload means a detector (typically the CCD frame server) dropped a
+        # frame.  During a scan (require_data=True) we record/queue nothing and return
+        # False so the scan routine can skip the point and keep the dataset arrays and
+        # frame numbering contiguous.  The live monitor (require_data=False) must keep
+        # publishing the other detectors even when the CCD frame server stalls, so it
+        # does not bail here.  (The old behaviour of putting 'endOfScan' here is gone —
+        # the scan routine now decides when repeated drops should end the scan.)
+        if require_data:
+            for daq in scanInfo["daq_list"]:
+                if self.controller.daqConfig[daq]["record"] and self.daq[daq].data is None:
+                    return False
+
         for daq in scanInfo["daq_list"]:
             scanInfo["rawData"][daq]["data"] = self.daq[daq].data
 
-        #send a copy or it gets overwritten before being sent
-        await self.dataQueue.put(deepcopy(scanInfo))
-        #print(f"[Get Point] Acquisition time: {t1-t0}")
+        # Snapshot the CCD diagnostic intensity now, while display_data still holds
+        # this point's frame.  _process_ptycho runs later in a thread executor and the
+        # detector's display_data attribute is overwritten by the next acquisition, so
+        # reading it there would misalign the intensity with the scan geometry.
+        # (display_data can be None in the monitor if the CCD never delivered a frame.)
+        if "CCD" in scanInfo["daq_list"] and self.daq["CCD"].display_data is not None:
+            scanInfo["ccd_point"] = self.processFrame(self.daq["CCD"].display_data)
+
+        # Send a copy or it gets overwritten before being sent.  When defer is set
+        # (e.g. a double-exposure pair) the snapshot is held in _pending_points so the
+        # caller can commit both frames together or discard them atomically if the
+        # partner frame is lost.
+        snapshot = deepcopy(scanInfo)
+        if defer:
+            self._pending_points.append(snapshot)
+        else:
+            await self.dataQueue.put(snapshot)
         if "CCD" in scanInfo["daq_list"]:
             if self._framenum == 0:
                 self.darkFrame = scanInfo["rawData"]["CCD"]["data"]
         self._framenum += 1
         return True
+
+    async def commit_points(self):
+        """Flush points held by getPoint(defer=True) onto the data queue, in order."""
+        for snapshot in self._pending_points:
+            await self.dataQueue.put(snapshot)
+        self._pending_points = []
+
+    def discard_points(self):
+        """Drop points held by getPoint(defer=True) without queueing them.
+
+        Used when one frame of a multi-frame point (double exposure) is lost so the
+        partner frame is not left orphaned in the dataset.
+        """
+        self._pending_points = []
 
     async def read_daq(self,daq):
         data = await self.daq[daq].getPoint()
@@ -666,16 +773,151 @@ class dataHandler:
             x_size = scanInfo["xPoints"]
             pixel_size = scanInfo["xStep"]
             dwell = scanInfo["dwell"]
-            scanInfo["rawData"]["default"]["data"] = test_sample(row_index,column_index,y_size,x_size,
-                                                                 pixel_size,dwell,y_center,x_center)
+            if self.controller.daq["default"].gate.mode != "close":
+                shutter = 1
+            else:
+                shutter = 0
+            sim_config = self.controller.main_config.get("simulation", {})
+            sample_type = sim_config.get("sample_type", "star")
+            energy = scanInfo.get("energy", 700.0)
+            if sample_type == "tomo":
+                # A 3-D object on the rotation stage, imaged at the line's actual
+                # positions and the motors' current angle, CoarseY and focus.
+                scanInfo["rawData"]["default"]["data"] = shutter * tomo_sample.simulate_line(
+                    scanInfo, self.controller, sim_config.get("tomo"))
+            else:
+                scanInfo["rawData"]["default"]["data"] = shutter * test_sample(
+                    row_index, column_index, y_size, x_size,
+                    pixel_size, dwell, y_center, x_center,
+                    sample_type=sample_type, energy=energy)
+
+        # If this scan measured the achieved positions (e.g. the USB-1808X ADC reading
+        # the nPoint monitors alongside the counts), override line_positions from that
+        # aux_data.  The flag is computed once at scan setup, so the common case is a
+        # single dict lookup here.  Must run after buffer reduction, before the deepcopy
+        # that carries line_positions to the stack/gridding stage.
+        if scanInfo.get("position_readback"):
+            self._apply_position_readback(scanInfo)
 
         await self.dataQueue.put(deepcopy(scanInfo))
         #print(f"[Get Line] Acquisition time: {t1-t0}")
         return True
+
+    def _apply_position_readback(self, scanInfo):
+        """Overwrite scanInfo["line_positions"] with ADC-measured positions from the DAQ
+        whose meta declares ``position_readback``.  Only called when the scan set
+        ``scanInfo["position_readback"]`` (see getLine), and skipped in simulation (sim
+        aux_data is noise, and the commanded spiral is already the right answer there).
+
+        The DAQ's ``aux_data`` is a list of 1-D arrays [xmon, ymon] (volts), same length
+        and order as the counts.  Converts to microns via configured calibration.
+        """
+        for daq in scanInfo.get("daq_list", []):
+            meta = self.controller.daqConfig.get(daq, {})
+            if not meta.get("position_readback", False) or meta.get("simulation"):
+                continue
+            aux = getattr(self.daq[daq], "aux_data", None)
+            if aux is None or len(aux) < 2:
+                continue
+            # The driver returns RAW VOLTS; the volts->micron cal is a property of the
+            # monitored stage (e.g. the nPoint), not the DAQ, and MUST be configured as
+            # monitor_um_per_volt on this DAQ's config.  Missing it silently defaults to
+            # 1.0 (volts treated as microns) -> readback positions land outside the
+            # requested grid -> the reconstructed image collapses toward a single pixel.
+            # Warn once per DAQ so the trap is visible instead of a mystery blank image.
+            if "monitor_um_per_volt" not in meta:
+                warned = getattr(self, "_readback_cal_warned", None)
+                if warned is None:
+                    warned = self._readback_cal_warned = set()
+                if daq not in warned:
+                    warned.add(daq)
+                    print("[dataHandler] WARNING: DAQ '%s' has position_readback=true but "
+                          "no 'monitor_um_per_volt' in its config; defaulting to 1.0 "
+                          "(volts treated as microns). Achieved positions will be "
+                          "mis-scaled and the reconstructed image may collapse to ~one "
+                          "pixel. Set monitor_um_per_volt (and monitor_offset_x/y)." % daq)
+            cal = meta.get("monitor_um_per_volt", 1.0)
+            cal_x, cal_y = cal if isinstance(cal, (list, tuple)) else (cal, cal)
+            x = np.asarray(aux[0], dtype=float) * cal_x + meta.get("monitor_offset_x", 0.0)
+            y = np.asarray(aux[1], dtype=float) * cal_y + meta.get("monitor_offset_y", 0.0)
+
+            # The ADC returns one position per DAQ window (count*samples), but with DAQ
+            # oversampling that is more than the motor-point count, while the position
+            # storage (xMeasured) and index (position_index) are sized at the MOTOR rate.
+            # So decimate the readback to the length of the commanded line_positions it is
+            # replacing (the motor-point count): averaging each motor point's DAQ
+            # sub-samples gives its achieved position, and interpolate_points then
+            # reconstructs the DAQ-rate positions exactly as it does for a motor-rate
+            # (e.g. MCL) array.  Sizing the store at the DAQ rate -- to keep the finer
+            # per-count positions instead of averaging them away -- is the alternative.
+            target = len(scanInfo["line_positions"][0])
+            if target > 0 and x.size != target:
+                if x.size % target == 0:
+                    x = x.reshape(target, x.size // target).mean(axis=1)
+                    y = y.reshape(target, y.size // target).mean(axis=1)
+                else:
+                    grid = np.linspace(0, x.size - 1, target)
+                    x = np.interp(grid, np.arange(x.size), x)
+                    y = np.interp(grid, np.arange(y.size), y)
+
+            if scanInfo.get("direction") == "backward":
+                x, y = x[::-1], y[::-1]
+            scanInfo["line_positions"] = [x, y]
+            return
         
     def updateDwells(self, scanInfo):
         self.data.DAQdwell = scanInfo['DAQDwell']
         self.data.motdwell = scanInfo['motorDwell']
+
+    def beam_quality(self, daq: str = "default", lines: int = 5) -> dict | None:
+        """Intensity, noise RMS and SNR over the most recently filled scan lines.
+
+        Computed here, on the server, because this is where the data already is. The
+        beamline-tuning search needs these numbers while the scan runs, and an
+        out-of-process agent has no assembled image to measure — shipping live frames
+        to it just so it could compute a mean and a standard deviation would be a great
+        deal of machinery for three numbers.
+
+        Returns None when there is no scan data yet. Never blocks: the caller polls
+        n_filled_rows to decide when enough fresh lines have arrived, so a slow scan
+        cannot tie up the command socket.
+        """
+        data = getattr(self, "data", None)
+        counts = getattr(data, "interp_counts", None) if data is not None else None
+        if not counts:
+            return None
+        images = counts.get(daq) or counts.get("default")
+        if images is None or len(images) == 0:
+            return None
+
+        arr = np.asarray(images[-1], dtype=float)      # the region being acquired
+        if arr.ndim == 3:
+            # (energy, y, x): measure the energy slice with the most data in it, which
+            # is the one currently filling.
+            filled = [int(np.count_nonzero(np.any(a != 0.0, axis=1))) for a in arr]
+            arr = arr[int(np.argmax(filled))] if filled else None
+        if arr is None or arr.ndim != 2:
+            return None
+
+        rows = np.where(np.any(arr != 0.0, axis=1))[0]
+        if len(rows) == 0:
+            return None
+        window = arr[rows[-max(1, int(lines)):], :]
+        intensity = float(np.mean(window))
+        noise_rms = float(np.std(window))
+        return {
+            "intensity": round(intensity, 4),
+            "noise_rms": round(noise_rms, 4),
+            "snr": round(intensity / noise_rms, 4) if noise_rms > 1e-12 else 0.0,
+            "n_filled_rows": int(len(rows)),
+            "lines_measured": int(min(max(1, int(lines)), len(rows))),
+        }
+
+    def record_event(self, event_type: str, **kwargs) -> None:
+        """Record a semantic event to the intelligence event recorder if enabled."""
+        intel = getattr(self, 'intelligence', None)
+        if intel and intel.enabled:
+            intel.recorder.record('events', event_type, **kwargs)
 
     def cleanup(self):
         """

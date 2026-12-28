@@ -39,14 +39,20 @@ async def derived_spiral_image(scan, dataHandler, controller, queue):
         else:
             scanInfo["rawData"][daq]["meta"]["n_energies"] = len(energies)
         scanInfo["rawData"][daq]["interpolate"] = True
+    # Compute once whether any attached DAQ measures the achieved positions (e.g. the
+    # USB-1808X ADC reading the nPoint monitors); gates the per-line readback override
+    # in dataHandler.getLine so the common case pays only one dict lookup.
+    scanInfo["position_readback"] = any(
+        controller.daq[daq].meta.get("position_readback", False)
+        for daq in scanInfo["daq_list"])
     # Find minimum dwell, dwell padding, and worst time resolution for attached daqs.
-    minDAQDwell = max([float(scanInfo["rawData"][daq]["meta"]["minimum dwell"]) for daq in scanInfo["daq_list"] if not \
+    minDAQDwell = max([float(scanInfo["rawData"][daq]["meta"]["minimum_dwell"]) for daq in scanInfo["daq_list"] if not \
                       scanInfo["rawData"][daq]["meta"]["simulation"]]+[0.001])
 
-    DAQDwellPad = max([float(scanInfo["rawData"][daq]["meta"]["dwell pad"]) for daq in scanInfo["daq_list"] if not \
+    DAQDwellPad = max([float(scanInfo["rawData"][daq]["meta"]["dwell_pad"]) for daq in scanInfo["daq_list"] if not \
                       scanInfo["rawData"][daq]["meta"]["simulation"]]+[0.0])
 
-    DAQTimeResolution = max([float(scanInfo["rawData"][daq]["meta"]["time resolution"]) for daq in scanInfo["daq_list"] if not \
+    DAQTimeResolution = max([float(scanInfo["rawData"][daq]["meta"]["time_resolution"]) for daq in scanInfo["daq_list"] if not \
                       scanInfo["rawData"][daq]["meta"]["simulation"]]+[0.001])
 
     if "outerLoop" in scan.keys():
@@ -56,16 +62,15 @@ async def derived_spiral_image(scan, dataHandler, controller, queue):
         scanInfo["energy"] = energy
         scanInfo["energyIndex"] = energyIndex
         scanInfo["dwell"] = dataHandler.data.dwells[energyIndex]
-        if len(energies) > 1:
-            controller.moveMotor(scan["energy_motor"], energy)
-        else:
-            if scanInfo['scan']['autofocus']:
-                controller.moveMotor("ZonePlateZ",
-                                          controller.motors["ZonePlateZ"]["motor"].calibratedPosition)
-                if energyIndex == 0:
-                    await asyncio.sleep(2)
-                else:
-                    await asyncio.sleep(0.5)
+        # Move energy motor (deadband for single-energy) and record actual energy.
+        set_scan_energy(controller, scan, scanInfo, energy, energies)
+        if len(energies) == 1 and scanInfo['scan']['autofocus']:
+            calibrated_pos = controller.motors["Energy"]["motor"].calibratedPosition
+            controller.moveMotor("ZonePlateZ", calibrated_pos)
+            if energyIndex == 0:
+                await asyncio.sleep(2)
+            else:
+                await asyncio.sleep(0.5)
 
         for j in range(nScanRegions):
             if "outerLoop" in scan.keys():
@@ -116,10 +121,10 @@ async def derived_spiral_image(scan, dataHandler, controller, queue):
             aspectRatio = xRange / yRange
 
             # The dwell time plus the number of pixels sets the overall scan time.
-            # This is multiplied by the DAQ oversampling factor in the controller.
+            # The DAQ oversampling factor is applied by the controller (config_daqs) from
+            # the per-DAQ config; the scan no longer hardcodes it here.
             # Because this time is treated as a minimum, physical constraints can cause this time to increase.
             # Setting dwell to 0 will run the scan as fast as possible.
-            DAQOversample = 2.  # Average number of DAQ measurements per pixel. Doesn't affect scan time.
             reqDwell = dataHandler.data.dwells[energyIndex]
             numTotalPixels = xPoints * yPoints * np.pi / 4  # float
             reqScanTime = reqDwell * numTotalPixels / 1000  # seconds
@@ -191,20 +196,48 @@ async def derived_spiral_image(scan, dataHandler, controller, queue):
             samplingFrequency = 1 / actMotorDwell * 1000.  # Hz
             nPosSamples = numTrajMotorPoints * totalSplit
 
-            # The DAQ dwell time is set by the number of pixels requested and the actual scan time
-            # Resolution for the DAQ is 1 us. Now set above for multiple daqs
-            #DAQTimeResolution = 0.001  # ms (based on keysight manual and reading out CONF? command)
-            trajPixels = int(numTotalPixels / totalSplit * DAQOversample)
-            if minDAQDwell < minMotorDwell:
-                reqDAQDwell = totalTrajTime / trajPixels * 1000.
+            # DAQ timing / per-pixel re-arm dead-time.
+            # The MCL emits one pixel-clock trigger per motor point and the counter is
+            # gated "EXT" once per trigger, so the counter's measurement window must CLOSE
+            # a re-arm dead-time BEFORE the next pixel trigger arrives -- otherwise it is
+            # still measuring when the edge comes, drops it, never reaches its count, and
+            # the DAQ times out.  That dead-time is the per-DAQ ``dwell_pad`` from daq.json:
+            # keep the MCL clock at actMotorDwell (so the per-pixel trigger interval, and
+            # thus MCL<->counter sync, is unchanged) and shorten the counter GATE to
+            # actMotorDwell - dwell_pad.  (Historically this pad was ~0.01 ms; it was lost
+            # when the DAQ config was routed through oversampling, which is what caused the
+            # short-dwell timeouts on the MCL + Keysight 53230A rig.)
+            #
+            # This is per-DAQ by construction: a single-start-trigger / internal-pacer DAQ
+            # (e.g. USB-1808X in the AWG spiral, which free-runs and measures its own
+            # position) sets dwell_pad=0, so its gate stays the full step and it is
+            # unaffected.  DAQ-master (MCS2, GATE_OUT) paces the stream itself -> full step.
+            #
+            # config_daqs then applies the per-DAQ oversampling_factor (dwell->dwell/OF,
+            # samples->samples*OF); the dead-time is preserved for any OF because the whole
+            # gate (all OF sub-samples) is what closes dwell_pad early.  The scan reads OF
+            # (into scanInfo['oversampling_factor'] at the top) only to SIZE its storage.
+            oversampling_factor = int(scanInfo["oversampling_factor"])
+            numTrajDAQPoints = numTrajMotorPoints * oversampling_factor
+            if scan.get("daq_master", False):
+                daqConfigDwell = actMotorDwell
             else:
-                reqDAQDwell = minPointDwell
-            actDAQDwell = int(reqDAQDwell / DAQTimeResolution) * DAQTimeResolution
-            numTrajDAQPoints = int(totalTrajTime / actDAQDwell * 1000.)
+                daqConfigDwell = actMotorDwell - DAQDwellPad
+                daqConfigDwell = np.floor(daqConfigDwell / DAQTimeResolution) * DAQTimeResolution
+                daqConfigDwell = max(daqConfigDwell, minDAQDwell)
+            actDAQDwell = daqConfigDwell / oversampling_factor
+            if actDAQDwell < minDAQDwell:
+                print("[spiral scan] WARNING: DAQ window %.4f ms < the DAQ minimum %.4f ms "
+                      "(oversampling_factor=%d); the DAQ cannot keep up and triggers/"
+                      "readback will desync." % (actDAQDwell, minDAQDwell, oversampling_factor))
+            if not scan.get("daq_master", False) and DAQDwellPad <= 0.:
+                print("[spiral scan] WARNING: dwell_pad=0 for a per-pixel-triggered DAQ; "
+                      "the counter has no re-arm dead-time and may drop pixel triggers at "
+                      "short dwell.  Set dwell_pad (~0.01 ms) in daq.json for the Keysight.")
 
             scanInfo['motorDwell'] = actMotorDwell
             scanInfo['DAQDwell'] = actDAQDwell
-            scanInfo['DAQOversample'] = DAQOversample
+            scanInfo['DAQOversample'] = oversampling_factor
             scanInfo['totalSplit'] = totalSplit
 
             dataHandler.updateDwells(scanInfo)
@@ -239,36 +272,46 @@ async def derived_spiral_image(scan, dataHandler, controller, queue):
             xList = xSpiral.reshape(totalSplit, int(nPosSamples / totalSplit))
             yList = ySpiral.reshape(totalSplit, int(nPosSamples / totalSplit))
 
-            # Set up DAQ acquisition for short dwell times
-            if minDAQDwell < minMotorDwell:
-                DAQcount = numTrajMotorPoints
-                DAQsamples = int(np.ceil(numTrajDAQPoints / DAQcount))
-                numTrajDAQPoints = DAQsamples * DAQcount
-                # we pad the dwell time so that the daq is done collecting by the time the motor has moved on to the next position.
-                # May have to make this dependent on the motor dwell time? 4 us is a total guess.
-                dwellPad = 0.005 * DAQsamples
-                actDAQDwell = int(
-                    np.floor((actMotorDwell - dwellPad) / DAQsamples / DAQTimeResolution)) * DAQTimeResolution
+            # Set up DAQ acquisition.  One trigger per motor point (count=motor points),
+            # samples=1; config_daqs applies the per-DAQ oversampling_factor (samples->
+            # samples*OF, dwell->dwell/OF), so the controller is the single place the DAQ
+            # oversampling is applied.  Pass daqConfigDwell (the motor step less the counter
+            # re-arm dead-time, computed above) -- config_daqs divides it by OF.
+            DAQcount = numTrajMotorPoints
+            DAQsamples = 1
+            if scan.get("daq_master", False):
+                # DAQ-master clocking (e.g. SmarAct MCS2): the DAQ gate advances the stream
+                # one frame per pulse, so DAQ points == motor points and each carries its
+                # own captured position.  Counter-internal oversampling is not possible, so
+                # this DAQ's config MUST set oversampling_factor=1 (else config_daqs would
+                # request samples>1 and the frame counts would not size consistently).
+                daq_trigger = "GATE_OUT"
             else:
-                DAQcount = numTrajMotorPoints
-                DAQsamples = 1
+                daq_trigger = "EXT"
 
             scanInfo["trigger_count"] = DAQcount
             scanInfo["trigger_samples"] = DAQsamples
 
-            print('dwell: {}'.format(actDAQDwell))
-            print('count: {}'.format(DAQcount))
-            print('samples: {}'.format(DAQsamples))
-            print('motor dwell: {}'.format(actMotorDwell))
+            print('motor dwell (trigger interval): {} ms   DAQ gate/point: {} ms   '
+                  're-arm dead-time (dwell_pad): {} ms   DAQ dwell (per window): {} ms   '
+                  'oversampling_factor: {}'.format(
+                actMotorDwell, daqConfigDwell, DAQDwellPad, actDAQDwell, oversampling_factor))
+            print('count: {}   samples (pre-oversample): {}'.format(DAQcount, DAQsamples))
 
-
-            #print('Configuring DAQ: {} ms dwell, {} count, {} samples, "EXT" trigger'.format(actDAQDwell,DAQcount,DAQsamples))
-            controller.config_daqs(dwell = actDAQDwell, count = DAQcount, samples = DAQsamples, trigger = "EXT", daq_list = scanInfo["daq_list"])
+            controller.config_daqs(dwell = daqConfigDwell, count = DAQcount,
+                                   samples = DAQsamples, trigger = daq_trigger,
+                                   daq_list = scanInfo["daq_list"])
 
             # Move to first position
-            controller.moveMotor(scan["x_motor"], xcoarse + scanInfo['xFineCenter'])
-            controller.moveMotor(scan["y_motor"], ycoarse + scanInfo['yFineCenter'])
-            sleep(0.2)
+            # print(f'[spiral scan] moving x motor to {scanInfo['xFineCenter']}')
+            # print(f'[spiral scan] moving y motor to {scanInfo['yFineCenter']}')
+            if nScanRegions > 1 or energy == energies[0]:
+                print("[spiral scan] moving to center of scan region")
+                controller.moveMotor(scan["x_motor"], xcoarse + scanInfo['xFineCenter'])
+                controller.moveMotor(scan["y_motor"], ycoarse + scanInfo['yFineCenter'])
+                sleep(0.2)
+            else:
+                pass
 
             # Fix raw data sizes in writeNX (only first energy)
             if energy == energies[0]:
@@ -283,12 +326,15 @@ async def derived_spiral_image(scan, dataHandler, controller, queue):
                 # params['numTrajDAQPoints'] = numTrajDAQPoints
                 # dataHandler.data.updateArrays(j, params)
 
-            # MCL "position" trigger does not need a position. I am unsure whether this is the pixel triggering mode.
-            controller.motors[scan["x_motor"]]["motor"].axes["axis1"].controller.setPositionTrigger(pos = 0, axis = 1, mode = 'on')
+            # Arm the trajectory pixel trigger through the driver method (symmetric with
+            # the OFF path in terminateFlyscan).  For MCL/nPoint this arms the controller
+            # position trigger as before; derivedPiezoWithAWG suppresses it in arbitrary
+            # mode, where the DAQ is launched by the AWG start pulse instead.
+            controller.motors[scan["x_motor"]]["motor"].setPositionTriggerOn(pos = 0)
 
             for i in range(len(xList)):
 
-                controller.getMotorPositions()
+                controller.getMotorPositions(log=False, monitor_only=True)
                 dataHandler.data.motorPositions[j] = controller.allMotorPositions
                 scanInfo["motorPositions"] = controller.allMotorPositions
                 scanInfo["index"] = i * numTrajDAQPoints #the data point index

@@ -49,10 +49,25 @@ class OsaFocusScan(BaseScan):
         geom = self.get_scan_region_geometry(0)
         x, y, z = geom["xPos"], geom["yPos"], geom["zPos"]
         xStart, xStop = geom["xStart"], geom["xStop"]
-        xRange, yRange = geom["xRange"], geom["yRange"]
+        xRange = geom["xRange"]
         xPoints, zPoints = geom["xPoints"], geom["zPoints"]
-        xStep, yStep = geom["xStep"], geom["yStep"]
-        yStart = geom["yStart"]
+        xStep = geom["xStep"]
+        # ZonePlateZ is the outer/row axis and is what the image displays vertically, so the
+        # y-display geometry must describe Z (zCenter/zRange/zStep/zStart), NOT OSA_Y. OSA_Y is
+        # fixed for a focus line scan (yRange≈0), so using it collapses the display axis to ~0.
+        zStart, zCenter = geom["zStart"], geom["zCenter"]
+        zRange, zStep = geom["zRange"], geom["zStep"]
+
+        # Capture home positions (before any scan move) so we can restore them on completion
+        # or abort. This scan drives OSA_X, OSA_Y and ZonePlateZ, so all three are restored.
+        x_home = self.controller.allMotorPositions[self.scan["x_motor"]]
+        y_home = self.controller.allMotorPositions[self.scan["y_motor"]]
+        z_home = self.controller.allMotorPositions["ZonePlateZ"]
+
+        def move_home():
+            self.controller.moveMotor(self.scan["x_motor"], x_home)
+            self.controller.moveMotor(self.scan["y_motor"], y_home)
+            self.controller.moveMotor("ZonePlateZ", z_home)
 
         # Move ZonePlateZ to focus on the OSA (not the sample)
         A0 = self.controller.motors["Energy"]["motor"].config["A0"]
@@ -71,10 +86,18 @@ class OsaFocusScan(BaseScan):
             "xCenter":   xStart + xRange / 2.,
             "xRange":    xRange,
             "yPoints":   zPoints,   # Z is the outer/row axis for display
-            "yStep":     yStep,
-            "yStart":    yStart,
-            "yCenter":   yStart,
-            "yRange":    yRange,
+            "yStep":     zStep,
+            "yStart":    zStart,
+            "yCenter":   zCenter,
+            "yRange":    zRange,
+            # Also broadcast the explicit Z geometry (same keys as linear_focus) so the GUI
+            # can populate the Focus Center/Range/Steps widgets from the true Z values rather
+            # than inferring them from the display y-axis.
+            "zPoints":   zPoints,
+            "zStep":     zStep,
+            "zStart":    zStart,
+            "zCenter":   zCenter,
+            "zRange":    zRange,
         })
 
         velocity = None
@@ -95,9 +118,11 @@ class OsaFocusScan(BaseScan):
         samples = xPoints if mode == "continuousLine" else 1
         self.configure_daqs(dwell=self.scanInfo["dwell"], count=1,
                             samples=samples, trigger="BUS")
+        # The physical line runs along X at the fixed OSA_Y position (y[0]); this is the OSA_Y
+        # motor coordinate, distinct from the Z value carried in the y-display fields above.
         self.scanInfo["line_positions"] = [
             np.linspace(xStart, xStop, samples),
-            np.ones(samples) * yStart,
+            np.ones(samples) * y[0],
         ]
 
         # Position Y motor at the start of the OSA path
@@ -109,12 +134,16 @@ class OsaFocusScan(BaseScan):
             success = await self._scan_continuous_z(x, z, xStart, xStop, xPoints,
                                                     velocity, A0)
 
+        # Restore the motors to where they started, on both abort and normal completion.
+        # The abort paths in the helpers have already saved/closed out the region.
         if not success:
+            move_home()
             return False
 
         await self.dataHandler.dataQueue.put("endOfScan")
         await asyncio.sleep(0.1)
         self.dataHandler.data.saveRegion(0)
+        move_home()
         return True
 
     async def _scan_point_z(self, x, y, z, A0) -> bool:

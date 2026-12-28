@@ -210,6 +210,37 @@ class derivedPiezo(motor):
                 ypositions = self.trajectory_y_positions
                 self.positions = xpositions + offset[0], ypositions + offset[1]
 
+    def armLine(self, **kwargs):
+        """DAQ-master path: arm the fine axis' externally-clocked stream.
+
+        Called before the DAQ starts emitting its gate clock.  The trajectory must
+        already be loaded by update_trajectory().  Delegates to the fine (axis1)
+        controller, which opens an EXTERNAL_SYNC stream that waits for the DAQ gate
+        edges.  No-op in simulation or on a coarse-only move (no fine stream).
+        """
+        coarse_only = kwargs.get("coarse_only", False)
+        if self.simulation or coarse_only:
+            return
+        cfg = self.axes["axis1"].config
+        self.axes["axis1"].controller.set_stream_clock(
+            "external", input_index=cfg.get("stream_trigger_input"))
+        self.axes["axis1"].controller.arm_xy()
+
+    def finishLine(self, **kwargs):
+        """DAQ-master path: drain the DAQ-clocked fine stream and store positions.
+
+        Mirrors moveLine()'s post-processing (scale to GUI units + coarse offset).
+        Falls back to moveLine() in simulation or on a coarse-only move, where no
+        fine stream was armed.
+        """
+        offset = kwargs.get("coarse_offset", [0, 0])
+        coarse_only = kwargs.get("coarse_only", False)
+        if self.simulation or coarse_only:
+            return self.moveLine(**kwargs)
+        self.positions = self.axes["axis1"].controller.finish_xy()
+        self.positions = self.scale2gui(self.positions[0]) + offset[0], \
+                         self.scale2gui(self.positions[1]) + offset[1]
+
     def moveBy(self, step):
         if not (self.simulation):
             self.moving = True
@@ -248,15 +279,25 @@ class derivedPiezo(motor):
                 print(f"[inclined piezo] {self._finePos},{self.coarsePos},{deltaPos},{newFinePos},{pos}")
                 print(f"[inclined piezo] check limit failed for fine {self.axis} position {newFinePos} at coarse position {pos}")
             self.axes["axis1"].moveTo(pos = 0.)
+            relax_offset = 0.
             if self.config["reset_after_move"]:
                 self.axes["axis1"].servoState(False)
+                #Let the piezo relax open-loop, then measure the drift.  The coarse
+                #stage has not moved yet, so the interferometer reading is the pure
+                #relaxation offset that setZero() would otherwise bake into the new
+                #reference.  Capturing it lets us undo it below, preserving the
+                #interferometer reference across the coarse move (cf.
+                #nptController.resetInterferometer).
+                time.sleep(self.config.get("relax_time", 0.5))
+                relax_offset = self.axes["axis1"].getPos()
             self.axes["axis2"].moveTo(pos)
             if self.config["reset_after_move"]:
-                time.sleep(0.03)
                 self.axes["axis1"].setZero()
                 self.axes["axis1"].servoState(True)
-                #use the piezo to clean up slop in the coarse motion
-                deltaPos = pos - self.getPos()
+                #Clean up coarse slop AND undo the relaxation drift captured above.
+                #Without the -relax_offset term the true position ends up biased by
+                #the piezo's open-loop relaxation (the "several microns" lost per move).
+                deltaPos = pos - self.getPos() - relax_offset
                 if self.axes["axis1"].checkLimits(deltaPos) and not(coarse_only):
                     self.axes["axis1"].moveTo(deltaPos)
         self.moving = False
@@ -265,13 +306,22 @@ class derivedPiezo(motor):
         pos = (pos - self.config["offset"]) / self.config["units"]
         self.moving = True
         self.axes["axis1"].moveTo(pos = 0.)
+        relax_offset = 0.
         if self.config["reset_after_move"]:
             self.axes["axis1"].servoState(False)
-            self.axes["axis1"].setZero()
+            #Measure the open-loop relaxation drift before the coarse move.  (The
+            #previous setZero() here was zeroing a reference that the coarse move
+            #immediately invalidated, so it has been removed.)
+            time.sleep(self.config.get("relax_time", 0.5))
+            relax_offset = self.axes["axis1"].getPos()
         self.axes["axis2"].moveTo(pos)
         if self.config["reset_after_move"]:
             self.axes["axis1"].setZero()
             self.axes["axis1"].servoState(True)
+            #Undo the relaxation drift so the interferometer reference is preserved.
+            deltaPos = pos - self.getPos() - relax_offset
+            if self.axes["axis1"].checkLimits(deltaPos):
+                self.axes["axis1"].moveTo(deltaPos)
         self.getPos()
         self.moving = False
 
@@ -334,7 +384,9 @@ class derivedPiezo(motor):
     def connect(self, axis=None, **kwargs):
         if "logger" in kwargs.keys():
             self.logger = kwargs["logger"]
-        self.simulation = self.config["simulation"]
+        # A derived motor has no simulation mode of its own; it inherits the mode of the
+        # axis it drives (axis1 — the fine/trajectory axis whose controller it commands).
+        self.simulation = self.axes["axis1"].simulation
         self.axis = axis
         self.position = self.getPos()
         self.piezoAxis = self.axes["axis1"].axis #str X/Y
