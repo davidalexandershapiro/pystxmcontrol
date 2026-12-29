@@ -87,7 +87,7 @@ stxmserver --init-config
 ```
 `/etc/stxm` belongs to the instrument: installing or upgrading never touches it, and `--init-config` only creates files that are missing. Set `PYSTXM_CFG_DIR` to keep it somewhere else. (On Windows it is `%PROGRAMDATA%\stxm`.)
 - edit `main.json`
-  - `server/stxm_address`: `127.0.0.1` for local use only, or this computer's IP address to allow dashboards on other computers
+  - `server/stxm_address`: `127.0.0.1` for local use only, or this computer's IP address to allow dashboards on other computers (`0.0.0.0` listens on all of its addresses). **Use a firewall to restrict which computers can reach the server's ports** (`command_port` 9999 and `stxm_data_port` 9998): the server does not check who connects, and anyone who can reach the command port can operate the instrument
   - `server/data_dir`: an existing folder for the data
 - edit `motor.json` as needed for your motor system. This is described further in the documentation.
 - run `stxmserver`
