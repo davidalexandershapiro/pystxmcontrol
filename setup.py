@@ -4,15 +4,19 @@ This file used to duplicate the metadata (packages, entry points, dependencies, 
 files) and had drifted from pyproject.toml, which silently wins: its package list had
 not gained agent_tools, gui/controllers or gui/models; it declared console scripts that
 were never installed; and it pinned numpy<2.0, which is not what gets applied. Reading
-it gave a wrong picture of the build. What remains is the one thing pyproject.toml
-cannot express: a post-install hook for the Linux desktop launcher.
+it gave a wrong picture of the build. What remains is what pyproject.toml cannot
+express: a post-install hook for the Linux desktop launcher, and stamping the git
+version into the built package so an install can say which commit it came from.
 """
 
+import importlib.util
+import json
 import os
 import subprocess
 import sys
 
 from setuptools import setup
+from setuptools.command.build_py import build_py
 from setuptools.command.develop import develop
 from setuptools.command.install import install
 
@@ -53,6 +57,33 @@ def _install_desktop_file():
         print(f"Skipped desktop file: {e}")
 
 
+class _StampedBuild(build_py):
+    """Record the git version in the built package (see pystxmcontrol/version.py).
+
+    Written to the build output only, never the source tree.  An editable install has
+    no build output and needs no stamp: it runs from the clone, which git describes.
+    """
+
+    def run(self):
+        super().run()
+        if getattr(self, "editable_mode", False):
+            return
+        package = os.path.join(_REPO_ROOT, "pystxmcontrol")
+        # Loaded by path: importing the package would need its dependencies.
+        spec = importlib.util.spec_from_file_location(
+            "_pystxm_version", os.path.join(package, "version.py"))
+        version = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(version)
+        target = os.path.join(self.build_lib, "pystxmcontrol", version.STAMP_NAME)
+        # build/ is reused between builds, so never leave an earlier stamp behind.
+        if os.path.exists(target):
+            os.remove(target)
+        info = version.git_info(package)
+        if info:
+            with open(target, "w") as f:
+                json.dump(info, f)
+
+
 class _PostInstall(install):
     def run(self):
         super().run()
@@ -65,4 +96,4 @@ class _PostDevelop(develop):
         _install_desktop_file()
 
 
-setup(cmdclass={"install": _PostInstall, "develop": _PostDevelop})
+setup(cmdclass={"build_py": _StampedBuild, "install": _PostInstall, "develop": _PostDevelop})

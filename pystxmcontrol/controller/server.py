@@ -3,6 +3,7 @@ from pystxmcontrol.controller.controller import controller
 from pystxmcontrol.utils.logger import logger
 from pystxmcontrol.controller import scan_files
 from pystxmcontrol.controller import orbit_database
+from pystxmcontrol.version import version_info
 import time, os, datetime, sys
 import asyncio
 import atexit
@@ -20,12 +21,19 @@ options['simulation'] = bool(int(options['simulation']))
 class stxmServer:
     def __init__(self, simulation = True):
         self.simulation = simulation
+        # Asked once, before anything else: this is the code being loaded now, whatever
+        # happens to the files on disk while the server runs.
+        self.version = version_info()
         self.context = zmq.asyncio.Context()
         self.command_sock = self.context.socket(zmq.REP)
         self.controller = None
         self.listening = True
         self.running = True
         self._logger = logger(name = self.__class__.__name__, outfile = os.path.join(sys.prefix,'pystxmcontrol_cfg/log.txt'))
+        startup = "pystxmcontrol %s (commit %s) starting, Python %s" % (
+            self.version["version"], self.version["commit"] or "unknown", sys.version.split()[0])
+        print(startup)
+        self._logger.log(startup, level="info")
         self.controller = controller(self.simulation, self._logger)
         self.allowedSubnets = self.controller.main_config["server"].get("allowedSubnets", ["127.0.0"])
         self.command_sock.bind("tcp://%s:%s" %(self.controller.main_config["server"].get("stxm_address","127.0.0.1"),\
@@ -327,6 +335,7 @@ class stxmServer:
                     # How the last scan ended, so a client waiting on it can tell a
                     # failure from a finish: {"status", "error", "scan_type"}.
                     message["last_scan"] = self.controller.scan_outcome.snapshot()
+                message["version"] = self.version
                 message["time"] = str(datetime.datetime.now())
                 self.command_sock.send_pyobj(message)
 

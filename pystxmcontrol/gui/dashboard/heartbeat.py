@@ -27,6 +27,10 @@ class ServerHeartbeat(QThread):
     """
 
     status_changed = Signal(bool)  # True = server answered, False = unreachable
+    # The server's version_info() dict, or {} from a server too old to report one.
+    # Emitted when it differs from the last one seen, so a server restarted on other
+    # code is noticed.  Kept across an outage: it is still the last known version.
+    version_changed = Signal(object)
 
     def __init__(self, address, port, parent=None,
                  interval_ms=2000, timeout_ms=1000):
@@ -37,6 +41,7 @@ class ServerHeartbeat(QThread):
         self._timeout_ms = timeout_ms
         self._running = True
         self._last = None  # None until the first probe, so the first result emits
+        self._last_version = None
 
     def stop(self):
         self._running = False
@@ -56,7 +61,7 @@ class ServerHeartbeat(QThread):
             while self._running:
                 try:
                     sock.send_pyobj({"command": "getStatus"})
-                    sock.recv_pyobj()
+                    reply = sock.recv_pyobj()
                     alive = True
                 except Exception:
                     alive = False
@@ -67,6 +72,12 @@ class ServerHeartbeat(QThread):
                 if alive != self._last:
                     self._last = alive
                     self.status_changed.emit(alive)
+                if alive:
+                    version = reply.get("version") if isinstance(reply, dict) else None
+                    version = version or {}
+                    if version != self._last_version:
+                        self._last_version = version
+                        self.version_changed.emit(version)
                 # Sleep in short slices so stop() takes effect promptly.
                 waited = 0
                 while self._running and waited < self._interval_ms:
