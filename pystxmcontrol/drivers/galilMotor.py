@@ -25,9 +25,8 @@ class galilMotor(motor):
     units with the standard ``user = counts * units + offset`` convention used across the
     other drivers, so ``config["units"]`` is the engineering value of one encoder count.
 
-    NOTE: This is a draft placeholder written before hardware was available.  Verify the
-    axis letter mapping, the units/counts scaling, and speed handling against the real
-    controller once it arrives.
+    NOTE: Used on hardware, with the axis letters confirmed.  The units/counts scaling,
+    speed handling and homing still have to be checked on a controller.
     """
 
     def __init__(self, controller = None, config = None):

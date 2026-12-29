@@ -39,10 +39,8 @@ class galilController(hardwareController):
     and keeps concurrent readers (e.g. a position monitor) from interleaving with an
     in-flight move command on the shared connection.
 
-    NOTE: This is a draft placeholder written before hardware was available.  The gclib
-    call structure and Galil command strings follow the standard API, but command
-    details (axis letters, speed scaling, homing routine) should be verified against the
-    actual controller once it arrives.
+    NOTE: Used on hardware, with the axis letters confirmed.  Speed scaling and the
+    homing routine have not been checked on a controller yet.
     """
 
     def __init__(self, address = '192.168.1.100', port = 0, simulation = False):

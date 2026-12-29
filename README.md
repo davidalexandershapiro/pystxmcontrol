@@ -27,6 +27,7 @@ pystxmcontrol includes a GUI (with underlying client), server which executes var
 - PI E-712 controller
 - Quantum Detectors Xpress 3
 - Aerotech XR3
+- [Galil](https://www.galil.com/) motion controllers (speed scaling and homing not yet checked on hardware)
 
 # Dependencies 
 Ubuntu requires this package to be installed in some cases for PySide6 to function properly.
