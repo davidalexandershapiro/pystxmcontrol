@@ -11,6 +11,10 @@ class SoftwareLimitError(Exception):
         super().__init__(message)
 
 
+class MotorError(Exception):
+    """Raised when a motor did not complete a move, or its position could not be read"""
+
+
 class motor(ABC):
 
     def __init__(self, simulation = False):

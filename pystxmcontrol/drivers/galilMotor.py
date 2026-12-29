@@ -1,4 +1,4 @@
-from pystxmcontrol.controller.motor import motor, SoftwareLimitError
+from pystxmcontrol.controller.motor import motor, MotorError, SoftwareLimitError
 import time
 
 class galilMotor(motor):
@@ -157,16 +157,20 @@ class galilMotor(motor):
 
         Returns:
             float: Current position (counts * units + offset)
+
+        Raises:
+            MotorError: if the position could not be read.  Never a made-up value: moveBy
+                and the backlash correction work out where to go from it.
         """
         if not self.simulation:
-            if not self._checkAxis() or not self._checkConnection():
-                return 0.0
+            # Not _checkConnection: it prints, and this is polled several times a second.
+            if self.axis is None or getattr(self.controller, "g", None) is None:
+                raise MotorError(f"Galil axis {self.axis} is not connected")
             self.err, counts = self.controller.getPosition(self.axis)
             if self.err == 0:
                 self.position = counts * self.config["units"] + self.config["offset"]
                 return self.position
-            print(f"Error getting position for {self.axis}")
-            return 0.0
+            raise MotorError(f"could not read the position of Galil axis {self.axis}")
         return self._controller_position * self.config["units"] + self.config["offset"]
 
     def getStatus(self, **kwargs):
@@ -192,6 +196,11 @@ class galilMotor(motor):
 
         Returns:
             float: New position after the move
+
+        Raises:
+            SoftwareLimitError: if the target is outside the limits
+            MotorError: if the move was rejected or timed out, or the position could not
+                be read
         """
         if not self._checkAxis():
             return 0.0
@@ -201,7 +210,8 @@ class galilMotor(motor):
             start = self.getPos()
             overshoot = self.backlashOvershoot(start, position)
             if overshoot is not None:
-                if not self._moveToOnce(overshoot, start, **kwargs) or self._stop_requested:
+                self._moveToOnce(overshoot, start, **kwargs)
+                if self._stop_requested:
                     return self.getPos()
                 start = overshoot
             self._moveToOnce(position, start, **kwargs)
@@ -212,14 +222,14 @@ class galilMotor(motor):
         Move straight from start to position (user units), with no backlash
         correction, and remember the direction of the motion.
 
-        Returns:
-            bool: True if the move completed without error
+        Raises:
+            MotorError: if the move did not complete
         """
         counts = (position - self.config["offset"]) / self.config["units"]
         if not self.simulation:
             if not self._checkConnection():
                 self.recordApproach(start, position, ok=False)
-                return False
+                raise MotorError(f"Galil axis {self.axis} is not connected")
             speed = kwargs.get("speed", self.velocity)
             speed_counts = abs(speed / self.config["units"]) if speed else None
             self.moving = True
@@ -228,15 +238,13 @@ class galilMotor(motor):
                 timeout=self.config.get("timeout", 30.0))
             self.moving = False
             if self.err != 0:
-                print(f"Error in moveTo for {self.axis}: {retStr}")
                 self.recordApproach(start, position, ok=False)
-                return False
+                raise MotorError(f"Galil axis {self.axis} move to {position}: {retStr}")
         else:
             self.controller.moving = True
             self._controller_position = counts
             self.controller.moving = False
         self.recordApproach(start, position)
-        return True
 
     def moveBy(self, step, **kwargs):
         """
@@ -248,6 +256,11 @@ class galilMotor(motor):
 
         Returns:
             float: New position after the move
+
+        Raises:
+            SoftwareLimitError: if the target is outside the limits
+            MotorError: if the move was rejected or timed out, or the position could not
+                be read
         """
         if not self._checkAxis():
             return 0.0
@@ -258,7 +271,7 @@ class galilMotor(motor):
             counts = step / self.config["units"]
             if not self.simulation:
                 if not self._checkConnection():
-                    return pos
+                    raise MotorError(f"Galil axis {self.axis} is not connected")
                 speed = kwargs.get("speed", self.velocity)
                 speed_counts = abs(speed / self.config["units"]) if speed else None
                 self.moving = True
@@ -266,9 +279,9 @@ class galilMotor(motor):
                     self.axis, counts, speed=speed_counts,
                     timeout=self.config.get("timeout", 30.0))
                 self.moving = False
-                if self.err != 0:
-                    print(f"Error in moveBy for {self.axis}: {retStr}")
                 self.recordApproach(pos, pos + step, ok=(self.err == 0))
+                if self.err != 0:
+                    raise MotorError(f"Galil axis {self.axis} move by {step}: {retStr}")
             else:
                 self._controller_position = self._controller_position + counts
                 self.recordApproach(pos, pos + step)

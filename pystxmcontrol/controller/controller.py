@@ -11,7 +11,7 @@ from pystxmcontrol.controller.beamline_database import BeamlineDatabase
 from pystxmcontrol.controller.orbit_database import OrbitDatabase
 from pystxmcontrol.controller.move_outcomes import ScanOutcome, check_move_limits
 from pystxmcontrol.config_paths import check_server_config
-from pystxmcontrol.controller.motor import SoftwareLimitError
+from pystxmcontrol.controller.motor import MotorError, SoftwareLimitError
 from pystxmcontrol.logs import FaultLog, set_scan
 import asyncio
 import atexit
@@ -86,7 +86,8 @@ class controller:
         unread = [m for m in self.motors if m not in self.allMotorPositions
                   and "variable" not in self.motorConfig[m]]
         if unread:
-            raise RuntimeError(f"no position could be read for {', '.join(unread)}")
+            # Left out of the positions, so a scan that needs one of these motors fails.
+            diag.error("starting without a position for %s", ", ".join(unread))
 
         self._motor_logger_thread = threading.Thread(target=self._motor_logger, args=(), daemon=True)
         self._motor_logger_thread.start()
@@ -192,7 +193,11 @@ class controller:
                 for axis in self.motorConfig[key]["axes"]:
                     self.motors[key]["motor"].axes[axis] = self.motors[self.motorConfig[key]["axes"][axis]]["motor"]
                 setattr(self.motors[key]["motor"], "config", self.motorConfig[key])
-                self.motors[key]["motor"].connect(axis=key) #derived motor needs a name and "axes" is a list
+                try:
+                    self.motors[key]["motor"].connect(axis=key) #derived motor needs a name and "axes" is a list
+                except MotorError as e:
+                    # One device that is switched off must not keep the server from starting.
+                    diag.error("%s will not work until the server is restarted: %s", key, e)
         #I think this is redundant.  setattr above should set all config items
         for motor in self.motors.keys():
             self.motors[motor]["motor"].offset = self.motors[motor]["motor"].config["offset"]

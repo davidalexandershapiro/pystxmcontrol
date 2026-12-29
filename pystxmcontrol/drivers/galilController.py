@@ -373,8 +373,12 @@ class galilController(hardwareController):
                 return [0, 'Move completed']
 
             if (time.time() - t0) > timeout:
-                print(f"Galil move timeout for {motor}. Aborting...")
-                return self.abortMove(motor)
+                err, response = self.abortMove(motor)
+                message = f"not finished after {timeout:g} s, so it was stopped"
+                if err != 0:
+                    message = (f"not finished after {timeout:g} s, and the stop command "
+                               f"failed ({response}): IT MAY STILL BE MOVING")
+                return [-1, message]
 
             time.sleep(0.01)
 
