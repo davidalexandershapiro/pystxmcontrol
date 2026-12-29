@@ -44,6 +44,7 @@ from pystxmcontrol.gui.dashboard.scan_definition import (
 )
 from pystxmcontrol.gui.dashboard.detector_panel import DetectorPanel
 from pystxmcontrol.gui.dashboard.heartbeat import ServerHeartbeat
+from pystxmcontrol.version import same_version, version_info
 from pystxmcontrol.gui.dashboard.image_area import ImageArea
 from pystxmcontrol.gui.dashboard.favorites_bar import EnergyFavoritesBar
 from pystxmcontrol.gui.dashboard import tabs as dash_tabs
@@ -69,6 +70,13 @@ class MainWindowDashboard(QMainWindow):
         self.statusBar().setStyleSheet(
             f"QStatusBar{{background:{C['panel_footer']};color:{C['text_dim']};"
             f"border-top:1px solid {C['border']};}}")
+        # Dashboard and server versions, at the right of the status bar where
+        # temporary messages don't cover them.
+        self._gui_version = version_info()
+        self.version_label = QLabel()
+        self.version_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.statusBar().addPermanentWidget(self.version_label)
+        self._show_versions(None)
         # The scan geometry the panels edit.  Built before any view, because the
         # region/energy properties below read through it from build time on.
         self.scan_def = ScanDefinition()
@@ -198,6 +206,7 @@ class MainWindowDashboard(QMainWindow):
         if addr and port:
             self.server_heartbeat = ServerHeartbeat(addr, port, self)
             self.server_heartbeat.status_changed.connect(self._on_server_status)
+            self.server_heartbeat.version_changed.connect(self._on_server_version)
             self.server_heartbeat.start()
 
         # Apply the initial (User) mode: hide staff-only widgets, filter the motor
@@ -388,6 +397,34 @@ class MainWindowDashboard(QMainWindow):
         self._set_server_led(alive)
         if alive and self.controller is None:
             self._go_live()
+
+    def _show_versions(self, server):
+        """Write the version label.  *server* is the server's ``version_info()``, {}
+        if it doesn't report one, or None if no server has answered yet.  Returns
+        whether the dashboard and the server are known to be the same code."""
+        gui = self._gui_version
+        theirs = ("not connected" if server is None else
+                  server.get("version") or "version not reported")
+        same = bool(server) and same_version(gui, server)
+        mismatch = server is not None and not same
+        self.version_label.setText(f"GUI {gui['version']}  ·  server {theirs}")
+        self.version_label.setToolTip(
+            f"GUI commit: {gui['commit'] or 'unknown'}\n"
+            f"Server commit: {(server or {}).get('commit') or 'unknown'}"
+            + ("\nThe dashboard and the server are running different versions."
+               if mismatch else ""))
+        self.version_label.setStyleSheet(
+            f"color:{C['alert' if mismatch else 'text_dim']};"
+            "background:transparent;padding:0 8px;")
+        return same
+
+    def _on_server_version(self, server):
+        """Heartbeat slot: the server's version is known, or has changed."""
+        if self._show_versions(server):
+            return
+        self._log_activity(
+            f"version mismatch — GUI {self._gui_version['version']}, server "
+            f"{server.get('version') or 'does not report one'}", level="error")
 
     def _go_live(self):
         """Upgrade a placeholder-mode GUI to live mode once the server appears.

@@ -1,6 +1,7 @@
 import numpy as np
 import h5py, datetime,json
 from pystxmcontrol.utils.general import rebinLine
+from pystxmcontrol.version import version_info
 
 NXD_DEFAULT = 'default'
 NXD_FILE_NAME = 'file_name'
@@ -368,6 +369,12 @@ class stxm:
         nxentry.create_dataset("title", data=self.scan_dict["proposal"].encode("UTF_8"))
         nxentry.create_dataset("version", data=float(self.scan_dict["nx_file_version"]))
         nxentry.create_dataset("definition", data=["NXstxm".encode("UTF_8")])
+        # The software that wrote the file, in NXentry's standard field for it.
+        # ("version" above is the file format's version.)
+        software = version_info()
+        program = nxentry.create_dataset("program_name", data=b"pystxmcontrol")
+        program.attrs["version"] = np.bytes_(software["version"])
+        program.attrs["commit"] = np.bytes_(software["commit"] or "unknown")
         nxentry.create_dataset("experimenters", data=self.scan_dict["experimenters"].encode("UTF_8"))
         nxinstrument = nxentry.create_group("instrument")
         nxinstrument.attrs["NX_class"] = np.bytes_("NXinstrument")

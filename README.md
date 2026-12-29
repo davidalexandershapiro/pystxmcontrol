@@ -74,6 +74,20 @@ pip install .
 - In one terminal (or Anaconda Powershell on Windows) enter: stxmserver
 - In another terminal enter: stxmcontrol
 
+# Which version is running
+```
+python -m pystxmcontrol.version
+```
+prints the version on disk and the version the running server reports. They differ when the code has been updated but the server has not been restarted. The dashboard shows its own version and the server's at the bottom right, in red if they differ, and each data file records the version in `entry0/program_name`.
+
+| Version | Meaning |
+|---|---|
+| `v1.1.0` | exactly that release |
+| `v1.1.0-3-gabc1234` | 3 commits after it |
+| `...-dirty` | with uncommitted local edits |
+
+In a git clone, run `git fetch --tags` if only a commit is shown.
+
 # Contact us
 
 For questions, bug reports, feature requests, or if you want to collaborate with us, contact dashapiro@lbl.gov
