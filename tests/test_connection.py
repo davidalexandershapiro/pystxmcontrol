@@ -117,3 +117,16 @@ def test_the_first_start_asks_only_when_nothing_is_known(monkeypatch):
     assert asked == [1] and str(cn.server_address()) == "beamline:12"
     dialog.ensure_server_known()
     assert asked == [1]                               # known now, so not asked again
+
+
+def test_the_server_and_the_scripts_folder_are_saved_side_by_side(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.delenv(cn.HOST_ENV, raising=False)
+    assert cn.saved_scripts_dir() is None
+    cn.save_scripts_dir("/my/scripts")
+    cn.save_server(cn.parse_address("beamline:1002"))
+    assert cn.saved_scripts_dir() == "/my/scripts"
+    cn.save_scripts_dir(None)
+    assert cn.saved_scripts_dir() is None
+    assert str(cn.server_address()) == "beamline:1002"

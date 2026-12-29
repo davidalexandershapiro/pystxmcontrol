@@ -1,7 +1,7 @@
 """Scripts App — write, load and run ``scripter`` scripts from the dashboard.
 
 The tab is three columns: a **Scripts** drawer (a tree of the folder named by
-``gui.scripts_dir`` in main.json and its sub-folders, the agent's drafts, and read-only
+``gui.scripts_dir`` in main.json, or chosen on this computer, and its sub-folders, the agent's drafts, and read-only
 examples), the **editor** over an **output** pane, and a
 **Functions** drawer whose entries (your own snippets, every ``scripter`` method,
 ready-made snippets, one move per motor) insert code at the cursor.  Both drawers can
@@ -553,6 +553,19 @@ class ScriptApp(QWidget):
         self.folder_label.setContentsMargins(12, 8, 12, 10)
         self.folder_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         body.addWidget(self.folder_label)
+        row = QHBoxLayout()
+        row.setContentsMargins(12, 0, 12, 10)
+        self.choose_folder_btn = QPushButton("Choose folder…")
+        self.choose_folder_btn.setToolTip("Keep scripts in another folder, on this computer only")
+        self.choose_folder_btn.clicked.connect(lambda: self.choose_scripts_folder())
+        self.server_folder_btn = QPushButton("Use server's")
+        self.server_folder_btn.setToolTip("Go back to the folder named in the server's configuration")
+        self.server_folder_btn.clicked.connect(lambda: self.set_scripts_folder(None))
+        for b in (self.choose_folder_btn, self.server_folder_btn):
+            b.setProperty("role", "small")
+            row.addWidget(b)
+        row.addStretch(1)
+        body.addLayout(row)
         return card
 
     def _build_editor_card(self):
@@ -697,8 +710,29 @@ class ScriptApp(QWidget):
 
     # ── scripts drawer ──────────────────────────────────────────────────────
     def scripts_folder(self):
-        """The configured scripts folder (``gui.scripts_dir``), or None."""
+        """The scripts folder chosen here, or else configured on the server, or None."""
         return lib.scripts_dir(runtime_main_config())
+
+    def choose_scripts_folder(self):
+        """Ask for the scripts folder to use on this computer."""
+        start = self.scripts_folder()
+        if not start or not os.path.isdir(start):
+            start = os.path.expanduser("~")
+        folder = QFileDialog.getExistingDirectory(self, "Choose the scripts folder", start)
+        return self.set_scripts_folder(folder) if folder else False
+
+    def set_scripts_folder(self, folder):
+        """Use *folder* from now on, on this computer; None for the server's setting."""
+        try:
+            connection.save_scripts_dir(folder)
+        except OSError as e:
+            QMessageBox.warning(self, "Scripts folder", f"The choice could not be saved: {e}")
+            return False
+        self._expanded.clear()
+        self.refresh_scripts(force=True)
+        self.refresh_functions()
+        self._update_snippet_buttons()
+        return True
 
     def snippets_folder(self):
         """The user's snippets folder (``<scripts_dir>/snippets``), or None."""
@@ -786,13 +820,13 @@ class ScriptApp(QWidget):
         finally:
             self._rebuilding = False
 
+        self.server_folder_btn.setVisible(connection.saved_scripts_dir() is not None)
         if folder is None:
             self.scripts_card.note_label.setText("not set")
-            self.folder_label.setText('Set "scripts_dir" in the "gui" section of '
-                                      "main.json to keep scripts in one folder.")
+            self.folder_label.setText("Choose a folder to keep your scripts in.")
         else:
             self.scripts_card.note_label.setText(os.path.basename(folder) or folder)
-            missing = "" if os.path.isdir(folder) else "\n(created on first save)"
+            missing = "" if os.path.isdir(folder) else "\n(not on this computer; created on first save)"
             self.folder_label.setText(folder + missing)
 
         if current_data:
@@ -1141,7 +1175,7 @@ class ScriptApp(QWidget):
                 placeholder = "(connect to the server to list motors)"
             elif not entries and group == lib.USER_GROUP:
                 placeholder = ("(select code, then New snippet…)" if self.snippets_folder()
-                               else "(set gui.scripts_dir in main.json)")
+                               else "(choose a scripts folder first)")
             if placeholder:
                 child = QTreeWidgetItem([placeholder])
                 child.setFlags(Qt.NoItemFlags)
@@ -1256,8 +1290,7 @@ class ScriptApp(QWidget):
         """
         folder = self.snippets_folder()
         if folder is None:
-            raise ValueError('No scripts folder: set "scripts_dir" in the "gui" '
-                             "section of main.json.")
+            raise ValueError('No scripts folder: use "Choose folder…" in the Scripts panel.')
         name = lib.snippet_filename(title)
         if name is None:
             raise ValueError("Give the snippet a name with at least one letter or digit.")

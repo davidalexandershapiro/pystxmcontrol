@@ -75,7 +75,7 @@ def _from_main_json(path, source):
 
 
 def saved_address_file():
-    """The file holding this user's choice of server."""
+    """The file holding this user's choices: the server and the scripts folder."""
     if os.name == "nt":
         base = os.environ.get("APPDATA") or os.path.expanduser("~")
     else:
@@ -83,11 +83,27 @@ def saved_address_file():
     return os.path.join(base, "pystxmcontrol", "client.json")
 
 
-def _saved_address():
+def _saved():
     try:
         with open(saved_address_file(), encoding="utf-8") as f:
-            return parse_address(json.load(f)["server"], "saved")
-    except (OSError, ValueError, KeyError, TypeError):
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def _save(key, value):
+    path = saved_address_file()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    saved = {**_saved(), key: value}
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({k: v for k, v in saved.items() if v is not None}, f, indent=4)
+
+
+def _saved_address():
+    try:
+        return parse_address(_saved()["server"], "saved")
+    except (ValueError, KeyError):
         return None
 
 
@@ -111,10 +127,18 @@ def use_server(address):
 
 def save_server(address):
     """Remember *address* as this user's server.  Raises ``OSError`` if it can't."""
-    path = saved_address_file()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump({"server": str(address)}, f, indent=4)
+    _save("server", str(address))
+
+
+def saved_scripts_dir():
+    """The scripts folder this user chose on this computer, or None."""
+    folder = _saved().get("scripts_dir")
+    return folder if isinstance(folder, str) and folder.strip() else None
+
+
+def save_scripts_dir(folder):
+    """Remember *folder*; None goes back to the server's setting.  Raises ``OSError``."""
+    _save("scripts_dir", folder)
 
 
 def take_server_option(argv=None):
