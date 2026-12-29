@@ -20,7 +20,7 @@ driver is not welded to one schema -- see ``start()``.
 Everything is driven from a background thread so ``display_data`` stays fresh
 independent of when the controller polls ``getPoint``.
 
-Example ``daq.json`` entry (deployed at <sys.prefix>/pystxmcontrol_cfg/daq.json)::
+Example ``daq.json`` entry (deployed at /etc/stxm/daq.json)::
 
     "CCD": {
         "driver": "zmq_display",

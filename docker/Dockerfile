@@ -26,16 +26,13 @@
 #   sudo chmod -R g+ws  /srv/stxm/scripts     # g+s: new files stay in the group
 #
 # Saved energy definitions (list_energy_presets / update_scan(energy_preset=...)) live
-# in the host's pystxmcontrol_cfg — i.e. under the GUI environment's sys.prefix, NOT in
-# the repo.  The container's own sys.prefix is /usr/local, so it finds nothing unless
-# that directory is mounted and pointed at explicitly:
-#     -v <sys.prefix>/pystxmcontrol_cfg:/opt/stxm/pystxmcontrol_cfg:ro \
-#     -e PYSTXM_CFG_DIR=/opt/stxm/pystxmcontrol_cfg
-# Find <sys.prefix> with:  python -c "import sys; print(sys.prefix)"  in the GUI env.
+# in the host's configuration folder, /etc/stxm, NOT in the repo.  The container finds
+# nothing unless that directory is mounted:
+#     -v /etc/stxm:/etc/stxm:ro
 #
 # That directory also contains main.json with the staff-password hash/salt.  To share
 # ONLY the presets, mount the presets subfolder instead and use the narrower override:
-#     -v <sys.prefix>/pystxmcontrol_cfg/energy_presets:/opt/stxm/energy_presets:ro \
+#     -v /etc/stxm/energy_presets:/opt/stxm/energy_presets:ro \
 #     -e PYSTXM_ENERGY_PRESETS_DIR=/opt/stxm/energy_presets
 # (Favorites pinned in the dashboard live in the cfg dir itself, so that narrower form
 #  sees only the presets saved as files.  PYSTXM_ENERGY_FAVORITES_JSON can add them.)
@@ -45,8 +42,7 @@
 #     -e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" \
 #     -e PYSTXM_SERVER_HOST=131.243.191.90 -e PYSTXM_SERVER_PORT=9999 \
 #     -v /srv/stxm/scripts:/work \
-#     -v /srv/stxm/pystxmcontrol_cfg:/opt/stxm/pystxmcontrol_cfg:ro \
-#     -e PYSTXM_CFG_DIR=/opt/stxm/pystxmcontrol_cfg \
+#     -v /etc/stxm:/etc/stxm:ro \
 #     stxm-mcp:latest
 #
 # Run — READ-ONLY MCP (opt-in; drops move_motor/stxm_scan from Claude's tools).

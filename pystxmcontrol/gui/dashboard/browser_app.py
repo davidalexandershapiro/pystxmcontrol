@@ -35,7 +35,6 @@ Two classes:
 
 import os
 import sys
-import json
 import glob
 
 import numpy as np
@@ -62,6 +61,8 @@ from pystxmcontrol.gui.data_browser_widget import (
     _ptycho_crop, _crop_object,
 )
 from pystxmcontrol.utils.thumbnail_cache import ThumbnailCache
+from pystxmcontrol import connection
+from pystxmcontrol.gui.dashboard.scan_files import runtime_main_config
 from pystxmcontrol.gui.dashboard.widgets import ElidedLabel
 
 # Distinct box colours cycled across the ROI-map overlay, tuned for the dark
@@ -89,21 +90,9 @@ def _oriented(arr2d):
 
 
 def _default_data_dir():
-    """The server's ``data_dir`` from the runtime main.json (sys.prefix copy
-    first, repo copy as a fallback), or ``~`` if unavailable — the same file the
-    server and mainwindow read."""
-    for path in (os.path.join(sys.prefix, "pystxmcontrol_cfg", "main.json"),
-                 os.path.join(os.path.dirname(__file__), "..", "..", "..", "config",
-                              "main.json")):
-        try:
-            with open(path, encoding="utf-8") as f:
-                cfg = json.load(f)
-            d = (cfg.get("server") or {}).get("data_dir")
-            if d and os.path.isdir(d):
-                return d
-        except Exception:
-            continue
-    return os.path.expanduser("~")
+    """The server's ``data_dir`` if this machine can see it, else ``~``."""
+    d = (runtime_main_config().get("server") or {}).get("data_dir")
+    return d if d and os.path.isdir(d) else os.path.expanduser("~")
 
 
 # ── dashboard chrome helpers (module-level twins of the mainwindow methods) ──
@@ -638,7 +627,8 @@ class BrowserApp(QWidget):
         self._cache = ThumbnailCache()
         self._loader = None
         self._tiles = {}                # filepath -> BrowserTile
-        self._root_dir = start_dir or _default_data_dir()
+        self._default_root = _default_data_dir()
+        self._root_dir = start_dir or self._default_root
         self._direct_day_dir = None
         self._filter = ""               # lowercase scan-type substring ("" = all)
         self._current_filepath = None
@@ -661,6 +651,17 @@ class BrowserApp(QWidget):
         self._build_ui()
         # Auto-load today's folder if the default hierarchy has one.
         QTimer.singleShot(0, self._load_for_date)
+
+    def set_controller(self, controller, logbook_model=None):
+        """Go live: the server appeared after this view was built without one.  Shows the
+        server's data folder unless another has been chosen meanwhile."""
+        self.controller = controller
+        self.logbook_model = self.logbook_model or logbook_model
+        if self._root_dir == self._default_root and self._direct_day_dir is None:
+            self._default_root = _default_data_dir()
+            if self._default_root != self._root_dir:
+                self.set_root(self._default_root)
+                self._load_for_date()
 
     # ── construction ─────────────────────────────────────────────────────────
     def _build_ui(self):
@@ -1708,7 +1709,10 @@ class BrowserApp(QWidget):
 def main():
     from PySide6.QtWidgets import QApplication
     from PySide6.QtGui import QIcon
-    app = QApplication(sys.argv)
+    # The data folder is the server's setting.  Not worth a question at the first start,
+    # as the browser works on any folder without a server.
+    app = QApplication(sys.argv[:1] + connection.take_server_option())
+    connection.fetch_config()
     icon = os.path.join(_ICONS_DIR, "pystxmcontrol_icon.png")
     if os.path.isfile(icon):
         app.setWindowIcon(QIcon(icon))

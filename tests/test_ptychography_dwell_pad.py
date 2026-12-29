@@ -22,5 +22,5 @@ def test_pad_defaults_to_10_ms_when_unset():
 
 
 def test_repo_config_sets_the_pad():
-    cfg = json.loads((Path(__file__).parents[1] / "config" / "main.json").read_text())
+    cfg = json.loads((Path(__file__).parents[1] / "pystxmcontrol" / "config_templates" / "main.json").read_text())
     assert ccd_dwell_pad_ms(_controller(cfg)) == 10.0

@@ -1,13 +1,12 @@
 from PySide6 import QtCore
 import numpy as np
-import threading, os
+import threading
 from pystxmcontrol.drivers.fccd import FCCD
-import sys, time, zmq, json
+import time, zmq
 import zmq.asyncio
+from pystxmcontrol import connection
 
 CCDPRESENT = True
-BASEPATH = sys.prefix
-MAINCONFIGFILE = os.path.join(BASEPATH,'pystxmcontrol_cfg/main.json')
 
 #These monitors are no longer used.  All data routes through DAQ -> stxm_monitor
 # class ccd_monitor(QtCore.QThread):
@@ -181,22 +180,21 @@ class stxm_client(QtCore.QThread):
         self.scan = None
         self.listen = False
         self.lock = threading.Lock()
-        self.client_config = json.loads(open(MAINCONFIGFILE).read())
-        self.server_address = self.client_config["server"].get("stxm_address","127.0.0.1")
-        self.command_port = self.client_config["server"]["command_port"]
-        self.data_port = self.client_config["server"]["stxm_data_port"]
+        server = connection.server_address()
+        self.server_address = server.host
+        self.command_port = server.port
+        self.data_port = None       # the server says, in its reply to get_config
         self.monitor_threads = []
         self.context = zmq.Context()
 
-        self.connect_to_server(self.server_address,self.command_port,self.data_port)
+        self.connect_to_server(self.server_address,self.command_port)
         #self.start_monitors(self.server_address,self.data_port)
 
     def connect_to_server(self, address, command_port = None, data_port = None):
         self.server_address = address
         if command_port is not None:
             self.command_port = command_port
-        if data_port is not None:
-            self.data_port = data_port
+        command_port = self.command_port
         try:
             self.command_sock = self.context.socket(zmq.REQ)
             self.command_sock.setsockopt(zmq.LINGER, 0)
@@ -207,7 +205,8 @@ class stxm_client(QtCore.QThread):
             print("Command socket open to tcp://%s:%s" % (address, command_port))
             self.get_config(timeout_ms=self.HANDSHAKE_TIMEOUT_MS)
             print("Connected to server — got config")
-            self.start_monitors(address,data_port)
+            self.data_port = data_port or self.main_config["server"]["stxm_data_port"]
+            self.start_monitors(address,self.data_port)
         except Exception as e:
             # Say why.  Callers degrade to an offline/placeholder mode on False,
             # so swallowing this silently is what makes "the GUI just came up
@@ -281,10 +280,10 @@ class stxm_client(QtCore.QThread):
                    self.command_port, timeout_ms / 1000.0))
 
     def get_config(self, timeout_ms=None):
-        self.client_config = json.loads(open(MAINCONFIGFILE).read())
         message = {"command": "get_config"}
         response = self.send_message(message, timeout_ms=timeout_ms)
         self.motorInfo, self.scanConfig, self.currentMotorPositions, self.daqConfig, self.main_config = response['data']
+        connection.remember_config(self.main_config)
 
     def getMotorPositions(self):
         """Force a live hardware poll of all motors and return the fresh positions.

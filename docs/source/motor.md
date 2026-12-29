@@ -84,9 +84,8 @@ m.moveTo(0)
 # configuring a motor device
 
 Motors are configured for use by the software controller and GUI using the motorConfig.json file.  The software controller (which is initialized by the server)
-reads all config files and provides this information to the controller and motor objects described therein.  During installation, these files are saved in the directory returned
-by the python method sys.prefix().  When using a conda environment the directory containing the config files is, for example,
-miniconda3/envs/pystxmcontrol/pystxmcontrol_cfg.  The contents of these JSON files are read into python dictionaries by the
+reads all config files and provides this information to the controller and motor objects described therein.  These files are in /etc/stxm on the server
+(see "Running pystxmcontrol" in the README).  The contents of these JSON files are read into python dictionaries by the
 software controller when initialized.
 
 The top level item is the motor name that will be available in the GUI.  Each motor entry must have at least the following entries:

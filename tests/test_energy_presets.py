@@ -27,7 +27,7 @@ TWO_REGIONS = {
 def preset_dirs(tmp_path, monkeypatch):
     """Point both preset sources at a temp directory.
 
-    ``_CONFIG_DIRS`` is what ``favorites_file_path``/``presets_dir`` resolve against, so
+    ``system_dir`` is what ``favorites_file_path``/``presets_dir`` resolve against, so
     patching it redirects discovery without touching the real runtime config.  The
     environment overrides are cleared so a var set in the developer's shell (or by a
     container profile) cannot reach into these tests.
@@ -36,7 +36,8 @@ def preset_dirs(tmp_path, monkeypatch):
         monkeypatch.delenv(var, raising=False)
     cfg = tmp_path / "pystxmcontrol_cfg"
     (cfg / ep.PRESETS_DIRNAME).mkdir(parents=True)
-    monkeypatch.setattr(ep, "_CONFIG_DIRS", (str(cfg),))
+    (cfg / "main.json").write_text("{}")
+    monkeypatch.setattr(ep.config_paths, "system_dir", lambda: str(cfg))
     return cfg
 
 
@@ -154,7 +155,7 @@ class TestDiscovery:
 
 
 class TestEnvironmentOverrides:
-    """Deployments that don't share the GUI's sys.prefix — chiefly the MCP container —
+    """Deployments that see the config somewhere else — chiefly the MCP container —
     point at the presets with environment variables."""
 
     def test_cfg_dir_override_finds_both_sources(self, tmp_path, monkeypatch):
@@ -162,8 +163,7 @@ class TestEnvironmentOverrides:
         (cfg / ep.PRESETS_DIRNAME).mkdir(parents=True)
         write_favorites(cfg, [{"alias": "pinned", "energy_regions": TWO_REGIONS}])
         write_preset_file(cfg, "on disk", TWO_REGIONS)
-        # No _CONFIG_DIRS patching: the override alone must be enough, which is the
-        # container's situation (its sys.prefix holds no pystxmcontrol_cfg).
+        # The override alone must be enough, which is the container's situation.
         monkeypatch.setenv(ep.CFG_DIR_ENV, str(cfg))
         monkeypatch.delenv(ep.PRESETS_DIR_ENV, raising=False)
         monkeypatch.delenv(ep.FAVORITES_ENV, raising=False)

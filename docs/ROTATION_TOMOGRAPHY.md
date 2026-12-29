@@ -276,7 +276,7 @@ Copy `scripts/tilt_series_example.json`.
 
 | Key | Purpose |
 |---|---|
-| `server` | `host` / `port`; defaults to `main.json` `server.stxm_address` / `command_port` |
+| `server` | `host` / `port`; defaults to the server the dashboard uses |
 | `sample` | `{"label": …}` for a new sample, or `{"sample_id": N}` to use a database sample's approved points as anchors, and to resume |
 | `anchors` | List of `{angle, coarse_y, sample_x, zone_plate_z, energy}`. `energy` is the energy the anchor was focused at; if left out, the series energy is assumed |
 | `angles` | A list, `{"start", "stop", "step"}` (stop inclusive), or several ranges merged, e.g. fine steps near 0° and coarse steps at large tilt |

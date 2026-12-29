@@ -40,15 +40,14 @@ Outputs a CSV and (if matplotlib is available) a PNG next to a --out prefix.
 import argparse
 import inspect
 import json
-import os
 import sys
 import time
 
 # Same import surface the controller uses, so eval() below can find every driver class.
 from pystxmcontrol.drivers import *  # noqa: F401,F403
+from pystxmcontrol.config_paths import config_file
 
-BASEPATH = sys.prefix
-DEFAULT_CONFIG = os.path.join(BASEPATH, "pystxmcontrol_cfg", "motor.json")
+DEFAULT_CONFIG = config_file("motor.json")
 
 
 def load_config(path):

@@ -18,7 +18,8 @@ be chosen as a scan axis.
 
 import json
 import os
-import sys
+
+from pystxmcontrol import config_paths
 
 # Driver name → the short badge shown on a motor row.
 DRIVER_KIND = {
@@ -29,14 +30,15 @@ DRIVER_KIND = {
 
 
 def load_motor_info():
-    """Motor config from the runtime file the server also reads
-    (``sys.prefix/pystxmcontrol_cfg/motor.json``), falling back to the repo
-    copy.  When connected, the live config from the controller is preferred."""
-    candidates = [
-        os.path.join(sys.prefix, "pystxmcontrol_cfg", "motor.json"),
-        os.path.join(os.path.dirname(__file__), "..", "..", "..", "config", "motor.json"),
-    ]
-    for path in candidates:
+    """Motors to show when no server is connected (see ``placeholder_config``)."""
+    return placeholder_config("motor.json")
+
+
+def placeholder_config(name):
+    """A configuration file to fill the window with when no server is connected: this
+    machine's own if it is a server, else the packaged template."""
+    for path in (config_paths.config_file(name),
+                 os.path.join(config_paths.TEMPLATES_DIR, name)):
         try:
             with open(path, encoding="utf-8") as f:
                 return json.load(f)

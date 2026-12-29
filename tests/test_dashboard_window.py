@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QInputDialog, QLineEdit, QMainWindow, QMessageBox,
 )
 
-from pystxmcontrol.gui.dashboard import staff_auth as auth
+from pystxmcontrol.controller import staff_auth as auth
 from pystxmcontrol.gui.dashboard.mainwindow import MainWindowDashboard
 
 
@@ -114,14 +114,32 @@ def test_every_method_can_be_bound():
 
 # ── staff mode ──────────────────────────────────────────────────────────────
 
+class FakeStaffServer:
+    """The server's side of staff_auth, answering in-process instead of over a socket."""
+
+    def __init__(self, path):
+        path.write_text("{}")
+        self.mainConfigFile = str(path)
+        self.main_config = {}
+
+    def ask(self, address, message, timeout_ms=None):
+        try:
+            return {"status": True, "data": auth.handle(self, message)}
+        except auth.AuthError as e:
+            return {"status": False, "error": str(e)}
+
+
 @pytest.fixture
-def stored_password(monkeypatch, tmp_path):
-    """Point the credential at a temp main.json carrying a known password, so
-    the developer's real config is never read or written."""
-    path = tmp_path / "main.json"
-    auth.write_config(auth.set_password({}, "letmein"), path=path)
-    monkeypatch.setattr(auth, "config_path", lambda: str(path))
-    return path
+def no_password(monkeypatch, tmp_path):
+    server = FakeStaffServer(tmp_path / "main.json")
+    monkeypatch.setattr(auth.connection, "ask", server.ask)
+    return server
+
+
+@pytest.fixture
+def stored_password(no_password):
+    auth.change(None, "letmein")
+    return no_password
 
 
 def answer_password(monkeypatch, text, ok=True):
@@ -165,14 +183,31 @@ def test_leaving_staff_mode_needs_no_password(dashboard, stored_password,
 
 
 def test_declining_to_set_a_first_password_stays_in_user_mode(
-        dashboard, monkeypatch, tmp_path):
+        dashboard, no_password, monkeypatch):
     """With no password configured the window offers to set one; saying no must
     not grant access."""
-    monkeypatch.setattr(auth, "config_path", lambda: str(tmp_path / "none.json"))
     monkeypatch.setattr(QMessageBox, "question",
                         staticmethod(lambda *a, **k: QMessageBox.No))
     dashboard._toggle_expert()
     assert dashboard._expert is False
+
+
+def test_staff_mode_needs_a_server(dashboard, monkeypatch):
+    """The server holds the password, so without one nothing can grant access."""
+    said = []
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: said.append(a[2])))
+    controller, dashboard.controller = dashboard.controller, None
+    dashboard._toggle_expert()
+    dashboard.controller = controller
+    assert dashboard._expert is False and "server" in said[0]
+
+
+def test_an_older_server_is_reported_not_trusted(dashboard, monkeypatch):
+    said = []
+    monkeypatch.setattr(auth.connection, "ask", lambda *a, **k: {"status": False})
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **k: said.append(a[2])))
+    dashboard._toggle_expert()
+    assert dashboard._expert is False and "older" in said[0]
 
 
 def test_staff_mode_reveals_the_hidden_motors(dashboard, stored_password,
@@ -186,15 +221,52 @@ def test_staff_mode_reveals_the_hidden_motors(dashboard, stored_password,
     assert len(dashboard._motor_rows(group)) >= user_rows
 
 
-def test_setting_a_password_writes_it_where_the_check_reads_it(
-        dashboard, monkeypatch, tmp_path):
-    path = tmp_path / "main.json"
-    monkeypatch.setattr(auth, "config_path", lambda: str(path))
-    monkeypatch.setattr(QInputDialog, "getText",
-                        staticmethod(lambda *a, **k: ("newpass", True)))
+def test_setting_a_password_stores_it_on_the_server(dashboard, no_password, monkeypatch):
+    answer_password(monkeypatch, "newpass")
     monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: None))
     dashboard.set_staff_password()
-    assert auth.verify_password("newpass", auth.read_config(path=path))
+    assert auth.verify(None, "newpass")
+
+
+# ── choosing the server ─────────────────────────────────────────────────────
+
+@pytest.fixture
+def choosing(dashboard, monkeypatch, tmp_path):
+    """The window in placeholder mode, with the user's settings in a temp folder."""
+    from pystxmcontrol import connection
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv(connection.HOST_ENV, "")       # restored after use_server sets it
+    monkeypatch.setenv(connection.PORT_ENV, "")
+    live = []
+    monkeypatch.setattr(dashboard, "_go_live", lambda: live.append(True))
+    controller, dashboard.controller = dashboard.controller, None
+    yield dashboard, connection, live
+    dashboard.controller = controller
+
+
+def test_choosing_a_server_connects_and_is_remembered(choosing, monkeypatch):
+    win, connection, live = choosing
+    monkeypatch.setattr(QInputDialog, "getText",
+                        staticmethod(lambda *a, **k: ("stxm-control:5555", True)))
+    monkeypatch.setattr(connection, "ask", lambda *a, **k: {"status": True})
+    win.choose_server()
+    assert live == [True]
+    assert win.endpoint_label.text() == "stxm-control:5555"
+    monkeypatch.setenv(connection.HOST_ENV, "")        # as in the next start
+    assert connection.server_address() == connection.ServerAddress("stxm-control", 5555, "saved")
+
+
+def test_a_silent_address_is_only_kept_if_confirmed(choosing, monkeypatch):
+    win, connection, live = choosing
+    replies = iter([("nowhere", True), ("", False)])
+    monkeypatch.setattr(QInputDialog, "getText", staticmethod(lambda *a, **k: next(replies)))
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.No))
+
+    def silent(*a, **k):
+        raise TimeoutError
+    monkeypatch.setattr(connection, "ask", silent)
+    win.choose_server()
+    assert not live and connection._saved_address() is None
 
 
 def test_the_password_dialog_masks_input(dashboard, stored_password, monkeypatch):

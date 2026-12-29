@@ -8,8 +8,11 @@ the repo's own scan.json / daq.json, then attached through the same steps
 offline placeholder fallbacks.
 """
 
+import atexit
 import json
 import os
+import shutil
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -20,6 +23,18 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # Build the dashboard in the default theme whatever a developer saved from the
 # header's Theme menu (the palette is read when the modules are imported).
 os.environ.setdefault("PYSTXM_THEME", "dark")
+
+# Never read, or write, the configuration of the machine the tests run on: use the
+# packaged templates, copied where a test may change them.
+_SCRATCH = tempfile.mkdtemp(prefix="pystxm-tests-")
+atexit.register(shutil.rmtree, _SCRATCH, ignore_errors=True)
+shutil.copytree(Path(__file__).resolve().parents[1] / "pystxmcontrol" / "config_templates",
+                os.path.join(_SCRATCH, "cfg"))
+os.environ["PYSTXM_CFG_DIR"] = os.path.join(_SCRATCH, "cfg")
+os.environ["XDG_CONFIG_HOME"] = os.path.join(_SCRATCH, "user")
+# And never reach a real control server: nothing listens on port 1.
+os.environ.update(PYSTXM_SERVER_HOST="127.0.0.1", PYSTXM_SERVER_PORT="1")
+os.environ.pop("PYSTXM_MAIN_JSON", None)
 
 pytest.importorskip("PySide6", reason="GUI tests need PySide6")
 pytest.importorskip("pyqtgraph", reason="the dashboard image area needs pyqtgraph")
@@ -33,7 +48,7 @@ from pystxmcontrol.gui.models.motor_model import MotorModel  # noqa: E402
 from pystxmcontrol.gui.models.scan_model import ScanModel  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CONFIG_DIR = REPO_ROOT / "config"
+CONFIG_DIR = REPO_ROOT / "pystxmcontrol" / "config_templates"
 GOLDEN_DIR = Path(__file__).parent / "data" / "dashboard_scans"
 
 UPDATE_GOLDEN = os.environ.get("PYSTXM_UPDATE_GOLDEN") == "1"

@@ -1,7 +1,7 @@
 import json, time, traceback
 import threading
 from pystxmcontrol.drivers import *
-import os, sys
+import os
 from pystxmcontrol.drivers.derivedEnergy import derivedEnergy
 from pystxmcontrol.controller.dataHandler import dataHandler
 from pystxmcontrol.controller.scans import *
@@ -10,13 +10,13 @@ from pystxmcontrol.controller.intelligence import IntelligenceModule, EventRecor
 from pystxmcontrol.controller.beamline_database import BeamlineDatabase
 from pystxmcontrol.controller.orbit_database import OrbitDatabase
 from pystxmcontrol.controller.move_outcomes import ScanOutcome, check_move_limits
+from pystxmcontrol.config_paths import check_server_config
 import asyncio
 import atexit
 import numpy as np
 import pprint
 from copy import deepcopy
 
-BASEPATH = sys.prefix
 
 class controller:
     def __init__(self, simulation = False, logger = None):
@@ -29,11 +29,11 @@ class controller:
         photon energy.
         """
         self.simulation = simulation
-        print(f"motor config: {os.path.join(BASEPATH,'pystxmcontrol_cfg/motor.json')}")
-        self.motorConfigFile = os.path.join(BASEPATH,'pystxmcontrol_cfg/motor.json')
-        self.daqConfigFile = os.path.join(BASEPATH,'pystxmcontrol_cfg/daq.json')
-        self.scanConfigFile = os.path.join(BASEPATH,'pystxmcontrol_cfg/scan.json')
-        self.mainConfigFile = os.path.join(BASEPATH,'pystxmcontrol_cfg/main.json')
+        self.config_dir = check_server_config()
+        self.motorConfigFile = os.path.join(self.config_dir, "motor.json")
+        self.daqConfigFile = os.path.join(self.config_dir, "daq.json")
+        self.scanConfigFile = os.path.join(self.config_dir, "scan.json")
+        self.mainConfigFile = os.path.join(self.config_dir, "main.json")
         self.scanThread = threading.Thread(target=self.scan, args=(None,))
         self.motors = {}
         self.controllers = {}
@@ -98,11 +98,8 @@ class controller:
     def readConfig(self):
         """
         Reads the required JSON config files into dictionaries.
-        looks in sys.prefix for:
-        pystxmcontrol_cfg/motorConfig.json
-        pystxmcontrol_cfg/daqConfig.json
-        pystxmcontrol_cfg/scans.json
-        pystxmcontrol_cfg/main.json
+        They are motor.json, scan.json, main.json and daq.json in the configuration
+        folder (see pystxmcontrol.config_paths).
         """
         self.motorConfig = json.loads(open(self.motorConfigFile).read())
         self.scanConfig = json.loads(open(self.scanConfigFile).read())

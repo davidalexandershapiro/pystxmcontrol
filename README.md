@@ -67,12 +67,38 @@ pip install .
 ```
 
 # Running pystxmcontrol
-- edit [path_to_conda_env]/pystxmcontrol_cfg/main.json
-  - change "server/host" to localhost for local operation or the IP of the machine on which the server will run (if you wish to use a remote GUI)
-  - change "server/data_dir" to an existing location for saving data on the server.  On Windows double rather than single backslashes must be used in the path
-- edit [path_to_conda_env]/pystxmcontrol_cfg/motor.json as needed for your motor system.  This is described further in the documentation.
-- In one terminal (or Anaconda Powershell on Windows) enter: stxmserver
-- In another terminal enter: stxmcontrol
+**On the server computer**, create its configuration once, using the account that runs the server:
+```
+sudo install -d -o $USER /etc/stxm
+stxmserver --init-config
+```
+`/etc/stxm` belongs to the instrument: installing or upgrading never touches it, and `--init-config` only creates files that are missing. Set `PYSTXM_CFG_DIR` to keep it somewhere else. (On Windows it is `%PROGRAMDATA%\stxm`.)
+- edit `main.json`
+  - `server/stxm_address`: `127.0.0.1` for local use only, or this computer's IP address to allow dashboards on other computers
+  - `server/data_dir`: an existing folder for the data
+- edit `motor.json` as needed for your motor system. This is described further in the documentation.
+- run `stxmserver`
+
+**The dashboard** (`stxmcontrol`) needs no configuration files, only the server's address. It gets everything else from the server.
+- On the server computer it connects by itself.
+- On another computer it asks for the address at the first start and remembers it. To change it, click "stxmserver" in the header.
+- `stxmcontrol --server HOST[:PORT]` uses another server for one run. `stxmbrowser` and `stxmscripts` accept it too.
+- The task agent runs in the dashboard, with its settings from the server. Its API key is not in those settings: set the environment variable named by `task_agent/provider/api_key_env` on the computer running the dashboard.
+
+The staff password is held by the server, so it is the same on every dashboard.
+
+# Upgrading a server from 1.1 or earlier
+Up to 1.1 the configuration was inside the Python environment, and **pip deletes it** when upgrading. Copy it first, from the updated clone, with the server's Python environment active:
+```
+sudo install -d -o $USER /etc/stxm
+python pystxmcontrol/config_paths.py init
+pip install .
+```
+`pip install .` refuses to continue if this was forgotten. Tools that build in a separate environment, such as uv, do not get that check.
+
+On a computer that only runs the dashboard the old files are not needed: use `PYSTXM_DISCARD_CONFIG=1 pip install .` there.
+
+To go back to 1.1, install it, then copy the files from `/etc/stxm` to `[path_to_conda_env]/pystxmcontrol_cfg`.
 
 # Which version is running
 ```

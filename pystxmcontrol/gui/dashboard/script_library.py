@@ -209,23 +209,6 @@ def folder_signature(directory):
 
 
 # ── launching ───────────────────────────────────────────────────────────────
-def server_endpoint(cfg):
-    """``(host, port)`` of the command server from main.json's ``server`` section.
-
-    Wildcard bind addresses map to loopback, as in the dashboard's own connection.
-    Falls back to the scripter's defaults when unset.
-    """
-    srv = (cfg or {}).get("server") or {}
-    host = srv.get("stxm_address") or scripter_module.DEFAULT_HOST
-    if host in ("*", "0.0.0.0", "::"):
-        host = "127.0.0.1"
-    try:
-        port = int(srv.get("command_port"))
-    except (TypeError, ValueError):
-        port = scripter_module.DEFAULT_PORT
-    return host, port
-
-
 def runner_command(script_path, python=None):
     """``(program, args)`` that run *script_path* under ``script_runner``, unbuffered."""
     return (python or sys.executable,

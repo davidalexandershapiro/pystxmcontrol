@@ -12,7 +12,6 @@ import qdarktheme
 import warnings
 warnings.filterwarnings("ignore", message="Failed to disconnect")
 warnings.filterwarnings("ignore", message="is different from this scene")
-BASEPATH = sys.prefix
 
 class controlThread(QtCore.QThread):
     '''

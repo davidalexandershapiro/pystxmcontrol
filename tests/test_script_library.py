@@ -62,17 +62,6 @@ class TestSubfolders:
 
 class TestLaunching:
 
-    def test_endpoint_from_config(self):
-        cfg = {"server": {"stxm_address": "10.1.2.3", "command_port": 5555}}
-        assert lib.server_endpoint(cfg) == ("10.1.2.3", 5555)
-
-    def test_wildcard_bind_maps_to_loopback(self):
-        assert lib.server_endpoint({"server": {"stxm_address": "*",
-                                               "command_port": 9999}}) == ("127.0.0.1", 9999)
-
-    def test_endpoint_defaults(self):
-        assert lib.server_endpoint({}) == ("127.0.0.1", 9999)
-
     def test_runner_command(self, tmp_path):
         script = tmp_path / "s.py"
         program, args = lib.runner_command(str(script), python="/py")

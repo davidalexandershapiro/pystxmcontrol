@@ -43,6 +43,7 @@ fi
 
 # Find the main.json config file (same locations as plot_motor_positions.sh)
 CONFIG_PATHS=(
+    "${PYSTXM_CFG_DIR:-/etc/stxm}/main.json"
     "/opt/miniconda3/envs/stxm/pystxmcontrol_cfg/main.json"
     "$HOME/.config/pystxmcontrol/main.json"
     "/etc/pystxmcontrol/main.json"

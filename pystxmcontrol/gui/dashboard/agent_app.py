@@ -246,8 +246,13 @@ class DashboardLogbookPanel(QWidget):
         self.setAcceptDrops(True)
         self._browser.viewport().installEventFilter(self)
 
-        if self._model is not None:
-            self._model.changed.connect(self._render)
+        self.set_model(model)
+
+    def set_model(self, model):
+        """Show *model*, and follow its changes."""
+        self._model = model
+        if model is not None:
+            model.changed.connect(self._render)
         self._render()
 
     # ── rendering ───────────────────────────────────────────────────────────
@@ -661,6 +666,15 @@ class AgentApp(QWidget):
         return wrap
 
     # ── controller wiring ─────────────────────────────────────────────────────
+    def set_controller(self, controller, logbook_model=None):
+        """Go live: the server appeared after this view was built without one."""
+        if self.controller is not None:
+            return
+        self.controller = controller
+        self._connect_controller()
+        self.logbook.set_model(logbook_model)
+        self._refresh_composer()
+
     def _connect_controller(self):
         c = self.controller
         if c is None:

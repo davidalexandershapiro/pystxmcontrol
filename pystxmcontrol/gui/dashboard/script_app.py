@@ -48,7 +48,8 @@ from PySide6.QtWidgets import (
 
 from pystxmcontrol.gui.dashboard import script_library as lib
 from pystxmcontrol.gui.dashboard import widgets as dw
-from pystxmcontrol.gui.dashboard import staff_auth as auth
+from pystxmcontrol.controller import staff_auth as auth
+from pystxmcontrol import connection
 from pystxmcontrol.gui.dashboard.scan_files import runtime_main_config
 from pystxmcontrol.gui.dashboard.theme import C, build_stylesheet, mono_font
 
@@ -674,17 +675,22 @@ class ScriptApp(QWidget):
         if self._staff:
             self.set_staff(False)
             return
-        cfg = auth.read_config()
-        if not auth.has_password(cfg):
-            QMessageBox.information(self, "Staff mode",
-                                    "No staff password is set. Set one from the "
-                                    "dashboard's mode button first.")
+        server = connection.server_address()
+        try:
+            if not auth.password_is_set(server):
+                QMessageBox.information(self, "Staff mode",
+                                        "No staff password is set. Set one from the "
+                                        "dashboard's mode button first.")
+                return
+            password, ok = QInputDialog.getText(self, "Staff Access", "Enter staff password:",
+                                                QLineEdit.Password)
+            if not ok:
+                return
+            accepted = auth.verify(server, password)
+        except auth.AuthError as e:
+            QMessageBox.warning(self, "Staff mode", str(e))
             return
-        password, ok = QInputDialog.getText(self, "Staff Access", "Enter staff password:",
-                                            QLineEdit.Password)
-        if not ok:
-            return
-        if auth.verify_password(password, cfg):
+        if accepted:
             self.set_staff(True)
         else:
             QMessageBox.warning(self, "Staff mode", "Incorrect password.")
@@ -1345,7 +1351,8 @@ class ScriptApp(QWidget):
             if host in ("*", "0.0.0.0", "::"):
                 host = "127.0.0.1"
             return host, int(port)
-        return lib.server_endpoint(runtime_main_config())
+        address = connection.server_address()
+        return address.host, address.port
 
     def run_script(self):
         """Save the script, check its syntax and run it.  True if it started."""
@@ -1586,18 +1593,22 @@ class ScriptApp(QWidget):
 # ════════════════════════════════════════════════════════════════════════════
 def main():
     from PySide6.QtWidgets import QApplication
+    from pystxmcontrol.gui.dashboard.server_dialog import ensure_server_known
     from PySide6.QtGui import QIcon
-    app = QApplication(sys.argv)
+    args = connection.take_server_option()
+    app = QApplication(sys.argv[:1] + args)
     icon = os.path.join(_ICONS_DIR, "pystxmcontrol_icon.png")
     if os.path.isfile(icon):
         app.setWindowIcon(QIcon(icon))
     app.setApplicationName("STXM Control — Scripts")
+    ensure_server_known()
+    connection.fetch_config()       # the scripts folder is the server's setting
     w = ScriptApp()
     w.setWindowTitle("STXM Scripts")
     w.resize(1600, 1000)
     w.show()
-    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
-        w.open_script(sys.argv[1])
+    if args and os.path.isfile(args[0]):
+        w.open_script(args[0])
     sys.exit(app.exec())
 
 

@@ -11,7 +11,6 @@ Run standalone via ``main.py``.
 """
 
 import os
-import sys
 import json
 from collections import deque
 from datetime import datetime
@@ -24,7 +23,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QFileDialog, QInputDialog, QMenu, QApplication,
 )
 from PySide6.QtGui import QPixmap, QFont, QIntValidator, QCursor, QActionGroup
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, Signal, QTimer
 
 import pyqtgraph as pg
 
@@ -36,7 +35,8 @@ from pystxmcontrol.gui.dashboard.theme import (
 from pystxmcontrol.gui.dashboard import widgets as dw
 from pystxmcontrol.gui.dashboard import motor_info as mi
 from pystxmcontrol.gui.dashboard import scan_stats
-from pystxmcontrol.gui.dashboard import staff_auth as auth
+from pystxmcontrol import connection
+from pystxmcontrol.controller import staff_auth as auth
 from pystxmcontrol.gui.dashboard.scan_definition import (
     ScanDefinition, dwells_from_last_scan, energy_n, flat_scan, motor_scan_region,
     osa_focus_scan_region, region_scan_dict,
@@ -44,6 +44,7 @@ from pystxmcontrol.gui.dashboard.scan_definition import (
 )
 from pystxmcontrol.gui.dashboard.detector_panel import DetectorPanel
 from pystxmcontrol.gui.dashboard.heartbeat import ServerHeartbeat
+from pystxmcontrol.gui.dashboard.server_dialog import ask_for_server
 from pystxmcontrol.version import same_version, version_info
 from pystxmcontrol.gui.dashboard.image_area import ImageArea
 from pystxmcontrol.gui.dashboard.favorites_bar import EnergyFavoritesBar
@@ -61,9 +62,18 @@ _ICONS_DIR = os.path.join(os.path.dirname(__file__), "..", "icons")
 pg.setConfigOptions(antialias=True, imageAxisOrder="row-major", background=C["plot_ground"])
 
 
+class _ClickableBox(QWidget):
+    clicked = Signal()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+
 class MainWindowDashboard(QMainWindow):
     def __init__(self, parent=None, live=True, tabs=None):
-        """``tabs`` overrides main.json's ``gui.tabs`` list (see ``tabs``)."""
+        """``tabs`` overrides the server's ``gui.tabs`` list (see ``tabs``)."""
         super().__init__(parent)
         self.setWindowTitle(window_title())
         self.setStyleSheet(build_stylesheet())
@@ -110,6 +120,7 @@ class MainWindowDashboard(QMainWindow):
         # probe the command port first and only build the controller if a server
         # actually answers — otherwise we run in placeholder mode (dev / no server).
         self.controller = self._maybe_connect_controller(live)
+        self.setWindowTitle(window_title())     # now that the server has named itself
         # Seed the activity log with something true rather than leaving the
         # footer blank: whether we actually reached a server.
         self._log_activity(
@@ -150,8 +161,9 @@ class MainWindowDashboard(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # The top-level tabs, from main.json's gui.tabs (or the ``tabs``
+        # The top-level tabs, from the server's gui.tabs (or the ``tabs``
         # argument).  Acquisition is always first, at stack index 0.
+        self._tabs_from_config = tabs is None
         if tabs is None:
             tabs = (runtime_main_config().get("gui") or {}).get("tabs")
         self._tab_specs = dash_tabs.resolve_tabs(tabs)
@@ -202,12 +214,7 @@ class MainWindowDashboard(QMainWindow):
         # the header LED green/red as the server becomes reachable/unreachable.
         # Runs even in placeholder mode so the LED honestly reflects reachability.
         self.server_heartbeat = None
-        addr, port = self._server_endpoint()
-        if addr and port:
-            self.server_heartbeat = ServerHeartbeat(addr, port, self)
-            self.server_heartbeat.status_changed.connect(self._on_server_status)
-            self.server_heartbeat.version_changed.connect(self._on_server_version)
-            self.server_heartbeat.start()
+        self._start_heartbeat()
 
         # Apply the initial (User) mode: hide staff-only widgets, filter the motor
         # list, gate the Begin button on proposal selection.
@@ -230,9 +237,7 @@ class MainWindowDashboard(QMainWindow):
         if script_app is not None and not script_app.can_close():
             event.ignore()
             return
-        if self.server_heartbeat is not None:
-            self.server_heartbeat.stop()
-            self.server_heartbeat.wait(2000)
+        self._stop_heartbeat()
         if self.controller is not None:
             try:
                 self.controller.quit_application()
@@ -329,34 +334,50 @@ class MainWindowDashboard(QMainWindow):
                                "XRF_double_motor_scan", "osa_focus_scan"}
 
     def _load_daq_info(self):
-        """Load DAQ (detector) config from the runtime file the server also reads
-        (sys.prefix/pystxmcontrol_cfg/daq.json), falling back to the repo copy.
-        When connected the live client.daqConfig is preferred instead."""
-        candidates = [
-            os.path.join(sys.prefix, "pystxmcontrol_cfg", "daq.json"),
-            os.path.join(os.path.dirname(__file__), "..", "..", "..", "config", "daq.json"),
-        ]
-        for path in candidates:
-            try:
-                with open(path, encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                continue
-        return {}
+        """Detectors to show when no server is connected."""
+        return mi.placeholder_config("daq.json")
 
     def _server_endpoint(self):
-        """``(address, port)`` of the STXM command server from main.json, or
-        ``(None, None)`` if it can't be read.  Wildcard bind addresses are mapped
-        to loopback so a client can actually connect."""
-        try:
-            with open(os.path.join(sys.prefix, "pystxmcontrol_cfg", "main.json")) as f:
-                srv = json.load(f).get("server", {})
-            addr = srv.get("stxm_address", "127.0.0.1")
-            if addr in ("*", "0.0.0.0", "::"):
-                addr = "127.0.0.1"
-            return addr, int(srv.get("command_port"))
-        except Exception:
-            return None, None
+        """``(address, port)`` of the STXM command server."""
+        address = connection.server_address()
+        return address.host, address.port
+
+    def _start_heartbeat(self):
+        addr, port = self._server_endpoint()
+        if addr and port:
+            self.server_heartbeat = ServerHeartbeat(addr, port, self)
+            self.server_heartbeat.status_changed.connect(self._on_server_status)
+            self.server_heartbeat.version_changed.connect(self._on_server_version)
+            self.server_heartbeat.start()
+
+    def _stop_heartbeat(self):
+        if self.server_heartbeat is not None:
+            self.server_heartbeat.stop()
+            self.server_heartbeat.wait(2000)
+            self.server_heartbeat = None
+
+    # ── choosing the server ─────────────────────────────────────────────
+    def choose_server(self):
+        """Ask for the server's address, remember it for this user, and connect.
+
+        Going live from placeholder mode happens at once.  A window already connected
+        keeps its server until the dashboard is restarted."""
+        chosen = ask_for_server(self)
+        if chosen is None:
+            return
+        address, answered = chosen
+        if self.controller is not None:
+            QMessageBox.information(
+                self, "Connect to server",
+                f"The dashboard will use {address} the next time it starts.")
+            return
+        connection.use_server(address)
+        self._stop_heartbeat()
+        self._set_server_led(None)
+        self.endpoint_label.setText(str(address))
+        if answered:
+            self._go_live()
+        self._start_heartbeat()
 
     def _maybe_connect_controller(self, live):
         """Return a connected MainController, or None (placeholder mode).
@@ -389,6 +410,13 @@ class MainWindowDashboard(QMainWindow):
         except Exception as e:
             print(f"[dashboard] controller connection failed ({e}) — placeholder mode")
         return None
+
+    def _show_identity(self):
+        """Write the instrument's name and beamline, as the server gives them."""
+        self.setWindowTitle(window_title())
+        _, beamline = instrument_identity()
+        self.beamline_label.setText(beamline)
+        self.beamline_label.setVisible(bool(beamline))
 
     def _on_server_status(self, alive):
         """Heartbeat slot (runs on the GUI thread via a queued connection):
@@ -433,8 +461,7 @@ class MainWindowDashboard(QMainWindow):
         may connect to any of several servers, each with its own hardware) and
         rebuilds the config-driven acquisition view from it, rather than assuming
         the on-disk config the placeholder view was built from still matches.
-        The header (server/shutter/energy) and the Browser/Analysis/Agent views
-        don't depend on this config, so they're left in place.
+        The other views stay in place and are handed the controller.
 
         Safe to call repeatedly: it no-ops once a controller exists.  The
         heartbeat only reaches here when getStatus just succeeded, so the
@@ -447,6 +474,7 @@ class MainWindowDashboard(QMainWindow):
             return
         self.controller = controller
         self._adopt_server_config(controller)
+        self._show_identity()
         self._rebuild_acquisition_view()
         self._connect_controller_signals()
         self._seed_from_controller()
@@ -459,6 +487,12 @@ class MainWindowDashboard(QMainWindow):
         # last recorded scan and its metadata overlay.
         QTimer.singleShot(0, self._paint_startup_image)
 
+        logbook_model = getattr(controller, "logbook_model", None)
+        if getattr(self, "_agent_app", None) is not None:
+            self._agent_app.set_controller(controller, logbook_model)
+        for app in (getattr(self, "browser_app", None), getattr(self, "analysis_app", None)):
+            if app is not None:
+                app.set_controller(controller, logbook_model)
         if getattr(self, "script_app", None) is not None:
             self.script_app.controller = controller
             if self.script_app.logbook_model is None:
@@ -474,6 +508,11 @@ class MainWindowDashboard(QMainWindow):
                 self._log_activity(f"{key} tab: going live failed — {e}", level="error")
 
         self._log_activity("server appeared — live mode", level="ok")
+        # The tabs were built before the server could say which ones it wants.
+        wanted = dash_tabs.resolve_tabs((runtime_main_config().get("gui") or {}).get("tabs"))
+        if self._tabs_from_config and wanted != self._tab_specs:
+            self._log_activity("restart the dashboard to show this instrument's tabs",
+                               level="info")
         print("[dashboard] server appeared — switched to live mode")
         self.statusBar().showMessage("Connected to server — live mode", 5000)
 
@@ -592,12 +631,12 @@ class MainWindowDashboard(QMainWindow):
         t = dw.label("STXM Control")
         t.setFont(sans_font(11, QFont.DemiBold))
         title_box.addWidget(t)
-        # The beamline, from main.json. Only added when configured: an empty line here
+        # The beamline, from the server. Only shown when configured: an empty line here
         # leaves a gap, and the placeholder this replaces named a specific beamline
         # that any other instrument running this GUI is not on.
-        _, beamline = instrument_identity()
-        if beamline:
-            title_box.addWidget(dw.label(beamline, role="monoFaint"))
+        self.beamline_label = dw.label("", role="monoFaint")
+        title_box.addWidget(self.beamline_label)
+        self._show_identity()
         bl.addLayout(title_box)
         hl.addWidget(brand)
         hl.addWidget(dw.vline())
@@ -645,7 +684,10 @@ class MainWindowDashboard(QMainWindow):
 
         # server status
         hl.addWidget(dw.vline())
-        srv = QWidget()
+        srv = _ClickableBox()
+        srv.setCursor(Qt.PointingHandCursor)
+        srv.setToolTip("Connect to a different server…")
+        srv.clicked.connect(self.choose_server)
         sv = QHBoxLayout(srv)
         sv.setContentsMargins(20, 0, 20, 0)
         sv.setSpacing(9)
@@ -659,7 +701,8 @@ class MainWindowDashboard(QMainWindow):
         addr, port = self._server_endpoint()
         endpoint = f"{addr}:{port}" if addr and port else "not configured"
         sbox.addWidget(dw.label("stxmserver", font=sans_font(10, QFont.Medium)))
-        sbox.addWidget(dw.label(endpoint, role="monoFaint"))
+        self.endpoint_label = dw.label(endpoint, role="monoFaint")
+        sbox.addWidget(self.endpoint_label)
         sv.addLayout(sbox)
         hl.addWidget(srv)
 
@@ -4314,7 +4357,7 @@ class MainWindowDashboard(QMainWindow):
     @staticmethod
     def _favorites_file_path():
         """Where energy favorites are persisted: alongside the runtime config
-        (pystxmcontrol_cfg), falling back to the repo config dir, then home.
+        on the server machine, in the home folder on any other.
 
         Resolved by the shared module, which is also where the agents look for presets by
         name — so a pinned favorite is agent-visible without any export step."""
@@ -4625,47 +4668,69 @@ class MainWindowDashboard(QMainWindow):
         menu.addAction("Set staff password…", self.set_staff_password)
         menu.exec(self.mode_btn.mapToGlobal(pos))
 
-    # ── staff password (mirrors mainwindow_mvc: PBKDF2 hash in main.json) ──────
+    # ── staff password (held and checked by the server; see staff_auth) ────────
+    def _staff_server(self):
+        """Address of the connected server, or None (after saying so) without one."""
+        if self.controller is None:
+            QMessageBox.information(
+                self, "Staff Access",
+                "Staff mode needs a connection to the server, which holds the password.")
+            return None
+        client = getattr(self.controller, "client", None)
+        host, port = getattr(client, "server_address", None), getattr(client, "command_port", None)
+        return connection.ServerAddress(host, port) if host and port else connection.server_address()
+
     def _check_staff_password(self):
         """Prompt for the staff password.  Returns True if authenticated.  When
-        no password has been set yet, offer to create one (matching the classic
-        window)."""
-        cfg = auth.read_config()
-        if not auth.has_password(cfg):
-            reply = QMessageBox.question(
-                self, "Staff Password",
-                "No staff password is set. Set one now?",
-                QMessageBox.Yes | QMessageBox.No)
-            if reply != QMessageBox.Yes:
-                return False
-            self.set_staff_password()
-            cfg = auth.read_config()
-            if not auth.has_password(cfg):
-                return False
-        password, ok = QInputDialog.getText(
-            self, "Staff Access", "Enter staff password:", QLineEdit.Password)
-        if not ok:
+        no password has been set yet, offer to create one."""
+        server = self._staff_server()
+        if server is None:
             return False
-        return auth.verify_password(password, cfg)
+        try:
+            if not auth.password_is_set(server):
+                reply = QMessageBox.question(
+                    self, "Staff Password",
+                    "No staff password is set. Set one now?",
+                    QMessageBox.Yes | QMessageBox.No)
+                if reply != QMessageBox.Yes:
+                    return False
+                self.set_staff_password()
+                if not auth.password_is_set(server):
+                    return False
+            password, ok = QInputDialog.getText(
+                self, "Staff Access", "Enter staff password:", QLineEdit.Password)
+            return bool(ok) and auth.verify(server, password)
+        except auth.AuthError as e:
+            QMessageBox.warning(self, "Staff Access", str(e))
+            return False
 
     def set_staff_password(self):
-        """Prompt for and store a new staff password (PBKDF2 hash + salt) in
-        main.json."""
-        password, ok = QInputDialog.getText(
-            self, "Set Staff Password", "Enter new staff password:",
-            QLineEdit.Password)
-        if not ok or not password:
+        """Prompt for a new staff password and store it on the server.  Changing one
+        needs the current password."""
+        server = self._staff_server()
+        if server is None:
             return
-        confirm, ok = QInputDialog.getText(
-            self, "Set Staff Password", "Confirm new staff password:",
-            QLineEdit.Password)
-        if not ok or confirm != password:
-            QMessageBox.warning(self, "Staff Password", "Passwords do not match.")
-            return
+
+        def prompt(text):
+            value, ok = QInputDialog.getText(
+                self, "Set Staff Password", text, QLineEdit.Password)
+            return value if ok else None
+
         try:
-            auth.write_config(auth.set_password(auth.read_config(), password))
-        except Exception as e:
-            self._on_error(f"Could not save config: {e}")
+            current = None
+            if auth.password_is_set(server):
+                current = prompt("Enter the current staff password:")
+                if not current:
+                    return
+            password = prompt("Enter new staff password:")
+            if not password:
+                return
+            if prompt("Confirm new staff password:") != password:
+                QMessageBox.warning(self, "Staff Password", "Passwords do not match.")
+                return
+            auth.change(server, password, current)
+        except auth.AuthError as e:
+            QMessageBox.warning(self, "Staff Password", str(e))
             return
         QMessageBox.information(self, "Staff Password", "Staff password updated.")
 

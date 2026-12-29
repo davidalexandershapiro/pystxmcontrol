@@ -826,17 +826,13 @@ class TestOneClientPort:
         assert ic.missing_members(stxm_client) == []        # class: methods only
 
     @needs_gui
-    def test_stxm_client_get_config_populates_the_attributes(self, tmp_path, monkeypatch):
+    def test_stxm_client_get_config_populates_the_attributes(self):
         """The four data attributes are set by get_config(), not __init__, so check the
         method actually assigns all of them."""
         from pystxmcontrol.controller import client as client_mod
 
-        cfg = tmp_path / "main.json"
-        cfg.write_text('{"server": {}}')
-        monkeypatch.setattr(client_mod, "MAINCONFIGFILE", str(cfg))
-
         c = client_mod.stxm_client.__new__(client_mod.stxm_client)   # no server needed
-        c.send_message = lambda msg: {"data": ({"SampleX": {}}, {"Image": {}},
+        c.send_message = lambda msg, timeout_ms=None: {"data": ({"SampleX": {}}, {"Image": {}},
                                                {"SampleX": 1.0}, {"default": {}},
                                                {"lastScan": {}})}
         c.get_config()

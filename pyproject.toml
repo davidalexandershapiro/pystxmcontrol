@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pystxmcontrol"
-version = "1.1.1"
+version = "1.2.0.dev0"
 description = "Control system for scanning transmission X-ray microscopy (STXM)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -94,20 +94,13 @@ where = ["."]
 include = ["pystxmcontrol*"]
 
 [tool.setuptools.package-data]
+# Templates only. The live configuration is never installed or replaced by pip: see
+# pystxmcontrol/config_paths.py.
+"pystxmcontrol" = ["config_templates/*"]
 "pystxmcontrol.utils" = ["data/*.csv"]
 "pystxmcontrol.gui" = ["icons/*"]
 "pystxmcontrol.gui.dashboard" = ["script_templates/*.py"]
 "pystxmcontrol.mcp" = ["skills/*.md"]
-
-[tool.setuptools.data-files]
-"pystxmcontrol_cfg" = [
-    "config/daq.json",
-    "config/main.json",
-    "config/motor.json",
-    "config/scan.json",
-    "config/log.txt",
-    "config/xeryon_default.txt",
-]
 
 [tool.black]
 line-length = 100

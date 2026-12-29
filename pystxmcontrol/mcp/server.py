@@ -18,13 +18,12 @@ drops every tool declared ``mutates_hardware``, so general users can read state 
 build scan configurations but cannot move motors or start acquisitions.
 """
 
-import json
 import logging
 import os
-import sys
 
 from mcp.server.mcpserver import MCPServer
 
+from pystxmcontrol.connection import server_address
 from pystxmcontrol.controller.instrument_client import ScripterClient
 from pystxmcontrol.controller.remote_frames import RemoteFrameSource
 from pystxmcontrol.controller.scripter import scripter
@@ -71,25 +70,12 @@ _TOOLSET: ToolSet | None = None
 def _default_server() -> tuple[str, int]:
     """The control server (host, port) to use when none is given explicitly.
 
-    Priority: PYSTXM_SERVER_HOST/PORT, then the ``server`` block of the installed
-    main.json (via PYSTXM_MAIN_JSON, else this environment's prefix), then localhost.
-    Reading main.json is what lets an agent just say "connect" and reach the real
-    instrument instead of hanging on a localhost default.
+    See ``pystxmcontrol.connection``: the environment, else the address the dashboard was
+    last pointed at, else this machine's own server, else localhost.  This is what lets an
+    agent just say "connect" and reach the real instrument.
     """
-    host = os.environ.get("PYSTXM_SERVER_HOST")
-    if host:
-        return host, int(os.environ.get("PYSTXM_SERVER_PORT") or 9999)
-
-    for path in (os.environ.get("PYSTXM_MAIN_JSON"),
-                 os.path.join(sys.prefix, "pystxmcontrol_cfg", "main.json")):
-        if path and os.path.isfile(path):
-            try:
-                with open(path) as f:
-                    srv = json.load(f).get("server", {})
-                return srv.get("stxm_address", "127.0.0.1"), int(srv.get("command_port", 9999))
-            except Exception:
-                pass
-    return "127.0.0.1", 9999
+    address = server_address()
+    return address.host, address.port
 
 
 def _build_toolset(host: str, port: int) -> ToolSet:
@@ -140,14 +126,14 @@ def _toolset() -> ToolSet:
 def connect_to_server(host: str = None, port: int = None) -> str:
     """Connect to a pystxmcontrol control server and read its configuration.
 
-    Call with NO arguments to use the configured instrument — the address comes from
-    the installed main.json. Do not pass 127.0.0.1 unless the user explicitly asks for
+    Call with NO arguments to use the configured instrument — the address is the
+    one this machine is set up to use. Do not pass 127.0.0.1 unless the user explicitly asks for
     a local server. Every other tool connects on demand, so this is only needed to
     point at a different server or to check that the instrument is reachable.
 
     Args:
-        host: server address (default: from main.json).
-        port: command port (default: from main.json).
+        host: server address (default: the configured server).
+        port: command port (default: the configured server).
     """
     global _TOOLSET
     d_host, d_port = _default_server()

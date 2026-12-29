@@ -3,6 +3,8 @@ from pystxmcontrol.controller.controller import controller
 from pystxmcontrol.utils.logger import logger
 from pystxmcontrol.controller import scan_files
 from pystxmcontrol.controller import orbit_database
+from pystxmcontrol.controller import staff_auth
+from pystxmcontrol.config_paths import ConfigError, check_server_config, init_config
 from pystxmcontrol.version import version_info
 import time, os, datetime, sys
 import asyncio
@@ -13,6 +15,8 @@ import zmq.asyncio
 parser = OptionParser()
 parser.add_option('--simulation', dest = 'simulation', default = '0', help = 'use simulation motor moves and data. OFF by default.')
 parser.add_option('--tty', dest = 'TTYNAME', default = '/dev/pts/0')
+parser.add_option('--init-config', dest = 'init_config', action = 'store_true', default = False,
+                  help = 'create any missing configuration files, then exit. Never overwrites.')
 (options, args) = parser.parse_args()
 options = vars(options)
 TTYNAME = options['TTYNAME']
@@ -24,16 +28,20 @@ class stxmServer:
         # Asked once, before anything else: this is the code being loaded now, whatever
         # happens to the files on disk while the server runs.
         self.version = version_info()
+        # Before the sockets and the hardware, so a bad configuration touches neither.
+        self.config_dir = check_server_config()
         self.context = zmq.asyncio.Context()
         self.command_sock = self.context.socket(zmq.REP)
         self.controller = None
         self.listening = True
         self.running = True
-        self._logger = logger(name = self.__class__.__name__, outfile = os.path.join(sys.prefix,'pystxmcontrol_cfg/log.txt'))
+        self._logger = logger(name = self.__class__.__name__, outfile = os.path.join(self.config_dir, "log.txt"))
         startup = "pystxmcontrol %s (commit %s) starting, Python %s" % (
             self.version["version"], self.version["commit"] or "unknown", sys.version.split()[0])
         print(startup)
         self._logger.log(startup, level="info")
+        print(f"configuration: {self.config_dir}")
+        self._logger.log(f"configuration: {self.config_dir}", level="info")
         self.controller = controller(self.simulation, self._logger)
         self.allowedSubnets = self.controller.main_config["server"].get("allowedSubnets", ["127.0.0"])
         self.command_sock.bind("tcp://%s:%s" %(self.controller.main_config["server"].get("stxm_address","127.0.0.1"),\
@@ -115,12 +123,10 @@ class stxmServer:
                 self.controller.readConfig()
                 self.controller.updateMotorConfig()
                 message["status"] = True
-                # Strip staff-password secrets from the outgoing config: no client
-                # reads them from here (both GUIs authenticate against their local
-                # main.json), so the hash/salt must never leave the server.  Shallow
+                # Strip staff-password secrets from the outgoing config: clients check
+                # a password with the "staff_auth" command instead.  Shallow
                 # copy of the top level only — do not mutate the in-memory config.
-                safe_main_config = {k: v for k, v in self.controller.main_config.items()
-                                    if k not in ("staff_password_hash", "staff_password_salt")}
+                safe_main_config = staff_auth.without_credential(self.controller.main_config)
                 message["data"] = self.controller.motorConfig, self.controller.scanConfig, \
                     self.controller.allMotorPositions,self.controller.daqConfig, safe_main_config
                 message["mode"] = "idle"
@@ -128,6 +134,22 @@ class stxmServer:
                 self.command_sock.send_pyobj(message)
 
                 # Log command
+                self.controller.operation_logger.log_command(
+                    command=command_name,
+                    parameters={},
+                    status=message["status"],
+                    mode=message["mode"],
+                    duration=time.time() - cmd_start_time
+                )
+            elif message["command"] == "get_main_config":
+                # The settings alone, as already loaded.  Unlike get_config this touches
+                # neither the files nor the motors, so any app may ask at any time.
+                message["status"] = True
+                message["data"] = staff_auth.without_credential(self.controller.main_config)
+                message["mode"] = "scanning" if scanning else "idle"
+                message["time"] = str(datetime.datetime.now())
+                self.command_sock.send_pyobj(message)
+
                 self.controller.operation_logger.log_command(
                     command=command_name,
                     parameters={},
@@ -630,6 +652,26 @@ class stxmServer:
                     mode="idle",
                     duration=time.time() - cmd_start_time,
                 )
+            elif message["command"] == staff_auth.COMMAND:
+                # A new dict: the request holds password hashes, which are not echoed.
+                reply = {"command": command_name, "status": True, "data": None}
+                try:
+                    reply["data"] = staff_auth.handle(self.controller, message)
+                except Exception as e:
+                    reply["status"] = False
+                    reply["error"] = str(e)
+                reply["mode"] = "scanning" if scanning else "idle"
+                reply["time"] = str(datetime.datetime.now())
+                self.command_sock.send_pyobj(reply)
+
+                self.controller.operation_logger.log_command(
+                    command=command_name,
+                    parameters={"action": message.get("action")},
+                    status=reply["status"],
+                    mode=reply["mode"],
+                    error_message=reply.get("error"),
+                    duration=time.time() - cmd_start_time,
+                )
             elif message["command"] == "agent_query":
                 message["status"] = True
                 message["mode"] = "idle"
@@ -667,7 +709,13 @@ class stxmServer:
             self.command_sock.send_pyobj(message)
 
 def main():
-    a = stxmServer(simulation = options['simulation'])
+    try:
+        if options['init_config']:
+            init_config()
+            return
+        a = stxmServer(simulation = options['simulation'])
+    except ConfigError as e:
+        sys.exit(str(e))
     try:
         asyncio.run(a.command_handler())
     except KeyboardInterrupt:

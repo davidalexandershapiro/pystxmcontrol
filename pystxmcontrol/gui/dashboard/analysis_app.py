@@ -705,6 +705,15 @@ class AnalysisApp(Analysis2Widget):
         # Recolour the spectrum plot for the dark dashboard palette.
         self._apply_a2_spectrum_theme(light=False)
 
+    def set_controller(self, controller, logbook_model=None):
+        """Go live: the server appeared after this view was built without one."""
+        if self.controller is not None:
+            return
+        self.controller = controller
+        self.logbook_model = self.logbook_model or logbook_model
+        if hasattr(controller, "live_data_ready"):
+            self.connect_controller(controller)
+
     # ── theme overrides (dashboard palette, not qdarktheme) ──────────────────
     def set_light_theme(self):
         self._apply_a2_spectrum_theme(light=False)
