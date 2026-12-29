@@ -2251,6 +2251,7 @@ wheels = [
 name = "pystxmcontrol"
 version = "1.2.0.dev0"
 source = { editable = "." }
+default-groups = ["hardware"]
 dependencies = [
     { name = "anthropic" },
     { name = "h5py" },
@@ -2261,18 +2262,11 @@ dependencies = [
     { name = "numpy" },
     { name = "openai" },
     { name = "opencv-python-headless" },
-    { name = "pipython" },
     { name = "pydantic" },
-    { name = "pyepics" },
-    { name = "pylibftdi" },
     { name = "pyqtdarktheme" },
     { name = "pyqtgraph" },
-    { name = "pyserial" },
     { name = "pyside6" },
     { name = "python-dotenv" },
-    { name = "python-usbtmc" },
-    { name = "pyusb" },
-    { name = "pyvisa-py" },
     { name = "pyzmq" },
     { name = "reportlab" },
     { name = "scikit-image" },
@@ -2295,6 +2289,20 @@ docs = [
     { name = "sphinx", version = "9.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' and python_full_version < '3.15'" },
     { name = "sphinx-rtd-theme" },
 ]
+hardware = [
+    { name = "pipython" },
+    { name = "pyepics" },
+    { name = "pylibftdi" },
+    { name = "pyserial" },
+    { name = "python-usbtmc" },
+    { name = "pyusb" },
+    { name = "pyvisa-py" },
+]
+
+[package.dev-dependencies]
+hardware = [
+    { name = "pystxmcontrol", extra = ["hardware"] },
+]
 
 [package.metadata]
 requires-dist = [
@@ -2311,20 +2319,20 @@ requires-dist = [
     { name = "numpy" },
     { name = "openai" },
     { name = "opencv-python-headless" },
-    { name = "pipython" },
+    { name = "pipython", marker = "extra == 'hardware'" },
     { name = "pydantic", specifier = ">=2.0" },
-    { name = "pyepics" },
-    { name = "pylibftdi" },
+    { name = "pyepics", marker = "extra == 'hardware'" },
+    { name = "pylibftdi", marker = "extra == 'hardware'" },
     { name = "pyqtdarktheme" },
     { name = "pyqtgraph" },
-    { name = "pyserial" },
+    { name = "pyserial", marker = "extra == 'hardware'" },
     { name = "pyside6" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "pytest-cov", marker = "extra == 'dev'" },
     { name = "python-dotenv" },
-    { name = "python-usbtmc" },
-    { name = "pyusb" },
-    { name = "pyvisa-py" },
+    { name = "python-usbtmc", marker = "extra == 'hardware'" },
+    { name = "pyusb", marker = "extra == 'hardware'" },
+    { name = "pyvisa-py", marker = "extra == 'hardware'" },
     { name = "pyzmq" },
     { name = "reportlab" },
     { name = "scikit-image" },
@@ -2334,7 +2342,10 @@ requires-dist = [
     { name = "sphinx-rtd-theme", marker = "extra == 'docs'", specifier = ">=1.2" },
     { name = "tifffile" },
 ]
-provides-extras = ["dev", "docs", "mcp"]
+provides-extras = ["hardware", "dev", "docs", "mcp"]
+
+[package.metadata.requires-dev]
+hardware = [{ name = "pystxmcontrol", extras = ["hardware"] }]
 
 [[package]]
 name = "pytest"

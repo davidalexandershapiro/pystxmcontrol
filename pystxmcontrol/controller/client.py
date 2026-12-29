@@ -1,7 +1,6 @@
 from PySide6 import QtCore
 import numpy as np
 import threading
-from pystxmcontrol.drivers.fccd import FCCD
 import time, zmq
 import zmq.asyncio
 from pystxmcontrol import connection

@@ -1,5 +1,14 @@
+import sys
 import zmq
-from pystxmcontrol.controller.controller import controller
+try:
+    from pystxmcontrol.controller.controller import controller
+except ModuleNotFoundError as e:
+    if (e.name or "").split(".")[0] not in ("usb", "usbtmc", "pylibftdi", "pyvisa", "epics",
+                                            "serial", "pipython"):
+        raise
+    sys.exit(f"The hardware packages are not installed ({e.name} is missing), so this computer "
+             "can run the dashboard but not the server.\nInstall them with "
+             "'uv sync --locked --inexact' or \"pip install '.[hardware]'\".")
 from pystxmcontrol.utils.logger import logger
 from pystxmcontrol.controller import scan_files
 from pystxmcontrol.controller import orbit_database
@@ -8,7 +17,7 @@ from pystxmcontrol.controller.wire import RefusedRequest, decode
 from pystxmcontrol.config_paths import ConfigError, check_server_config, init_config
 from pystxmcontrol import logs
 from pystxmcontrol.version import version_info
-import time, datetime, logging, sys
+import time, datetime, logging
 import asyncio
 import atexit
 from optparse import OptionParser

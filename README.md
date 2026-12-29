@@ -46,6 +46,13 @@ uv sync --locked --inexact --python 3.12
 ```
 This creates a Python environment in the folder `.venv`, with pystxmcontrol running from the clone. `--python 3.12` chooses its Python version: 3.12 to 3.14 work, and uv downloads it if needed.
 
+### Dashboard only
+A computer that only runs the dashboard (or `stxmbrowser`, `stxmanalysis`, `stxmscripts`) does not need the hardware packages or the vendor packages below. Leave them out with
+```
+uv sync --locked --inexact --python 3.12 --no-group hardware
+```
+and give `--no-group hardware` again when updating. With pip it is `pip install .`, see below. `stxmserver` will not start on such a computer; to add the hardware packages later, run the normal `uv sync` command above.
+
 ### Starting the programs from a new terminal
 The commands (`stxmserver`, `stxmcontrol`, ...) are in `.venv/bin`. Either activate the environment in each terminal, as with `conda activate` but by its path:
 ```
@@ -77,7 +84,12 @@ then restart the server. To go back, `git checkout` the earlier version and run 
 ### Changing the locked versions
 Installing never changes `uv.lock`. To do that deliberately, run `uv lock` after editing the dependencies in `pyproject.toml`, `uv lock --upgrade-package NAME` for one package, or `uv lock --upgrade` for all. Then run the tests and commit `uv.lock`.
 
-`pip install .` in a conda environment still works, but installs whatever versions are newest that day.
+### Installing with pip
+pip still works, for example in a conda environment, but installs whatever versions are newest that day:
+```
+pip install '.[hardware]'          # the server, with or without the dashboard
+pip install .                      # the dashboard only
+```
 
 # Running pystxmcontrol
 **On the server computer**, create its configuration once, using the account that runs the server:

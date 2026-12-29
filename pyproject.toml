@@ -27,16 +27,10 @@ classifiers = [
 
 dependencies = [
     "numpy",
-    "pyusb",
-    "python-usbtmc",
-    "pylibftdi",
-    "pyvisa-py",
     "scipy",
     "scikit-image",
     "tifffile",
     "pyqtdarktheme",
-    "pyepics",
-    "pyserial",
     "pyzmq",
     "PySide6",
     "matplotlib",
@@ -45,7 +39,6 @@ dependencies = [
     "python-dotenv",
     "opencv-python-headless",
     "scikit-learn",
-    "PIPython",
     "reportlab",
     "markdown",
     "anthropic",
@@ -56,6 +49,17 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# What the drivers need, so only the computer that runs the server. pip installs it when
+# asked (pip install .[hardware]); uv by default, through the group below.
+hardware = [
+    "pyusb",
+    "python-usbtmc",
+    "pylibftdi",
+    "pyvisa-py",
+    "pyepics",
+    "pyserial",
+    "PIPython",
+]
 dev = [
     "pytest>=7.0",
     "pytest-cov",
@@ -74,7 +78,13 @@ docs = [
 # the stxmkit-core install step in docker/Dockerfile), so it is not listed here.
 mcp = []
 
+[dependency-groups]
+# On by default, so that nobody sets up a server without it by forgetting an option.
+# A computer that only runs the dashboard leaves it out: uv sync --no-group hardware
+hardware = ["pystxmcontrol[hardware]"]
+
 [tool.uv]
+default-groups = ["hardware"]
 # The newest Python that uv.lock covers.
 environments = ["python_version < '3.15'"]
 # 0.1.7 is what pip installs on 3.12 and later. 2.x says it does not support them, which
