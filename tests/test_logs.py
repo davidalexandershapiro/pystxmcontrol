@@ -187,6 +187,6 @@ def test_a_scan_that_fails_early_is_cleaned_up(monkeypatch, earlier):
     monkeypatch.setattr(c, "stopMonitor", lambda: None)
     monkeypatch.setattr(c, "startMonitor", lambda: restarted.append(1))
     with pytest.raises(KeyError, match="loop_scan"):
-        asyncio.run(c.scan_helper({"scan_type": "Image"}))
+        asyncio.run(c.scan_helper({"scan_type": "Image", "driver": "linear_image"}))
     assert c.scanning is False and restarted == [1] and outcome == ["failed"]
     assert ended[0]["file_path"] is None and ended[0]["status"] == "failed"

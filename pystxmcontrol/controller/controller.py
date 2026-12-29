@@ -5,6 +5,7 @@ import os
 from pystxmcontrol.drivers.derivedEnergy import derivedEnergy
 from pystxmcontrol.controller.dataHandler import dataHandler
 from pystxmcontrol.controller.scans import *
+from pystxmcontrol.controller.scans import scan_driver
 from pystxmcontrol.controller.operation_logger import OperationLogger
 from pystxmcontrol.controller.intelligence import IntelligenceModule, EventRecorder
 from pystxmcontrol.controller.beamline_database import BeamlineDatabase
@@ -432,7 +433,8 @@ class controller:
         }
 
         try:
-            self.stopMonitor()
+            self.stopMonitor()              # first: the clean-up below starts it again
+            driver = scan_driver(scan.get("driver"))
             self._ensure_scan_queue()
             while not self.scanQueue.empty():
                 try:
@@ -475,7 +477,7 @@ class controller:
 
                 scan_tasks = []
                 scan_tasks.append(self.dataHandler.startScanProcess(scan))
-                scan_tasks.append(eval(scan["driver"]+"(scan, self.dataHandler, self, self.scanQueue)"))
+                scan_tasks.append(driver(scan, self.dataHandler, self, self.scanQueue))
                 await asyncio.gather(*scan_tasks)
 
                 #close the data file and send the zmq event to downstream processing

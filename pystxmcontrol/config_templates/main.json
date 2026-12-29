@@ -7,7 +7,6 @@
         "tabs": ["acquisition", "browser", "analysis", "agent", "scripts"]
     },
     "server": {
-        "allowedSubnets": ["127.0.0"],
         "stxm_address": "127.0.0.1",
         "name": "My STXM",
         "command_port": 9999,

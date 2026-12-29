@@ -4,6 +4,7 @@ from pystxmcontrol.utils.logger import logger
 from pystxmcontrol.controller import scan_files
 from pystxmcontrol.controller import orbit_database
 from pystxmcontrol.controller import staff_auth
+from pystxmcontrol.controller.wire import RefusedRequest, decode
 from pystxmcontrol.config_paths import ConfigError, check_server_config, init_config
 from pystxmcontrol import logs
 from pystxmcontrol.version import version_info
@@ -45,7 +46,6 @@ class stxmServer:
         log.info("%s%s", startup, " in SIMULATION" if simulation else "")
         log.info("configuration: %s", self.config_dir)
         self.controller = controller(self.simulation, self._logger)
-        self.allowedSubnets = self.controller.main_config["server"].get("allowedSubnets", ["127.0.0"])
         self.command_sock.bind("tcp://%s:%s" %(self.controller.main_config["server"].get("stxm_address","127.0.0.1"),\
                                                        self.controller.main_config["server"]["command_port"]))
         log.info("ready: %d motors, commands on port %s", len(self.controller.motors),
@@ -88,12 +88,27 @@ class stxmServer:
                 if self._logger:
                     self._logger.log(f"Error terminating ZMQ context: {e}", level="error")
 
+    async def run(self):
+        """Handle commands until told to stop.  One that fails must not take the server
+        down with it, along with whatever scan is running."""
+        while self.running:
+            try:
+                await self.command_handler()
+            except Exception as e:
+                log.exception("a command failed; carrying on with the next one")
+                try:
+                    self.command_sock.send_pyobj({"command": None, "status": False,
+                                                  "data": f"The command failed: {type(e).__name__}: {e}",
+                                                  "time": str(datetime.datetime.now())})
+                except zmq.ZMQError:
+                    pass                        # it had been answered before it failed
+
     async def command_handler(self):
         while self.running:
 
             message={"command":None}
             try:
-                message = await self.command_sock.recv_pyobj()
+                message = decode(await self.command_sock.recv())
             except zmq.Again:
                 # libzmq can flag POLLIN and then discard the frame (a malformed or
                 # half-sent message, e.g. a port scanner or a client dropping
@@ -101,21 +116,12 @@ class stxmServer:
                 # is still waiting for a request; just wait again.
                 self._logger.log("Spurious EAGAIN on command socket; ignoring", level="info")
                 continue
-            except Exception as e:
-                # A complete frame arrived but did not unpickle (garbage from a stray
-                # connection, or a client pickling a class the server can't import).
+            except RefusedRequest as e:
                 # The REP socket now owes a reply, so send an error before receiving
                 # again or every later recv would fail with EFSM.
-                self._logger.log(f"Undecodable message on command socket: {e!r}", level="error")
+                log.error("request refused: %s", e)
                 self.command_sock.send_pyobj({"command": None, "status": False,
-                                              "data": "Could not decode request.",
-                                              "time": str(datetime.datetime.now())})
-                continue
-            if not isinstance(message, dict):
-                # Unpickled fine but isn't a command dict; reply so REP stays in step.
-                self._logger.log(f"Non-dict message on command socket: {type(message).__name__}", level="error")
-                self.command_sock.send_pyobj({"command": None, "status": False,
-                                              "data": "Request must be a dict.",
+                                              "data": f"Request refused: {e}",
                                               "time": str(datetime.datetime.now())})
                 continue
 
@@ -739,7 +745,7 @@ def main():
         log.critical("not started: %s", e)
         sys.exit(1)
     try:
-        asyncio.run(a.command_handler())
+        asyncio.run(a.run())
     except KeyboardInterrupt:
         log.info("shutting down (Ctrl-C)")
         a.cleanup()
