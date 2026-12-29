@@ -1,16 +1,20 @@
-import threading, traceback, zmq
+import zmq
 from pystxmcontrol.controller.controller import controller
 from pystxmcontrol.utils.logger import logger
 from pystxmcontrol.controller import scan_files
 from pystxmcontrol.controller import orbit_database
 from pystxmcontrol.controller import staff_auth
 from pystxmcontrol.config_paths import ConfigError, check_server_config, init_config
+from pystxmcontrol import logs
 from pystxmcontrol.version import version_info
-import time, os, datetime, sys
+import time, datetime, logging, sys
 import asyncio
 import atexit
 from optparse import OptionParser
 import zmq.asyncio
+
+# Named, because this module is __main__ when run with python -m.
+log = logging.getLogger("pystxmcontrol.controller.server")
 
 parser = OptionParser()
 parser.add_option('--simulation', dest = 'simulation', default = '0', help = 'use simulation motor moves and data. OFF by default.')
@@ -35,21 +39,23 @@ class stxmServer:
         self.controller = None
         self.listening = True
         self.running = True
-        self._logger = logger(name = self.__class__.__name__, outfile = os.path.join(self.config_dir, "log.txt"))
+        self._logger = logger()
         startup = "pystxmcontrol %s (commit %s) starting, Python %s" % (
             self.version["version"], self.version["commit"] or "unknown", sys.version.split()[0])
-        print(startup)
-        self._logger.log(startup, level="info")
-        print(f"configuration: {self.config_dir}")
-        self._logger.log(f"configuration: {self.config_dir}", level="info")
+        log.info("%s%s", startup, " in SIMULATION" if simulation else "")
+        log.info("configuration: %s", self.config_dir)
         self.controller = controller(self.simulation, self._logger)
         self.allowedSubnets = self.controller.main_config["server"].get("allowedSubnets", ["127.0.0"])
         self.command_sock.bind("tcp://%s:%s" %(self.controller.main_config["server"].get("stxm_address","127.0.0.1"),\
                                                        self.controller.main_config["server"]["command_port"]))
+        log.info("ready: %d motors, commands on port %s", len(self.controller.motors),
+                 self.controller.main_config["server"]["command_port"])
         atexit.register(self.cleanup)
 
     def cleanup(self):
         """Clean shutdown of server and controller"""
+        if not self.running:        # Ctrl-C calls this, and then so does atexit
+            return
         self.running = False
 
         # Stop the controller monitor and cleanup
@@ -184,6 +190,9 @@ class stxmServer:
                     self.controller.check_move_limits(message["axis"], message["pos"])
                     message["data"] = self.controller.moveMotor(message["axis"], message["pos"])
                 except Exception as e:
+                    if not getattr(e, "stxm_logged", False):     # refused before it started
+                        log.warning("move refused: %s to %s: %s: %s", message.get("axis"),
+                                    message.get("pos"), type(e).__name__, e)
                     message['data'] = str(e)
                     message['status'] = False
                     error_msg = str(e)
@@ -214,6 +223,7 @@ class stxmServer:
                 try:
                     self.controller.stopMonitor()
                 except Exception as e:
+                    log.exception("%s failed", command_name)
                     message["status"] = False
                     error_msg = str(e)
                 message["mode"] = "idle"
@@ -235,6 +245,7 @@ class stxmServer:
                 try:
                     self.controller.startMonitor()
                 except Exception as e:
+                    log.exception("%s failed", command_name)
                     message["status"] = False
                     error_msg = str(e)
                 message["mode"] = "idle"
@@ -288,6 +299,7 @@ class stxmServer:
                 except Exception as e:
                     message["status"] = False
                     message["data"] = f"Could not list scans: {e}"
+                    log.exception("list_scans failed")
                 message["mode"] = "scanning" if scanning else "idle"
                 message["time"] = str(datetime.datetime.now())
                 self.command_sock.send_pyobj(message)
@@ -312,6 +324,7 @@ class stxmServer:
                 except Exception as e:
                     message["status"] = False
                     message["data"] = f"Could not read scan data: {e}"
+                    log.exception("get_scan_data failed for %r", message.get("path"))
                 message["mode"] = "scanning" if scanning else "idle"
                 message["time"] = str(datetime.datetime.now())
                 self.command_sock.send_pyobj(message)
@@ -564,6 +577,7 @@ class stxmServer:
                     message["status"] = False
                     message["data"] = []
                     message["error"] = str(e)
+                    log.exception("%s failed", command_name)
                 message["mode"] = "idle"
                 message["time"] = str(datetime.datetime.now())
                 self.command_sock.send_pyobj(message)
@@ -618,6 +632,7 @@ class stxmServer:
                     message["status"] = False
                     message["data"] = None
                     message["error"] = str(e)
+                    log.exception("%s %s failed", command_name, message.get("action"))
                 message["mode"] = "idle"
                 message["time"] = str(datetime.datetime.now())
                 self.command_sock.send_pyobj(message)
@@ -641,6 +656,7 @@ class stxmServer:
                     message["status"] = False
                     message["data"] = None
                     message["error"] = str(e)
+                    log.exception("%s %s failed", command_name, message.get("action"))
                 message["mode"] = "scanning" if scanning else "idle"
                 message["time"] = str(datetime.datetime.now())
                 self.command_sock.send_pyobj(message)
@@ -660,6 +676,7 @@ class stxmServer:
                 except Exception as e:
                     reply["status"] = False
                     reply["error"] = str(e)
+                    log.warning("staff_auth %s refused: %s", message.get("action"), e)
                 reply["mode"] = "scanning" if scanning else "idle"
                 reply["time"] = str(datetime.datetime.now())
                 self.command_sock.send_pyobj(reply)
@@ -713,15 +730,20 @@ def main():
         if options['init_config']:
             init_config()
             return
+        info = version_info()
+        folder = logs.start("simulation" if options['simulation'] else "server",
+                            "pystxmcontrol %s (commit %s)" % (info["version"], info["commit"] or "unknown"))
+        log.info("log files: %s", folder)
         a = stxmServer(simulation = options['simulation'])
     except ConfigError as e:
-        sys.exit(str(e))
+        log.critical("not started: %s", e)
+        sys.exit(1)
     try:
         asyncio.run(a.command_handler())
     except KeyboardInterrupt:
-        print("\nShutting down server...")
+        log.info("shutting down (Ctrl-C)")
         a.cleanup()
-        print("Server stopped")
+        log.info("server stopped")
         sys.exit(0)
 
 if __name__=="__main__":

@@ -31,6 +31,7 @@ atexit.register(shutil.rmtree, _SCRATCH, ignore_errors=True)
 shutil.copytree(Path(__file__).resolve().parents[1] / "pystxmcontrol" / "config_templates",
                 os.path.join(_SCRATCH, "cfg"))
 os.environ["PYSTXM_CFG_DIR"] = os.path.join(_SCRATCH, "cfg")
+os.environ["PYSTXM_LOG_DIR"] = os.path.join(_SCRATCH, "logs")
 os.environ["XDG_CONFIG_HOME"] = os.path.join(_SCRATCH, "user")
 # And never reach a real control server: nothing listens on port 1.
 os.environ.update(PYSTXM_SERVER_HOST="127.0.0.1", PYSTXM_SERVER_PORT="1")

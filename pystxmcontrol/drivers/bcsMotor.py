@@ -1,5 +1,8 @@
 from pystxmcontrol.controller.motor import motor
+import logging
 import time
+
+log = logging.getLogger(__name__)
 
 class bcsMotor(motor):
     def __init__(self, controller = None, config = None):
@@ -92,6 +95,7 @@ class bcsMotor(motor):
                 try:
                     iPos = float(data)
                 except:
+                    log.warning("%s: unreadable reply %r, using 0", self.axis, data)
                     iPos = 0.0
             iPos = iPos * self.config["units"] + self.config["offset"]
             return iPos
@@ -116,6 +120,7 @@ class bcsMotor(motor):
                 try:
                     iPos = float(data)
                 except:
+                    log.warning("%s: unreadable reply %r, using 0", self.axis, data)
                     iPos = 0.0
             return iPos
         elif self.simulation:

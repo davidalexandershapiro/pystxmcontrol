@@ -2,6 +2,9 @@ from time import time,sleep
 import numpy as np
 import traceback
 import asyncio
+import logging
+
+log = logging.getLogger(__name__)
 
 
 def set_scan_energy(controller, scan, scanInfo, energy, energies):
@@ -134,7 +137,8 @@ async def doFlyscanLine(controller, dataHandler, scan, scanInfo, waitTime, axes=
     except Exception as e:
         #by default, if a trigger is missed we end up here, restart the daq and return False.  The scan routine
         #can decide if it wants to retry.
-        print("[scan utils] DAQ timeout.  Restarting DAQ and moving on.")
+        log.warning("line %s: no detector data (%s: %s); restarting the detector and moving on",
+                    scanInfo.get("lineIndex"), type(e).__name__, e)
         dataHandler.record_event(
             "daq_timeout",
             line_index=scanInfo.get("lineIndex"),

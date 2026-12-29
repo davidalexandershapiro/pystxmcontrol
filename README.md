@@ -87,11 +87,31 @@ stxmserver --init-config
 
 The staff password is held by the server, so it is the same on every dashboard.
 
+# Log files
+Create the folder on the server computer once, using the account that runs the server:
+```
+sudo install -d -o $USER /var/log/stxm
+```
+| File | Contents |
+|---|---|
+| `errors.log` | warnings and errors only: **look here first** |
+| `server.log` | everything, including what the drivers print |
+| `crash.log` | written if a vendor library crashes the whole server |
+
+Each line gives the time, the module and, during a scan, the scan's name. New files start at midnight and 30 days are kept, as `server.log.2026-12-29`. To watch problems as they happen, use `tail -F /var/log/stxm/errors.log`. To see everything about one scan, use `grep NS_261229003 /var/log/stxm/server.log*`.
+
+- A server started with `--simulation 1` writes `simulation.log` and `simulation-errors.log` instead.
+- Without the folder the server still runs, and says at startup where it is logging. `PYSTXM_LOG_DIR` selects another folder; give each server its own if two run on one computer.
+- `PYSTXM_LOG_LEVEL=DEBUG` adds detail.
+
+Moves, scans and commands are also recorded in the operations database in the data folder.
+
 # Upgrading a server from 1.1 or earlier
 Up to 1.1 the configuration was inside the Python environment, and **pip deletes it** when upgrading. Copy it first, from the updated clone, with the server's Python environment active:
 ```
 sudo install -d -o $USER /etc/stxm
 python pystxmcontrol/config_paths.py init
+sudo install -d -o $USER /var/log/stxm
 pip install .
 ```
 `pip install .` refuses to continue if this was forgotten. Tools that build in a separate environment, such as uv, do not get that check.

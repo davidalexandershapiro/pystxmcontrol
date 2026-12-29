@@ -1,4 +1,4 @@
-import json, time, traceback
+import json, time, logging
 import threading
 from pystxmcontrol.drivers import *
 import os
@@ -11,12 +11,17 @@ from pystxmcontrol.controller.beamline_database import BeamlineDatabase
 from pystxmcontrol.controller.orbit_database import OrbitDatabase
 from pystxmcontrol.controller.move_outcomes import ScanOutcome, check_move_limits
 from pystxmcontrol.config_paths import check_server_config
+from pystxmcontrol.controller.motor import SoftwareLimitError
+from pystxmcontrol.logs import FaultLog, set_scan
 import asyncio
 import atexit
 import numpy as np
 import pprint
 from copy import deepcopy
 
+
+# Not "log": several methods here have an argument of that name.
+diag = logging.getLogger(__name__)
 
 class controller:
     def __init__(self, simulation = False, logger = None):
@@ -53,6 +58,7 @@ class controller:
         self.lock = asyncio.Lock()
         self._log_motors = True
         self._logger = logger
+        self._faults = FaultLog(diag)
         self.readConfig()
         self.pause_timeout_seconds = self.main_config.get("scan", {}).get("pause_timeout_seconds", 120)
         self.initialize()
@@ -77,6 +83,10 @@ class controller:
         self._confirm_motor_positions()
         self.startMonitor()
         self.getMotorPositions()
+        unread = [m for m in self.motors if m not in self.allMotorPositions
+                  and "variable" not in self.motorConfig[m]]
+        if unread:
+            raise RuntimeError(f"no position could be read for {', '.join(unread)}")
 
         self._motor_logger_thread = threading.Thread(target=self._motor_logger, args=(), daemon=True)
         self._motor_logger_thread.start()
@@ -86,7 +96,13 @@ class controller:
 
     def _motor_logger(self):
         while self._log_motors:
-            self.getMotorPositions()
+            # One bad pass must not end position logging for good.
+            try:
+                self.getMotorPositions()
+            except Exception as e:
+                self._faults.failed("logging motor positions", e)
+            else:
+                self._faults.ok("logging motor positions")
             time.sleep(self.main_config["server"]["motor log period"])
 
     def _ensure_scan_queue(self):
@@ -161,7 +177,7 @@ class controller:
                     self.addController(self.motorConfig[key], simulation=controller_sim[cid])
                     self.controllers[cid]["device"].initialize(simulation=controller_sim[cid])
                 else:
-                    print("controller %s already available" % cid)
+                    diag.debug("controller %s already available", cid)
 
                 ##initialize the motor driver and add the controller
                 self.motors[key] = {"motor": eval(self.motorConfig[key]["driver"] + '()')} #{"motor":xpsMotor()}
@@ -214,19 +230,25 @@ class controller:
             if "variable" in self.motorConfig[motor].keys():
                 try:
                     self.allMotorPositions[motor] = self.motors[motor]["motor"].getVar(self.motorConfig[motor]["varType"])
-                except:
-                    print("getVar failed on %s" %motor)
+                    self._faults.ok(f"reading {motor}")
+                except Exception as e:
+                    self._faults.failed(f"reading {motor}", e)
                 self.allMotorPositions["status"][motor] = False
             else:
+                read = False
                 try:
                     self.allMotorPositions[motor] = self.motors[motor]["motor"].getPos()
-                except:
-                    print("getPos failed on %s" %motor)
+                    read = True
+                    self._faults.ok(f"reading {motor}")
+                except Exception as e:
+                    self._faults.failed(f"reading {motor}", e)
                 try:
                     self.allMotorPositions["status"][motor] = self.motors[motor]["motor"].getStatus()
-                except:
-                    print("getStatus failed on %s" %motor)
-                if log:
+                    self._faults.ok(f"status of {motor}")
+                except Exception as e:
+                    self._faults.failed(f"status of {motor}", e)
+                # Not the last good value again, which would look like a fresh reading.
+                if log and read:
                     self.operation_logger.log_motor_position(motor,self.allMotorPositions[motor],
                                                          motor_offset = self.motors[motor]["motor"].config["offset"])
 
@@ -284,7 +306,11 @@ class controller:
 
         except Exception as e:
             # Log failed move
-            print(e)
+            if isinstance(e, SoftwareLimitError):
+                diag.warning("move refused: %s to %s: %s", axis, pos, e)
+            else:
+                diag.exception("moving %s to %s failed", axis, pos)
+            e.stxm_logged = True
             if should_log:
                 duration = time.time() - start_time
                 self.operation_logger.log_motor_move(
@@ -381,6 +407,7 @@ class controller:
         scan_id = None
         scan_status = "started"
         scan_error = None
+        previous_data = getattr(self.dataHandler, 'data', None)
 
         # Log scan start
         scan_params = {
@@ -433,6 +460,8 @@ class controller:
                 # Get scan ID after data file is created
                 self.getScanID()
                 scan_id = getattr(self, 'currentScanID', None)
+                set_scan(os.path.splitext(os.path.basename(str(scan_id)))[0])
+                diag.info("scan started: %s", scan.get("scan_type"))
                 self.operation_logger.log_scan_start(
                     scan_id=scan_id,
                     scan_type=scan.get("scan_type", "unknown"),
@@ -463,15 +492,16 @@ class controller:
                         str(_d.start_time),
                         _x_range,
                     )
-                except Exception:
-                    pass
+                except Exception as e:
+                    diag.warning("could not cache the thumbnail: %s: %s", type(e).__name__, e)
                 #end scan loop here
 
             # Only the cancel command clears self.scanning before this point.
             scan_status = "completed" if self.scanning else "cancelled"
 
         except Exception as e:
-            print(e)
+            diag.exception("scan failed: %s", scan.get("scan_type"))
+            e.stxm_logged = True        # it goes on to end the scan's thread
             scan_status = "failed"
             scan_error = f"{type(e).__name__}: {e}"
             raise
@@ -482,7 +512,12 @@ class controller:
                 "failed" if scan_status == "started" else scan_status, scan_error)
             # Log scan end
             scan_duration = time.time() - scan_start_time
-            file_path = getattr(self.dataHandler.data, 'file_name', None) if hasattr(self, 'dataHandler') else None
+            # A scan that failed early has no file: the data object is still the previous
+            # scan's, or missing if this was the first.
+            data = getattr(self.dataHandler, 'data', None)
+            file_path = None if data is previous_data else getattr(data, 'file_name', None)
+            diag.info("scan %s after %.1f s: %s", scan_status, scan_duration,
+                      file_path or "no file")
 
             self.operation_logger.log_scan_end(
                 scan_id=scan_id,
@@ -501,6 +536,7 @@ class controller:
             self.dataHandler.dataQueue = None
             self.startMonitor()
             self.scanning = False
+            set_scan(None)
 
     def scan(self, scan):
         self.main_config["lastScan"][scan["scan_type"]] = deepcopy(scan)
@@ -549,7 +585,7 @@ class controller:
             self.daq["default"].stop()
         except Exception:
             data = None
-            print(traceback.format_exc())
+            diag.exception("reading detector %s failed", daq)
         return data
     
     def move_to_focus(self):
@@ -565,15 +601,13 @@ class controller:
                 try:
                     print(f"[controller] Checking last position for {motor}...")
                     last_pos = self.getLastMotorPosition(motor)
-                    self.motors[motor]["motor"].setPosition(last_pos['actual_position'])
                     if last_pos:
+                        self.motors[motor]["motor"].setPosition(last_pos['actual_position'])
                         print(f"[controller] {motor}: {last_pos['actual_position']} at {last_pos['datetime']}")
                     else:
                         print(f"[controller] {motor}: No logged position found")
-                except Exception as e:
-                    print(f"[controller] Error getting last position for {motor}: {e}")
-                    import traceback
-                    traceback.print_exc()
+                except Exception:
+                    diag.exception("restoring the last position of %s failed", motor)
 
     def getLastMotorPosition(self, motor_name):
         """
