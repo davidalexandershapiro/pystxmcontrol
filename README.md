@@ -34,37 +34,49 @@ Ubuntu requires this package to be installed in some cases for PySide6 to functi
 sudo apt install  libxcb-cursor0
 ```
 
-### Automatically installed by pip
+The Python packages are listed in `pyproject.toml`. `uv.lock` records the exact version of each one that this release was tested with, so every instrument gets the same set.
 
-- Numpy
-- Scipy
-- Scikit-Image
-- python-usbtmc
-- pylibftdi
-- pyvisa-py
-- pyepics
-- pyserial
-- pyzmq
-- matplotlib
-- pyside6 = 6.8.2
-- pyqtgraph
-- pyqtdarktheme
-- python-dotenv
-- PIPython
-
-# Environment setup and installation using miniconda3 and pip
-- On both Windows, Mac or LInux install [miniconda3](https://docs.conda.io/en/latest/miniconda.html) and activate the base environment
-- Create a conda environment with Python version <=3.12
-```
-conda create -n [my_env_name] python=3.12
-conda activate [my_env_name]
-```
-- Clone pystxmcontrol and install
+# Installation
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then:
 ```
 git clone https://[username]@bitbucket.org/dashapiro/pystxmcontrol.git
 cd pystxmcontrol
-pip install .
+uv sync --locked --inexact --python 3.12
 ```
+This creates a Python environment in the folder `.venv`, with pystxmcontrol running from the clone. `--python 3.12` chooses its Python version: 3.12 to 3.14 work, and uv downloads it if needed.
+
+### Starting the programs from a new terminal
+The commands (`stxmserver`, `stxmcontrol`, ...) are in `.venv/bin`. Either activate the environment in each terminal, as with `conda activate` but by its path:
+```
+source [path_to_pystxmcontrol]/.venv/bin/activate          # Windows: .venv\Scripts\activate
+```
+or, on Linux, link the commands once, so that they work in every terminal without activating anything:
+```
+mkdir -p ~/.local/bin
+ln -s [full_path_to_pystxmcontrol]/.venv/bin/stxm* ~/.local/bin/
+```
+The links need the full path, and `~/.local/bin` must be on your `PATH` (on Ubuntu it is, from the next login after it is created). If an older conda environment with pystxmcontrol is active, its commands may be found first: `which stxmserver` shows which one will run.
+
+### Packages that are not in the lock
+Install these once, into the same environment:
+- `stxmkit-core`, which reads scan files, from a clone of its (private) repository: `uv pip install --python .venv [path_to_stxmkit-core]`
+- the vendor packages for your hardware: `smaract` (SmarAct), `automation1` (Aerotech), `gclib` (Galil), `uldaq` (Measurement Computing)
+
+Two options matter here:
+- `--inexact` keeps those packages. **Without it `uv sync` removes them**, and their devices stop working at the next server start.
+- `--python .venv` in `uv pip install` says which environment to install into (in `uv sync` above, the same option chose a Python version). Without it, `uv pip` installs into the active conda environment if there is one.
+
+### Updating
+```
+git pull
+uv sync --locked --inexact
+```
+then restart the server. To go back, `git checkout` the earlier version and run the same `uv sync`.
+
+### Changing the locked versions
+Installing never changes `uv.lock`. To do that deliberately, run `uv lock` after editing the dependencies in `pyproject.toml`, `uv lock --upgrade-package NAME` for one package, or `uv lock --upgrade` for all. Then run the tests and commit `uv.lock`.
+
+`pip install .` in a conda environment still works, but installs whatever versions are newest that day.
 
 # Running pystxmcontrol
 **On the server computer**, create its configuration once, using the account that runs the server:
@@ -107,18 +119,19 @@ Each line gives the time, the module and, during a scan, the scan's name. New fi
 Moves, scans and commands are also recorded in the operations database in the data folder.
 
 # Upgrading a server from 1.1 or earlier
-Up to 1.1 the configuration was inside the Python environment, and **pip deletes it** when upgrading. Copy it first, from the updated clone, with the server's Python environment active:
+Up to 1.1 the configuration was inside the Python environment. Copy it out first, from the updated clone, **with the server's old Python environment active**:
 ```
 sudo install -d -o $USER /etc/stxm
 python pystxmcontrol/config_paths.py init
 sudo install -d -o $USER /var/log/stxm
-pip install .
 ```
-`pip install .` refuses to continue if this was forgotten. Tools that build in a separate environment, such as uv, do not get that check.
+Then install 1.2 as described under Installation, including the packages that are not in the lock. It goes in a new environment, so the old one stays as it was.
 
-On a computer that only runs the dashboard the old files are not needed: use `PYSTXM_DISCARD_CONFIG=1 pip install .` there.
+If you upgrade the old environment instead, **that deletes the configuration in it**. `pip install .` refuses to continue if it was not copied first. uv does not get that check. On a computer that only runs the dashboard the old files are not needed: use `PYSTXM_DISCARD_CONFIG=1 pip install .` there.
 
-To go back to 1.1, install it, then copy the files from `/etc/stxm` to `[path_to_conda_env]/pystxmcontrol_cfg`.
+If `git pull` complains about local changes in `pystxmcontrol.egg-info`, run `git checkout -- pystxmcontrol.egg-info` and pull again. Those files are generated, and are no longer in the repository.
+
+To go back to 1.1, `git checkout v1.1.1` and use the old environment. If you upgraded that environment, install 1.1 in it again and copy the files from `/etc/stxm` to `[path_to_conda_env]/pystxmcontrol_cfg`.
 
 # Which version is running
 ```
