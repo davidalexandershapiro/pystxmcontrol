@@ -1,5 +1,6 @@
-from pystxmcontrol.controller.motor import motor
+from pystxmcontrol.controller.motor import motor, MotorError
 import logging
+import math
 import time
 
 log = logging.getLogger(__name__)
@@ -61,14 +62,21 @@ class bcsMotor(motor):
                     response = self.controller.controlSocket.recv(4096).decode()
                 retval = False
                 if response.strip() == 'OK!0':
-                    self.position = self.getPos()
                     retval = True
+                    try:
+                        self.position = self.getPos()
+                    except MotorError as e:         # it is moving: wait for it all the same
+                        log.warning("%s", e)
+                else:
+                    log.warning("%s: BCS did not accept the move to %s: %r", self.axis, pos, response)
                 status = self.getBCSStatus()
                 while status.split('.')[0] != "Move finished":
                     time.sleep(0.1)
                     status = self.getBCSStatus()
-                    if (time.time()-t0) > timeout:
+                    if (time.time()-t0) > timeout and status.split('.')[0] != "Move finished":
                         self.moving = False
+                        log.warning("%s: move to %s not finished after %s s; going on without it "
+                                    "(BCS says %r)", self.axis, pos, timeout, status)
                         return
                 self.moving = False
                 return retval
@@ -82,21 +90,30 @@ class bcsMotor(motor):
         else:
             print("Software limits exceeded for axis %s. Requested position: %.2f" %(self.axis,pos))
 
+    def _readNumber(self, sock, message):
+        """Ask BCS for a number, which it answers as e.g. "12.5!0".
+
+        Raises MotorError if the answer is not one, never a made-up value: 0 is a
+        position a motor can be at.  A garbled answer is asked for once more."""
+        for _ in range(2):
+            with self.lock:
+                sock.sendall(message.encode())
+                response = sock.recv(4096)
+            if not response:
+                raise MotorError(f"BCS closed the connection while reading {self.axis}")
+            response = response.decode(errors="replace").strip()
+            try:
+                value = float(response.replace('!0', ''))
+            except ValueError:
+                continue
+            if math.isfinite(value):
+                return value
+        raise MotorError(f"could not read {self.axis}: BCS answered {response!r}")
+
     def getPos(self):
 
         if (self.axis is not None) and not(self.simulation):
-            with self.lock:
-                message = ('getpos %s\r\n') % (self.axis)
-                self.controller.monitorSocket.sendall(message.encode())
-                response = self.controller.monitorSocket.recv(4096).decode()
-            iPos = 0
-            data=response.strip().replace('!0','')
-            if data.__len__() >0 :
-                try:
-                    iPos = float(data)
-                except:
-                    log.warning("%s: unreadable reply %r, using 0", self.axis, data)
-                    iPos = 0.0
+            iPos = self._readNumber(self.controller.monitorSocket, 'getpos %s\r\n' % self.axis)
             iPos = iPos * self.config["units"] + self.config["offset"]
             return iPos
         elif self.simulation:
@@ -106,23 +123,11 @@ class bcsMotor(motor):
 
     def getVar(self, varType):
         if (self.axis is not None) and not(self.simulation):
-            with self.lock:
-                if varType == "Double":
-                    message = ('getdoublevar %s\r\n') % (self.axis)
-                elif varType == "Int":
-                    message = ('getintvar %s\r\n') % (self.axis)
-                self.controller.controlSocket.sendall(message.encode())
-                ##need a loop here to check move status???
-                response = self.controller.controlSocket.recv(4096).decode()
-            iPos = 0
-            data = response.strip().replace('!0', '')
-            if data.__len__() > 0:
-                try:
-                    iPos = float(data)
-                except:
-                    log.warning("%s: unreadable reply %r, using 0", self.axis, data)
-                    iPos = 0.0
-            return iPos
+            if varType == "Double":
+                message = ('getdoublevar %s\r\n') % (self.axis)
+            elif varType == "Int":
+                message = ('getintvar %s\r\n') % (self.axis)
+            return self._readNumber(self.controller.controlSocket, message)
         elif self.simulation:
             return self.position
         else:
@@ -141,8 +146,13 @@ class bcsMotor(motor):
                 response = self.controller.controlSocket.recv(4096).decode()
             retval = False
             if response.strip() == 'OK!0':
-                self.position = self.getVar(varType)
                 retval = True
+                try:
+                    self.position = self.getVar(varType)
+                except MotorError as e:             # it was set: only the check failed
+                    log.warning("%s", e)
+            else:
+                log.warning("%s: BCS did not accept the value %s: %r", self.axis, value, response)
             return retval
         elif self.simulation:
             self.position = value
