@@ -17,7 +17,7 @@ class galilController(hardwareController):
     │   Controller    │  Mid level: Hardware communication (this class)
     └─────────────────┘
     ┌─────────────────┐
-    │     gclib       │  Low level: Galil C library wrapper (gclib.py)
+    │     gclib       │  Low level: Galil C library wrapper (gclib 2.x)
     └─────────────────┘
 
     This class handles:
@@ -27,7 +27,7 @@ class galilController(hardwareController):
     - Error handling and simulation mode support
 
     Galil controllers are commanded with short two-letter ASCII commands sent over a
-    single connection via gclib's GCommand().  Axes are addressed by letter (A-H), so
+    single connection via gclib's Controller.command().  Axes are addressed by letter (A-H), so
     a per-axis command is formed by appending the axis letter, e.g. ``PAA=1000`` sets
     the absolute target of axis A, ``BGA`` begins motion on A, ``STA`` stops A, and
     ``TPA`` reports the position of A.  Positions and speeds are in encoder counts and
@@ -110,9 +110,9 @@ class galilController(hardwareController):
 
         try:
             with self.lock:
-                response = self.g.GCommand(command)
+                response = self.g.command(command)
             return [0, response.strip()]
-        except gclib.GclibError as e:
+        except gclib.Error as e:
             print(f"Galil command error for '{command}': {e}")
             return [-1, str(e)]
         except Exception as e:
@@ -123,14 +123,16 @@ class galilController(hardwareController):
         """
         Establish connection to the Galil controller.
 
-        gclib opens an Ethernet connection with GOpen() using an address string.  The
-        ``--direct`` option connects directly to the controller (bypassing gcaps), and
-        ``-s ALL`` subscribes to all unsolicited messages and data records.
+        This uses the gclib 2.x API, where constructing gclib.Controller opens the
+        connection.  (gclib 1.x used gclib.py() and GOpen(), which no longer exist.)
+        Unsolicited messages and data records are not subscribed to, since this driver
+        only uses command/response transactions.
 
         Args:
             IP: IP address (optional, uses self.address if not provided)
             port: Unused (kept for interface symmetry)
-            timeOut: Connection timeout in ms (optional)
+            timeOut: Unused; gclib 2.x has no connection timeout setting (kept for
+                interface symmetry)
 
         Returns:
             int: 0 for success, -1 for failure
@@ -149,14 +151,16 @@ class galilController(hardwareController):
 
         try:
             print(f"Connecting to Galil controller at {address}...")
-            self.g = gclib.py()
-            self.g.GOpen(f"{address} --direct -s ALL")
-            if timeOut is not None:
-                self.g.GTimeout(int(timeOut))
-            print(self.g.GInfo())
+            self.g = gclib.Controller(address)
+            # Opening an unreachable address does not raise, and the revision query then
+            # comes back empty, so an empty reply means there is no controller there.
+            revision = self.g.revision_information().strip()
+            if not revision:
+                raise ConnectionError("no response from controller")
+            print(revision)
             print(f"Galil controller connected at {address}")
             return 0
-        except gclib.GclibError as e:
+        except gclib.Error as e:
             print(f"Galil controller error connecting to {address}: {e}")
             self.g = None
             return -1
@@ -181,7 +185,7 @@ class galilController(hardwareController):
             return 0
 
         try:
-            self.g.GClose()
+            self.g.close()
             self.g = None
             print(f"Galil controller disconnected from {self.address}")
             return 0
@@ -343,9 +347,8 @@ class galilController(hardwareController):
         """
         Block until motion on the axis completes, the move is stopped, or a timeout fires.
 
-        gclib's GMotionComplete() blocks until the profiler reports the move done.  It is
-        called under the connection lock; for responsiveness to stop()/timeout this driver
-        instead polls the ``_BGn`` operand (1 while axis n is profiling motion).
+        Polls the ``_BGn`` operand (1 while axis n is profiling motion) rather than using a
+        blocking wait, so the driver stays responsive to stop() and the timeout.
 
         Args:
             motor: Axis letter being moved
