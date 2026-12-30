@@ -68,7 +68,7 @@ The links need the full path, and `~/.local/bin` must be on your `PATH` (on Ubun
 ### Packages that are not in the lock
 Install these once, into the same environment:
 - `stxmkit-core`, which reads scan files, from a clone of its (private) repository: `uv pip install --python .venv [path_to_stxmkit-core]`
-- the vendor packages for your hardware: `smaract` (SmarAct), `automation1` (Aerotech), `gclib` (Galil), `uldaq` (Measurement Computing)
+- SmarAct, Aerotech, Galil and Measurement Computing devices require the manufacturer's own SDK, including its Python package (`smaract`, `automation1`, `gclib` 2.x, `uldaq`). Get these from the manufacturer and follow their instructions; pystxmcontrol does not provide or support their installation.
 
 Two options matter here:
 - `--inexact` keeps those packages. **Without it `uv sync` removes them**, and their devices stop working at the next server start.
