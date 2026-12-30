@@ -356,6 +356,7 @@ class galilController(hardwareController):
             list: [error_code, message]
         """
         t0 = time.time()
+        unreadable = 0
         while self.moving:
             if self.stopped:
                 self.stopped = False
@@ -368,8 +369,15 @@ class galilController(hardwareController):
 
             try:
                 in_motion = float(response) != 0.0
+                unreadable = 0
             except ValueError:
-                in_motion = False
+                # Not "finished": gclib 2.x answers with nothing when the controller is gone.
+                unreadable += 1
+                if unreadable >= 5:
+                    self.abortMove(motor)
+                    return [-1, f"the controller stopped answering during the move (last reply "
+                                f"{response!r}): IT MAY STILL BE MOVING"]
+                in_motion = True
 
             if not in_motion:
                 self.moving = False

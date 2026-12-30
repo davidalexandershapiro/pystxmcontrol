@@ -158,3 +158,21 @@ def test_an_unreachable_controller_is_not_connected(galil):
     motor.controller.disconnect()
     assert motor.controller.connect("unreachable") == -1
     assert not motor.controller.isConnected()
+
+
+def test_losing_the_controller_during_a_move_is_not_a_finished_move(galil):
+    motor, g = galil
+    motor.config["timeout"] = 5
+    g.stuck, g.empty = True, ("MG",)
+    with pytest.raises(MotorError, match="stopped answering"):
+        motor.moveTo(20)
+    assert "STA" in g.sent
+
+
+def test_one_empty_reply_during_a_move_is_tolerated(galil):
+    motor, g = galil
+    replies = iter(["", " 1.0000", "", " 0.0000"])
+    answer = g.command
+    g.command = lambda c: next(replies) if c.startswith("MG") else answer(c)
+    assert motor.moveTo(20) == pytest.approx(20)
+    assert "STA" not in g.sent
