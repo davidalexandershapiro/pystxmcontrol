@@ -273,6 +273,13 @@ indent step.
 | Ctrl+S | Save |
 | Ctrl+R | Save and run |
 | Ctrl+/ | Comment or uncomment the selected lines |
+| Ctrl+F | Find in the script, starting with the selected text if there is any |
+| Enter or F3 | Next match (Enter while typing in the find bar) |
+| Shift+Enter or Shift+F3 | Previous match |
+| Esc | Close the find bar |
+
+The find bar highlights every match and wraps around at the ends of the script. It
+ignores case unless **Match case** is ticked. It also works in User mode.
 
 ## Running
 

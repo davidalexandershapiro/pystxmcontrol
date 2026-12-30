@@ -12,7 +12,8 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QCoreApplication  # noqa: E402
+from PySide6.QtCore import QCoreApplication, Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from pystxmcontrol.gui.dashboard import script_app as sa  # noqa: E402
@@ -149,6 +150,84 @@ class TestDrawers:
         app.insert_entry("snippet.scan_definition")
         text = app.editor.toPlainText()
         assert "x_range=7.5" in text and "from the Acquisition tab" in text
+
+
+class TestEditorShortcuts:
+    """Real key presses, so the shortcuts' wiring is covered too."""
+
+    TEXT = "scan = 1\nx = 2\nScan = 3\nprint(scan)\n"
+
+    def _shown(self, qapp, staff=True, text=TEXT):
+        app = _app(qapp, staff=staff)
+        app.show()
+        app.activateWindow()
+        assert QTest.qWaitForWindowActive(app)
+        app.editor.setPlainText(text)
+        app.editor.setFocus()
+        return app
+
+    def _find(self, app, text):
+        QTest.keyClick(app.editor, Qt.Key_F, Qt.ControlModifier)
+        assert app.find_bar.isVisible()
+        app.find_bar.field.setText(text)
+
+    def _at(self, app):
+        c = app.editor.textCursor()
+        return c.blockNumber() + 1, c.selectedText(), app.find_bar.count_label.text()
+
+    def test_comment_toggles_the_selected_lines(self, qapp, folder):
+        text = "def f():\n    a = 1\n\n    b = 2\n"
+        app = self._shown(qapp, text=text)
+        app.editor.selectAll()
+        QTest.keyClick(app.editor, Qt.Key_Slash, Qt.ControlModifier)
+        assert app.editor.toPlainText() == "# def f():\n    # a = 1\n\n    # b = 2\n"
+        QTest.keyClick(app.editor, Qt.Key_Slash, Qt.ControlModifier)
+        assert app.editor.toPlainText() == text
+
+    def test_find_steps_through_matches_and_wraps(self, qapp, folder):
+        app = self._shown(qapp)
+        self._find(app, "scan")
+        field = app.find_bar.field
+        assert self._at(app) == (1, "scan", "1 of 3")
+        QTest.keyClick(field, Qt.Key_Return)
+        assert self._at(app) == (3, "Scan", "2 of 3")
+        QTest.keyClick(field, Qt.Key_F3)
+        assert self._at(app) == (4, "scan", "3 of 3")
+        QTest.keyClick(field, Qt.Key_Return)
+        assert self._at(app) == (1, "scan", "1 of 3")
+        QTest.keyClick(field, Qt.Key_Return, Qt.ShiftModifier)
+        assert self._at(app) == (4, "scan", "3 of 3")
+        assert app.editor.toPlainText() == self.TEXT
+
+    def test_match_case_and_no_matches(self, qapp, folder):
+        app = self._shown(qapp)
+        self._find(app, "Scan")
+        app.find_bar.case_box.setChecked(True)
+        assert self._at(app) == (3, "Scan", "1 of 1")
+        app.find_bar.field.setText("nothing")
+        assert app.find_bar.count_label.text() == "No matches"
+
+    def test_find_starts_with_the_selection(self, qapp, folder):
+        app = self._shown(qapp)
+        app.editor.setTextCursor(app.editor.document().find("print"))
+        QTest.keyClick(app.editor, Qt.Key_F, Qt.ControlModifier)
+        assert app.find_bar.field.text() == "print"
+        assert self._at(app) == (4, "print", "1 of 1")
+
+    def test_matches_follow_edits_until_the_bar_closes(self, qapp, folder):
+        app = self._shown(qapp)
+        self._find(app, "scan")
+        app.editor.appendPlainText("scan")
+        assert len(app.editor.extraSelections()) == 5      # current line + 4 matches
+        QTest.keyClick(app.find_bar.field, Qt.Key_Escape)
+        assert app.find_bar.isHidden()
+        assert app.editor.hasFocus()
+        assert len(app.editor.extraSelections()) == 1
+
+    def test_find_works_in_user_mode(self, qapp, folder):
+        app = self._shown(qapp, staff=False)
+        self._find(app, "print")
+        assert self._at(app) == (4, "print", "1 of 1")
 
 
 class TestRunning:

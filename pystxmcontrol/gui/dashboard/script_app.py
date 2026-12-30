@@ -39,10 +39,10 @@ import time
 from PySide6.QtCore import (Qt, QRect, QSize, QTimer, QProcess, QProcessEnvironment,
                             QFileSystemWatcher, Signal)
 from PySide6.QtGui import (QColor, QFont, QPainter, QSyntaxHighlighter, QTextCharFormat,
-                           QTextCursor, QTextFormat, QKeySequence, QShortcut)
+                           QTextCursor, QTextDocument, QTextFormat, QKeySequence, QShortcut)
 from PySide6.QtWidgets import (
     QWidget, QFrame, QLabel, QPushButton, QLineEdit, QPlainTextEdit, QTextEdit,
-    QTreeWidget, QTreeWidgetItem, QSplitter,
+    QTreeWidget, QTreeWidgetItem, QSplitter, QCheckBox,
     QVBoxLayout, QHBoxLayout, QFileDialog, QMessageBox, QInputDialog,
 )
 
@@ -191,12 +191,13 @@ class CodeEditor(QPlainTextEdit):
         self.setLineWrapMode(QPlainTextEdit.NoWrap)
         self.setTabStopDistance(self.fontMetrics().horizontalAdvance(" ") * 4)
         self._area = _LineNumberArea(self)
+        self._matches = []               # cursors over the find bar's matches
         self.blockCountChanged.connect(self._update_margin)
         self.updateRequest.connect(self._update_area)
-        self.cursorPositionChanged.connect(self._highlight_current_line)
+        self.cursorPositionChanged.connect(self._update_highlights)
         self.cursorPositionChanged.connect(self._area.update)
         self._update_margin()
-        self._highlight_current_line()
+        self._update_highlights()
         self.highlighter = PythonHighlighter(self.document())
         QShortcut(QKeySequence("Ctrl+/"), self, self.toggle_comment)
 
@@ -243,13 +244,26 @@ class CodeEditor(QPlainTextEdit):
             number += 1
         painter.end()
 
-    def _highlight_current_line(self):
+    def _update_highlights(self):
         sel = QTextEdit.ExtraSelection()
         sel.format.setBackground(QColor(C["panel"]))
         sel.format.setProperty(QTextFormat.FullWidthSelection, True)
         sel.cursor = self.textCursor()
         sel.cursor.clearSelection()
-        self.setExtraSelections([sel])
+        selections = [sel]
+        tint = QColor(C["motion"])
+        tint.setAlpha(90)
+        for cursor in self._matches:
+            match = QTextEdit.ExtraSelection()
+            match.format.setBackground(tint)
+            match.cursor = cursor
+            selections.append(match)
+        self.setExtraSelections(selections)
+
+    def set_matches(self, cursors):
+        """Highlight the text under each of *cursors* (the find bar's matches)."""
+        self._matches = list(cursors)
+        self._update_highlights()
 
     def goto(self, line, column=1):
         """Put the cursor at 1-based *line*, *column* and show it."""
@@ -345,6 +359,118 @@ class CodeEditor(QPlainTextEdit):
                 c.endEditBlock()
                 return
         super().keyPressEvent(e)
+
+
+class FindBar(QFrame):
+    """Search bar for a :class:`CodeEditor`: highlights every match, selects them one
+    at a time (wrapping at the ends) and shows which one is selected.  It only reads
+    the script, so it also works in User mode."""
+
+    def __init__(self, editor, parent=None):
+        super().__init__(parent)
+        self._editor = editor
+        self._matches = []
+        row = QHBoxLayout(self)
+        row.setContentsMargins(10, 6, 10, 6)
+        row.setSpacing(6)
+        self.field = QLineEdit()
+        self.field.setPlaceholderText("Find…")
+        self.field.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        row.addWidget(self.field, 1)
+        self.count_label = dw.label("", font=mono_font(10), color=C["text_faint"])
+        self.count_label.setMinimumWidth(80)
+        row.addWidget(self.count_label)
+        self.case_box = QCheckBox("Match case")
+        row.addWidget(self.case_box)
+        self.prev_btn = QPushButton("↑")
+        self.prev_btn.setToolTip("Previous match (Shift+Enter or Shift+F3)")
+        self.prev_btn.clicked.connect(lambda: self.step(-1))
+        self.next_btn = QPushButton("↓")
+        self.next_btn.setToolTip("Next match (Enter or F3)")
+        self.next_btn.clicked.connect(lambda: self.step(+1))
+        self.close_btn = QPushButton("✕")
+        self.close_btn.setToolTip("Close (Esc)")
+        self.close_btn.clicked.connect(self.close_bar)
+        for b in (self.prev_btn, self.next_btn, self.close_btn):
+            b.setProperty("role", "small")
+            row.addWidget(b)
+
+        self.field.textChanged.connect(self._search_changed)
+        self.case_box.toggled.connect(self._search_changed)
+        editor.textChanged.connect(self._refresh)
+        editor.selectionChanged.connect(self._update_count)
+        self.hide()
+
+    def open_bar(self):
+        """Show the bar, searching for the editor's selection if it is within a line."""
+        selected = self._editor.textCursor().selectedText()
+        self.show()
+        if selected and "\u2029" not in selected:      # Qt's line separator
+            self.field.setText(selected)
+        self._refresh()
+        self.field.setFocus()
+        self.field.selectAll()
+
+    def close_bar(self):
+        self.hide()
+        self._refresh()
+        self._editor.setFocus()
+
+    def step(self, direction):
+        """Select the next (+1) or previous (-1) match, wrapping around."""
+        if self.isHidden():
+            self.open_bar()
+        if not self._matches:
+            return
+        c = self._editor.textCursor()
+        if direction > 0:
+            after = [m for m in self._matches if m.selectionStart() >= c.selectionEnd()]
+            self._select(after[0] if after else self._matches[0])
+        else:
+            before = [m for m in self._matches if m.selectionEnd() <= c.selectionStart()]
+            self._select(before[-1] if before else self._matches[-1])
+
+    def _select(self, match):
+        self._editor.setTextCursor(match)
+        self._editor.ensureCursorVisible()
+
+    def _search_changed(self, *_):
+        """Search again, moving to the first match at or after the current one."""
+        self._refresh()
+        if self._matches:
+            start = self._editor.textCursor().selectionStart()
+            self._select(next((m for m in self._matches if m.selectionStart() >= start),
+                              self._matches[0]))
+
+    def _refresh(self):
+        """Find the matches again, without moving the cursor."""
+        self._matches = []
+        text = self.field.text()
+        if text and not self.isHidden():
+            flags = QTextDocument.FindFlags()
+            if self.case_box.isChecked():
+                flags |= QTextDocument.FindCaseSensitively
+            doc = self._editor.document()
+            match = doc.find(text, 0, flags)
+            while not match.isNull():
+                self._matches.append(match)
+                match = doc.find(text, match, flags)
+        self._editor.set_matches(self._matches)
+        self._update_count()
+
+    def _update_count(self):
+        if not self.field.text():
+            self.count_label.setText("")
+            return
+        if not self._matches:
+            self.count_label.setText("No matches")
+            return
+        c = self._editor.textCursor()
+        here = (c.selectionStart(), c.selectionEnd())
+        index = next((i for i, m in enumerate(self._matches, 1)
+                      if (m.selectionStart(), m.selectionEnd()) == here), None)
+        total = len(self._matches)
+        self.count_label.setText(f"{index} of {total}" if index else f"{total} found")
 
 
 def logbook_snapshot(attach, path):
@@ -520,6 +646,9 @@ class ScriptApp(QWidget):
 
         QShortcut(QKeySequence("Ctrl+S"), self, self.save_script)
         QShortcut(QKeySequence("Ctrl+R"), self, self.run_script)
+        QShortcut(QKeySequence("Ctrl+F"), self, self.find_bar.open_bar)
+        QShortcut(QKeySequence("F3"), self, lambda: self.find_bar.step(+1))
+        QShortcut(QKeySequence("Shift+F3"), self, lambda: self.find_bar.step(-1))
 
     def _toggle_button(self, text):
         b = QPushButton(text)
@@ -579,9 +708,20 @@ class ScriptApp(QWidget):
             b.clicked.connect(lambda _=False, s=slot: s())
             card.header_layout.addWidget(b)
             self.file_buttons[name] = b
+        self.file_buttons["Save"].setToolTip("Save the script (Ctrl+S)")
         self.editor = CodeEditor()
         self.editor.document().modificationChanged.connect(lambda _m: self._update_title())
         body.addWidget(self.editor, 1)
+        self.find_bar = FindBar(self.editor)
+        body.addWidget(self.find_bar)
+        for keys, slot in (("Return", lambda: self.find_bar.step(+1)),
+                           ("Enter", lambda: self.find_bar.step(+1)),
+                           ("Shift+Return", lambda: self.find_bar.step(-1)),
+                           ("Shift+Enter", lambda: self.find_bar.step(-1))):
+            QShortcut(QKeySequence(keys), self.find_bar.field, slot,
+                      context=Qt.WidgetShortcut)
+        QShortcut(QKeySequence("Esc"), card, self.find_bar.close_bar,
+                  context=Qt.WidgetWithChildrenShortcut)
         return card
 
     def _build_output_card(self):
