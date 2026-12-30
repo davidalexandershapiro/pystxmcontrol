@@ -14,7 +14,7 @@ class galilMotor(motor):
     │   Controller    │  Mid level: Hardware communication (galilController.py)
     └─────────────────┘
     ┌─────────────────┐
-    │     gclib       │  Low level: Galil C library wrapper (gclib.py)
+    │     gclib       │  Low level: Galil C library wrapper (gclib 2.x)
     └─────────────────┘
 
     This driver covers Coarse-style stages only, so its responsibilities mirror the XPS

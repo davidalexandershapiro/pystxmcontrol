@@ -15,17 +15,29 @@ from pystxmcontrol.drivers.galilMotor import galilMotor
 
 
 class FakeGalil:
-    """Answers GCommand.  Commands starting with anything in *broken* fail; with *stuck*
-    a move never ends."""
+    """A gclib 2.x Controller.  Commands starting with anything in *broken* fail; those in
+    *empty* get an empty reply, as from a controller that is gone; with *stuck* a move
+    never ends."""
 
-    def __init__(self, error):
+    error = None
+
+    def __init__(self, address):
         self.sent, self.position, self.broken, self.stuck = [], 100, (), False
-        self._error, self._target, self._moving = error, 100, False
+        self.empty = ("",) if address == "unreachable" else ()
+        self._target, self._moving = 100, False
 
-    def GCommand(self, command):
+    def revision_information(self):
+        return self.command("\x12\x16")
+
+    def close(self):
+        pass
+
+    def command(self, command):
         self.sent.append(command)
         if self.broken and command.startswith(self.broken):
-            raise self._error("no reply")
+            raise self.error("no reply")
+        if self.empty and command.startswith(self.empty):
+            return ""
         if command.startswith("PA"):
             self._target = int(command.split("=")[1])
         elif command.startswith("PR"):
@@ -38,6 +50,8 @@ class FakeGalil:
             self._moving = False
         elif command.startswith("TP"):
             return f" {self.position}"
+        elif command.startswith("\x12"):
+            return " DMC4143 Rev 1.3"
         elif command.startswith("MG"):
             return " 1.0000" if self._moving else " 0.0000"
         return ""
@@ -46,12 +60,13 @@ class FakeGalil:
 @pytest.fixture
 def galil(monkeypatch):
     fake = types.ModuleType("gclib")
-    fake.GclibError = type("GclibError", (Exception,), {})
+    fake.Error = type("Error", (Exception,), {})
+    fake.Controller = type("Controller", (FakeGalil,), {"error": fake.Error})
     monkeypatch.setitem(sys.modules, "gclib", fake)
     monkeypatch.delitem(sys.modules, "pystxmcontrol.drivers.galilController", raising=False)
     module = importlib.import_module("pystxmcontrol.drivers.galilController")
     controller = module.galilController()
-    controller.g = FakeGalil(fake.GclibError)
+    assert controller.connect() == 0
     motor = galilMotor(controller, {"units": 0.1, "offset": 0, "minValue": -50, "maxValue": 50,
                                     "timeout": 0.05, "simulation": False})
     motor.connect(axis="A")
@@ -136,3 +151,10 @@ def test_connecting_without_the_controller_does_not_raise(galil):
     motor, _ = galil
     motor.controller.g = None
     motor.connect(axis="A")
+
+
+def test_an_unreachable_controller_is_not_connected(galil):
+    motor, _ = galil
+    motor.controller.disconnect()
+    assert motor.controller.connect("unreachable") == -1
+    assert not motor.controller.isConnected()
