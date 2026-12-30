@@ -1,5 +1,4 @@
 from PySide6 import QtWidgets, QtCore, QtGui
-import json
 import os
 import sys
 import pyqtgraph as pg
@@ -7,6 +6,7 @@ import numpy as np
 import qdarktheme
 
 from pystxmcontrol.gui.analysis_widget_UI import Ui_Analysis2Widget
+from pystxmcontrol import connection
 from pystxmcontrol.gui.stack_files import describe_stack
 from pystxmcontrol.utils.script_recorder import ScriptRecorder, records
 
@@ -125,13 +125,7 @@ class Analysis2Widget(QtWidgets.QWidget):
     # ── Theme ─────────────────────────────────────────────────────────────────
 
     def _load_gui_theme(self):
-        try:
-            cfg_path = os.path.join(sys.prefix, 'pystxmcontrol_cfg/main.json')
-            with open(cfg_path) as f:
-                cfg = json.load(f)
-            return cfg.get("gui", {}).get("theme", "light")
-        except Exception:
-            return "light"
+        return connection.main_config().get("gui", {}).get("theme", "light")
 
     def set_light_theme(self):
         if self.parent() is None:

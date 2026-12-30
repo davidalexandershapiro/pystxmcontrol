@@ -37,9 +37,9 @@ class ScriptTools:
                 scripts_dir = (runtime_main_config().get("gui") or {}).get("scripts_dir")
             except Exception:
                 scripts_dir = None
-        if scripts_dir:
-            from pystxmcontrol.gui.dashboard.script_library import scripts_dir as resolve
-            scripts_dir = resolve({"gui": {"scripts_dir": scripts_dir}})
+        # Also when the server names none: a folder may be chosen on this computer.
+        from pystxmcontrol.gui.dashboard.script_library import scripts_dir as resolve
+        scripts_dir = resolve({"gui": {"scripts_dir": scripts_dir}})
         return sa.Instrument(
             motors=dict(self._motors or {}),
             scan_types=list((self._scans_config or {}).keys()),
@@ -114,8 +114,7 @@ class ScriptTools:
         if not folder:
             return ("Error: no scripts folder is configured, so the script can't be saved. "
                     "Give the user the script in your reply instead, and tell them that "
-                    'setting "scripts_dir" in the "gui" section of main.json lets you save '
-                    "scripts straight into the Scripts tab.")
+                    '"Choose folder…" in the Scripts tab lets you save scripts straight into it.')
         result = sa.check_script(code, self._script_instrument())
         if not result.ok:
             return ("NOT SAVED: the script has errors. Fix them and call save_script again.\n"

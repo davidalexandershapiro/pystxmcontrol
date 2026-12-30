@@ -17,15 +17,14 @@ by path:
     The dashboard Favorites bar file, ``dashboard_energy_favorites.json``, whose
     entries carry an explicit ``alias``.
 ``presets directory``
-    ``pystxmcontrol_cfg/energy_presets/*.json`` — the file stem is the name.  A
+    ``energy_presets/*.json`` in the configuration folder — the file stem is the name.  A
     definition saved there with the dashboard's "Save Preset" (or dropped in by
     hand) is immediately visible to both the GUI loader and the agents.
 
-Both locations sit under ``sys.prefix/pystxmcontrol_cfg`` by default, which is right
-for the GUI and for an MCP server launched from the same environment.  A deployment
-that does not share that prefix — the container, whose ``sys.prefix`` is
-``/usr/local`` and which reaches the beamline's config only through a bind mount —
-points at them with ``PYSTXM_CFG_DIR`` (or the narrower ``PYSTXM_ENERGY_PRESETS_DIR``
+Both locations sit in the configuration folder (``pystxmcontrol.config_paths``), or in the
+home folder on a machine without one.  A deployment that sees the folder somewhere else —
+the container, which reaches the beamline's config only through a bind mount — points at
+them with ``PYSTXM_CFG_DIR`` (or the narrower ``PYSTXM_ENERGY_PRESETS_DIR``
 / ``PYSTXM_ENERGY_FAVORITES_JSON``); see the constants below.
 
 Multiple regions with **per-region dwell** are preserved throughout: the server
@@ -37,20 +36,12 @@ the GUI or by an agent.
 import glob
 import json
 import os
-import sys
 
-# Directories searched for the runtime config, most-preferred first.  Mirrors the
-# dashboard's original _favorites_file_path so an already-saved favorites file
-# keeps its location.
-_CONFIG_DIRS = (
-    os.path.join(sys.prefix, "pystxmcontrol_cfg"),
-    os.path.join(os.path.dirname(__file__), "..", "..", "config"),
-)
+from pystxmcontrol import config_paths
 
 # Environment overrides, for deployments where the presets are not next to the code
-# or under this interpreter's sys.prefix — chiefly the MCP container, whose
-# sys.prefix is /usr/local and which sees the beamline's config only through a bind
-# mount.  Mirrors the PYSTXM_MAIN_JSON / PYSTXM_SERVER_HOST pattern used elsewhere:
+# or in the standard folder — chiefly the MCP container, which sees the beamline's
+# config only through a bind mount.  Mirrors the PYSTXM_MAIN_JSON / PYSTXM_SERVER_HOST pattern used elsewhere:
 # everything site-specific is injected at runtime.
 #
 #   PYSTXM_CFG_DIR              a pystxmcontrol_cfg-style directory (favorites file
@@ -63,7 +54,7 @@ _CONFIG_DIRS = (
 # An override is honoured even when the path does not exist, so a wrong path shows
 # up verbatim in the "no presets found, they come from ..." message instead of
 # silently falling back to somewhere else.
-CFG_DIR_ENV = "PYSTXM_CFG_DIR"
+CFG_DIR_ENV = config_paths.CFG_DIR_ENV
 PRESETS_DIR_ENV = "PYSTXM_ENERGY_PRESETS_DIR"
 FAVORITES_ENV = "PYSTXM_ENERGY_FAVORITES_JSON"
 
@@ -78,15 +69,10 @@ def _env_path(name):
 
 
 def _config_dir():
-    """The runtime-config directory: ``PYSTXM_CFG_DIR`` if set, else the first of
-    the standard locations that exists, else None."""
-    override = _env_path(CFG_DIR_ENV)
-    if override is not None:
-        return override
-    for d in _CONFIG_DIRS:
-        if os.path.isdir(d):
-            return d
-    return None
+    """This machine's configuration folder (``PYSTXM_CFG_DIR`` verbatim if set), or
+    None on a machine that has none, such as one that only runs the dashboard."""
+    path = config_paths.config_dir()
+    return path if _env_path(CFG_DIR_ENV) or os.path.isdir(path) else None
 
 
 def favorites_file_path():

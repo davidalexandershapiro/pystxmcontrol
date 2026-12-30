@@ -1,7 +1,7 @@
 """Scripts App — write, load and run ``scripter`` scripts from the dashboard.
 
 The tab is three columns: a **Scripts** drawer (a tree of the folder named by
-``gui.scripts_dir`` in main.json and its sub-folders, the agent's drafts, and read-only
+``gui.scripts_dir`` in main.json, or chosen on this computer, and its sub-folders, the agent's drafts, and read-only
 examples), the **editor** over an **output** pane, and a
 **Functions** drawer whose entries (your own snippets, every ``scripter`` method,
 ready-made snippets, one move per motor) insert code at the cursor.  Both drawers can
@@ -39,16 +39,17 @@ import time
 from PySide6.QtCore import (Qt, QRect, QSize, QTimer, QProcess, QProcessEnvironment,
                             QFileSystemWatcher, Signal)
 from PySide6.QtGui import (QColor, QFont, QPainter, QSyntaxHighlighter, QTextCharFormat,
-                           QTextCursor, QTextFormat, QKeySequence, QShortcut)
+                           QTextCursor, QTextDocument, QTextFormat, QKeySequence, QShortcut)
 from PySide6.QtWidgets import (
     QWidget, QFrame, QLabel, QPushButton, QLineEdit, QPlainTextEdit, QTextEdit,
-    QTreeWidget, QTreeWidgetItem, QSplitter,
+    QTreeWidget, QTreeWidgetItem, QSplitter, QCheckBox,
     QVBoxLayout, QHBoxLayout, QFileDialog, QMessageBox, QInputDialog,
 )
 
 from pystxmcontrol.gui.dashboard import script_library as lib
 from pystxmcontrol.gui.dashboard import widgets as dw
-from pystxmcontrol.gui.dashboard import staff_auth as auth
+from pystxmcontrol.controller import staff_auth as auth
+from pystxmcontrol import connection
 from pystxmcontrol.gui.dashboard.scan_files import runtime_main_config
 from pystxmcontrol.gui.dashboard.theme import C, build_stylesheet, mono_font
 
@@ -190,12 +191,13 @@ class CodeEditor(QPlainTextEdit):
         self.setLineWrapMode(QPlainTextEdit.NoWrap)
         self.setTabStopDistance(self.fontMetrics().horizontalAdvance(" ") * 4)
         self._area = _LineNumberArea(self)
+        self._matches = []               # cursors over the find bar's matches
         self.blockCountChanged.connect(self._update_margin)
         self.updateRequest.connect(self._update_area)
-        self.cursorPositionChanged.connect(self._highlight_current_line)
+        self.cursorPositionChanged.connect(self._update_highlights)
         self.cursorPositionChanged.connect(self._area.update)
         self._update_margin()
-        self._highlight_current_line()
+        self._update_highlights()
         self.highlighter = PythonHighlighter(self.document())
         QShortcut(QKeySequence("Ctrl+/"), self, self.toggle_comment)
 
@@ -242,13 +244,26 @@ class CodeEditor(QPlainTextEdit):
             number += 1
         painter.end()
 
-    def _highlight_current_line(self):
+    def _update_highlights(self):
         sel = QTextEdit.ExtraSelection()
         sel.format.setBackground(QColor(C["panel"]))
         sel.format.setProperty(QTextFormat.FullWidthSelection, True)
         sel.cursor = self.textCursor()
         sel.cursor.clearSelection()
-        self.setExtraSelections([sel])
+        selections = [sel]
+        tint = QColor(C["motion"])
+        tint.setAlpha(90)
+        for cursor in self._matches:
+            match = QTextEdit.ExtraSelection()
+            match.format.setBackground(tint)
+            match.cursor = cursor
+            selections.append(match)
+        self.setExtraSelections(selections)
+
+    def set_matches(self, cursors):
+        """Highlight the text under each of *cursors* (the find bar's matches)."""
+        self._matches = list(cursors)
+        self._update_highlights()
 
     def goto(self, line, column=1):
         """Put the cursor at 1-based *line*, *column* and show it."""
@@ -344,6 +359,118 @@ class CodeEditor(QPlainTextEdit):
                 c.endEditBlock()
                 return
         super().keyPressEvent(e)
+
+
+class FindBar(QFrame):
+    """Search bar for a :class:`CodeEditor`: highlights every match, selects them one
+    at a time (wrapping at the ends) and shows which one is selected.  It only reads
+    the script, so it also works in User mode."""
+
+    def __init__(self, editor, parent=None):
+        super().__init__(parent)
+        self._editor = editor
+        self._matches = []
+        row = QHBoxLayout(self)
+        row.setContentsMargins(10, 6, 10, 6)
+        row.setSpacing(6)
+        self.field = QLineEdit()
+        self.field.setPlaceholderText("Find…")
+        self.field.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        row.addWidget(self.field, 1)
+        self.count_label = dw.label("", font=mono_font(10), color=C["text_faint"])
+        self.count_label.setMinimumWidth(80)
+        row.addWidget(self.count_label)
+        self.case_box = QCheckBox("Match case")
+        row.addWidget(self.case_box)
+        self.prev_btn = QPushButton("↑")
+        self.prev_btn.setToolTip("Previous match (Shift+Enter or Shift+F3)")
+        self.prev_btn.clicked.connect(lambda: self.step(-1))
+        self.next_btn = QPushButton("↓")
+        self.next_btn.setToolTip("Next match (Enter or F3)")
+        self.next_btn.clicked.connect(lambda: self.step(+1))
+        self.close_btn = QPushButton("✕")
+        self.close_btn.setToolTip("Close (Esc)")
+        self.close_btn.clicked.connect(self.close_bar)
+        for b in (self.prev_btn, self.next_btn, self.close_btn):
+            b.setProperty("role", "small")
+            row.addWidget(b)
+
+        self.field.textChanged.connect(self._search_changed)
+        self.case_box.toggled.connect(self._search_changed)
+        editor.textChanged.connect(self._refresh)
+        editor.selectionChanged.connect(self._update_count)
+        self.hide()
+
+    def open_bar(self):
+        """Show the bar, searching for the editor's selection if it is within a line."""
+        selected = self._editor.textCursor().selectedText()
+        self.show()
+        if selected and "\u2029" not in selected:      # Qt's line separator
+            self.field.setText(selected)
+        self._refresh()
+        self.field.setFocus()
+        self.field.selectAll()
+
+    def close_bar(self):
+        self.hide()
+        self._refresh()
+        self._editor.setFocus()
+
+    def step(self, direction):
+        """Select the next (+1) or previous (-1) match, wrapping around."""
+        if self.isHidden():
+            self.open_bar()
+        if not self._matches:
+            return
+        c = self._editor.textCursor()
+        if direction > 0:
+            after = [m for m in self._matches if m.selectionStart() >= c.selectionEnd()]
+            self._select(after[0] if after else self._matches[0])
+        else:
+            before = [m for m in self._matches if m.selectionEnd() <= c.selectionStart()]
+            self._select(before[-1] if before else self._matches[-1])
+
+    def _select(self, match):
+        self._editor.setTextCursor(match)
+        self._editor.ensureCursorVisible()
+
+    def _search_changed(self, *_):
+        """Search again, moving to the first match at or after the current one."""
+        self._refresh()
+        if self._matches:
+            start = self._editor.textCursor().selectionStart()
+            self._select(next((m for m in self._matches if m.selectionStart() >= start),
+                              self._matches[0]))
+
+    def _refresh(self):
+        """Find the matches again, without moving the cursor."""
+        self._matches = []
+        text = self.field.text()
+        if text and not self.isHidden():
+            flags = QTextDocument.FindFlags()
+            if self.case_box.isChecked():
+                flags |= QTextDocument.FindCaseSensitively
+            doc = self._editor.document()
+            match = doc.find(text, 0, flags)
+            while not match.isNull():
+                self._matches.append(match)
+                match = doc.find(text, match, flags)
+        self._editor.set_matches(self._matches)
+        self._update_count()
+
+    def _update_count(self):
+        if not self.field.text():
+            self.count_label.setText("")
+            return
+        if not self._matches:
+            self.count_label.setText("No matches")
+            return
+        c = self._editor.textCursor()
+        here = (c.selectionStart(), c.selectionEnd())
+        index = next((i for i, m in enumerate(self._matches, 1)
+                      if (m.selectionStart(), m.selectionEnd()) == here), None)
+        total = len(self._matches)
+        self.count_label.setText(f"{index} of {total}" if index else f"{total} found")
 
 
 def logbook_snapshot(attach, path):
@@ -519,6 +646,9 @@ class ScriptApp(QWidget):
 
         QShortcut(QKeySequence("Ctrl+S"), self, self.save_script)
         QShortcut(QKeySequence("Ctrl+R"), self, self.run_script)
+        QShortcut(QKeySequence("Ctrl+F"), self, self.find_bar.open_bar)
+        QShortcut(QKeySequence("F3"), self, lambda: self.find_bar.step(+1))
+        QShortcut(QKeySequence("Shift+F3"), self, lambda: self.find_bar.step(-1))
 
     def _toggle_button(self, text):
         b = QPushButton(text)
@@ -552,6 +682,19 @@ class ScriptApp(QWidget):
         self.folder_label.setContentsMargins(12, 8, 12, 10)
         self.folder_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         body.addWidget(self.folder_label)
+        row = QHBoxLayout()
+        row.setContentsMargins(12, 0, 12, 10)
+        self.choose_folder_btn = QPushButton("Choose folder…")
+        self.choose_folder_btn.setToolTip("Keep scripts in another folder, on this computer only")
+        self.choose_folder_btn.clicked.connect(lambda: self.choose_scripts_folder())
+        self.server_folder_btn = QPushButton("Use server's")
+        self.server_folder_btn.setToolTip("Go back to the folder named in the server's configuration")
+        self.server_folder_btn.clicked.connect(lambda: self.set_scripts_folder(None))
+        for b in (self.choose_folder_btn, self.server_folder_btn):
+            b.setProperty("role", "small")
+            row.addWidget(b)
+        row.addStretch(1)
+        body.addLayout(row)
         return card
 
     def _build_editor_card(self):
@@ -565,9 +708,20 @@ class ScriptApp(QWidget):
             b.clicked.connect(lambda _=False, s=slot: s())
             card.header_layout.addWidget(b)
             self.file_buttons[name] = b
+        self.file_buttons["Save"].setToolTip("Save the script (Ctrl+S)")
         self.editor = CodeEditor()
         self.editor.document().modificationChanged.connect(lambda _m: self._update_title())
         body.addWidget(self.editor, 1)
+        self.find_bar = FindBar(self.editor)
+        body.addWidget(self.find_bar)
+        for keys, slot in (("Return", lambda: self.find_bar.step(+1)),
+                           ("Enter", lambda: self.find_bar.step(+1)),
+                           ("Shift+Return", lambda: self.find_bar.step(-1)),
+                           ("Shift+Enter", lambda: self.find_bar.step(-1))):
+            QShortcut(QKeySequence(keys), self.find_bar.field, slot,
+                      context=Qt.WidgetShortcut)
+        QShortcut(QKeySequence("Esc"), card, self.find_bar.close_bar,
+                  context=Qt.WidgetWithChildrenShortcut)
         return card
 
     def _build_output_card(self):
@@ -674,25 +828,51 @@ class ScriptApp(QWidget):
         if self._staff:
             self.set_staff(False)
             return
-        cfg = auth.read_config()
-        if not auth.has_password(cfg):
-            QMessageBox.information(self, "Staff mode",
-                                    "No staff password is set. Set one from the "
-                                    "dashboard's mode button first.")
+        server = connection.server_address()
+        try:
+            if not auth.password_is_set(server):
+                QMessageBox.information(self, "Staff mode",
+                                        "No staff password is set. Set one from the "
+                                        "dashboard's mode button first.")
+                return
+            password, ok = QInputDialog.getText(self, "Staff Access", "Enter staff password:",
+                                                QLineEdit.Password)
+            if not ok:
+                return
+            accepted = auth.verify(server, password)
+        except auth.AuthError as e:
+            QMessageBox.warning(self, "Staff mode", str(e))
             return
-        password, ok = QInputDialog.getText(self, "Staff Access", "Enter staff password:",
-                                            QLineEdit.Password)
-        if not ok:
-            return
-        if auth.verify_password(password, cfg):
+        if accepted:
             self.set_staff(True)
         else:
             QMessageBox.warning(self, "Staff mode", "Incorrect password.")
 
     # ── scripts drawer ──────────────────────────────────────────────────────
     def scripts_folder(self):
-        """The configured scripts folder (``gui.scripts_dir``), or None."""
+        """The scripts folder chosen here, or else configured on the server, or None."""
         return lib.scripts_dir(runtime_main_config())
+
+    def choose_scripts_folder(self):
+        """Ask for the scripts folder to use on this computer."""
+        start = self.scripts_folder()
+        if not start or not os.path.isdir(start):
+            start = os.path.expanduser("~")
+        folder = QFileDialog.getExistingDirectory(self, "Choose the scripts folder", start)
+        return self.set_scripts_folder(folder) if folder else False
+
+    def set_scripts_folder(self, folder):
+        """Use *folder* from now on, on this computer; None for the server's setting."""
+        try:
+            connection.save_scripts_dir(folder)
+        except OSError as e:
+            QMessageBox.warning(self, "Scripts folder", f"The choice could not be saved: {e}")
+            return False
+        self._expanded.clear()
+        self.refresh_scripts(force=True)
+        self.refresh_functions()
+        self._update_snippet_buttons()
+        return True
 
     def snippets_folder(self):
         """The user's snippets folder (``<scripts_dir>/snippets``), or None."""
@@ -780,13 +960,13 @@ class ScriptApp(QWidget):
         finally:
             self._rebuilding = False
 
+        self.server_folder_btn.setVisible(connection.saved_scripts_dir() is not None)
         if folder is None:
             self.scripts_card.note_label.setText("not set")
-            self.folder_label.setText('Set "scripts_dir" in the "gui" section of '
-                                      "main.json to keep scripts in one folder.")
+            self.folder_label.setText("Choose a folder to keep your scripts in.")
         else:
             self.scripts_card.note_label.setText(os.path.basename(folder) or folder)
-            missing = "" if os.path.isdir(folder) else "\n(created on first save)"
+            missing = "" if os.path.isdir(folder) else "\n(not on this computer; created on first save)"
             self.folder_label.setText(folder + missing)
 
         if current_data:
@@ -1135,7 +1315,7 @@ class ScriptApp(QWidget):
                 placeholder = "(connect to the server to list motors)"
             elif not entries and group == lib.USER_GROUP:
                 placeholder = ("(select code, then New snippet…)" if self.snippets_folder()
-                               else "(set gui.scripts_dir in main.json)")
+                               else "(choose a scripts folder first)")
             if placeholder:
                 child = QTreeWidgetItem([placeholder])
                 child.setFlags(Qt.NoItemFlags)
@@ -1250,8 +1430,7 @@ class ScriptApp(QWidget):
         """
         folder = self.snippets_folder()
         if folder is None:
-            raise ValueError('No scripts folder: set "scripts_dir" in the "gui" '
-                             "section of main.json.")
+            raise ValueError('No scripts folder: use "Choose folder…" in the Scripts panel.')
         name = lib.snippet_filename(title)
         if name is None:
             raise ValueError("Give the snippet a name with at least one letter or digit.")
@@ -1345,7 +1524,8 @@ class ScriptApp(QWidget):
             if host in ("*", "0.0.0.0", "::"):
                 host = "127.0.0.1"
             return host, int(port)
-        return lib.server_endpoint(runtime_main_config())
+        address = connection.server_address()
+        return address.host, address.port
 
     def run_script(self):
         """Save the script, check its syntax and run it.  True if it started."""
@@ -1586,18 +1766,22 @@ class ScriptApp(QWidget):
 # ════════════════════════════════════════════════════════════════════════════
 def main():
     from PySide6.QtWidgets import QApplication
+    from pystxmcontrol.gui.dashboard.server_dialog import ensure_server_known
     from PySide6.QtGui import QIcon
-    app = QApplication(sys.argv)
+    args = connection.take_server_option()
+    app = QApplication(sys.argv[:1] + args)
     icon = os.path.join(_ICONS_DIR, "pystxmcontrol_icon.png")
     if os.path.isfile(icon):
         app.setWindowIcon(QIcon(icon))
     app.setApplicationName("STXM Control — Scripts")
+    ensure_server_known()
+    connection.fetch_config()       # the scripts folder is the server's setting
     w = ScriptApp()
     w.setWindowTitle("STXM Scripts")
     w.resize(1600, 1000)
     w.show()
-    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
-        w.open_script(sys.argv[1])
+    if args and os.path.isfile(args[0]):
+        w.open_script(args[0])
     sys.exit(app.exec())
 
 

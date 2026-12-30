@@ -6,7 +6,7 @@ passively monitors a running scan and reacts to anomalies, the task agent active
 plans and executes multi-step workflows in response to high-level user goals entered
 in natural language.
 
-Enable it by setting `task_agent.enabled = true` in `config/main.json`.
+Enable it by setting `task_agent.enabled = true` in `/etc/stxm/main.json`.
 
 ---
 
@@ -248,7 +248,7 @@ Agent: move_motor(axis="SampleX", pos=10)
 
 ## Configuration
 
-All settings live under `task_agent` in `config/main.json`:
+All settings live under `task_agent` in `/etc/stxm/main.json`:
 
 ```json
 "task_agent": {
@@ -282,7 +282,7 @@ works without code changes.
 
 The test sample generator (`utils/test_sample.py`) supports a `"particles"` sample
 type for end-to-end agent testing without beam.  Set `simulation.sample_type` in
-`config/main.json`:
+`/etc/stxm/main.json`:
 
 ```json
 "simulation": {

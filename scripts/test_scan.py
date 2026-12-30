@@ -1,10 +1,9 @@
 import os, asyncio, threading, json, sys
 from pystxmcontrol.controller.controller import controller
 from pystxmcontrol.controller.scans import derived_ptychography_image
-BASEPATH = sys.prefix
-config_file = os.path.join(BASEPATH,'pystxmcontrol_cfg/main.json')
+from pystxmcontrol.config_paths import config_file
 scan_type = "Ptychography Image"
-scan = json.loads(open(config_file).read())["lastScan"][scan_type]
+scan = json.loads(open(config_file("main.json")).read())["lastScan"][scan_type]
 
 def monitor():
     # subscribe to the frameserver

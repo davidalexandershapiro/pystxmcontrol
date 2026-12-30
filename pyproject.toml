@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pystxmcontrol"
-version = "1.1.1"
+version = "1.2.0"
 description = "Control system for scanning transmission X-ray microscopy (STXM)"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 license = "BSD-3-Clause"
 license-files = ["LICENSE.txt"]
 authors = [
@@ -19,25 +19,18 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering",
 ]
 
 dependencies = [
     "numpy",
-    "pyusb",
-    "python-usbtmc",
-    "pylibftdi",
-    "pyvisa-py",
     "scipy",
     "scikit-image",
     "tifffile",
     "pyqtdarktheme",
-    "pyepics",
-    "pyserial",
     "pyzmq",
     "PySide6",
     "matplotlib",
@@ -46,7 +39,6 @@ dependencies = [
     "python-dotenv",
     "opencv-python-headless",
     "scikit-learn",
-    "PIPython",
     "reportlab",
     "markdown",
     "anthropic",
@@ -57,6 +49,17 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# What the drivers need, so only the computer that runs the server. pip installs it when
+# asked (pip install .[hardware]); uv by default, through the group below.
+hardware = [
+    "pyusb",
+    "python-usbtmc",
+    "pylibftdi",
+    "pyvisa-py",
+    "pyepics",
+    "pyserial",
+    "PIPython",
+]
 dev = [
     "pytest>=7.0",
     "pytest-cov",
@@ -71,9 +74,28 @@ docs = [
 ]
 # The MCP server's SDK (mcp) is now a core dependency; this empty extra keeps
 # `pip install .[mcp]` working. stxmkit_core (the scan-file reader, which replaced
-# pystxm_core) is a git dependency installed separately (see the stxmkit-core
-# install step in docker/Dockerfile), so it is not listed here.
+# pystxm_core) is in a private repository and is installed separately (see README.md and
+# the stxmkit-core install step in docker/Dockerfile), so it is not listed here.
 mcp = []
+
+[dependency-groups]
+# On by default, so that nobody sets up a server without it by forgetting an option.
+# A computer that only runs the dashboard leaves it out: uv sync --no-group hardware
+hardware = ["pystxmcontrol[hardware]"]
+
+[tool.uv]
+default-groups = ["hardware"]
+# The newest Python that uv.lock covers.
+environments = ["python_version < '3.15'"]
+# 0.1.7 is what pip installs on 3.12 and later. 2.x says it does not support them, which
+# uv, unlike pip, does not take into account.
+#
+# PySide6 6.9.3 is the last that runs on Ubuntu 20.04 (glibc 2.31), and does not support
+# Python 3.14.  Computers that old have to use Python 3.12 or 3.13.
+constraint-dependencies = [
+    "pyqtdarktheme==0.1.7",
+    "PySide6==6.9.3; python_version < '3.14'",
+]
 
 [project.urls]
 Homepage = "https://github.com/davidalexandershapiro/pystxmcontrol"
@@ -94,20 +116,13 @@ where = ["."]
 include = ["pystxmcontrol*"]
 
 [tool.setuptools.package-data]
+# Templates only. The live configuration is never installed or replaced by pip: see
+# pystxmcontrol/config_paths.py.
+"pystxmcontrol" = ["config_templates/*"]
 "pystxmcontrol.utils" = ["data/*.csv"]
 "pystxmcontrol.gui" = ["icons/*"]
 "pystxmcontrol.gui.dashboard" = ["script_templates/*.py"]
 "pystxmcontrol.mcp" = ["skills/*.md"]
-
-[tool.setuptools.data-files]
-"pystxmcontrol_cfg" = [
-    "config/daq.json",
-    "config/main.json",
-    "config/motor.json",
-    "config/scan.json",
-    "config/log.txt",
-    "config/xeryon_default.txt",
-]
 
 [tool.black]
 line-length = 100

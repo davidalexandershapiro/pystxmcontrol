@@ -318,9 +318,8 @@ def main(argv=None):
 
     data_dir = a.data_dir
     if data_dir is None and a.db is None:
-        import sys
-        cfg = os.path.join(sys.prefix, "pystxmcontrol_cfg", "main.json")
-        with open(cfg) as f:
+        from pystxmcontrol.config_paths import config_file
+        with open(config_file("main.json")) as f:
             data_dir = json.load(f)["server"]["data_dir"]
     db = OrbitDatabase(data_dir=data_dir, db_path=a.db)
     if a.cmd == "import":

@@ -35,6 +35,7 @@ fi
 # Find the main.json config file
 # Try common locations
 CONFIG_PATHS=(
+    "${PYSTXM_CFG_DIR:-/etc/stxm}/main.json"
     "/opt/miniconda3/envs/stxm/pystxmcontrol_cfg/main.json"
     "$HOME/.config/pystxmcontrol/main.json"
     "/etc/pystxmcontrol/main.json"

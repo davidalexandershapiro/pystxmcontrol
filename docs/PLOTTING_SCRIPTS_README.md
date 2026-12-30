@@ -102,10 +102,11 @@ Plots server command activity for a given day.
 ## Configuration
 
 The scripts automatically search for `main.json` in the following locations (in order):
-1. `/opt/miniconda3/envs/stxm/pystxmcontrol_cfg/main.json`
-2. `$HOME/.config/pystxmcontrol/main.json`
-3. `/etc/pystxmcontrol/main.json`
-4. `$CONDA_PREFIX/pystxmcontrol_cfg/main.json`
+1. `$PYSTXM_CFG_DIR/main.json` if that is set, else `/etc/stxm/main.json`
+2. `/opt/miniconda3/envs/stxm/pystxmcontrol_cfg/main.json`
+3. `$HOME/.config/pystxmcontrol/main.json`
+4. `/etc/pystxmcontrol/main.json`
+5. `$CONDA_PREFIX/pystxmcontrol_cfg/main.json`
 
 The database path is read from `server.data_dir` in the configuration file.
 

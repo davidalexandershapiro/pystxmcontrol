@@ -8,29 +8,21 @@ over the wire, while these read the same files directly for the local GUI.
 """
 
 import os
-import sys
-import json
 
 import numpy as np
+
+from pystxmcontrol import connection
 
 
 # ── last recorded scan (startup image) ───────────────────────────────────────
 def runtime_main_config():
-    """The server's runtime main.json (sys.prefix copy first, repo copy as a
-    fallback) — the same file the server and _maybe_connect_controller read."""
-    for path in (os.path.join(sys.prefix, "pystxmcontrol_cfg", "main.json"),
-                 os.path.join(os.path.dirname(__file__), "..", "..", "..", "config",
-                              "main.json")):
-        try:
-            with open(path, encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            continue
-    return {}
+    """The instrument's ``main_config``, as the connected server reports it.  Before a
+    connection it is this machine's own ``main.json`` if it is the server, else ``{}``."""
+    return connection.main_config()
 
 
 def instrument_identity():
-    """``(instrument, beamline)`` for the window title and the header, from main.json.
+    """``(instrument, beamline)`` for the window title and the header.
 
     Two different fields, deliberately: ``server.name`` is this instrument ("COSMIC
     STXM") and is what mainwindow_mvc already titles its window with, while

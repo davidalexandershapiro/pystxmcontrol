@@ -8,7 +8,9 @@ import os, sys
 import json
 from threading import Lock
 
-SETTINGS_FILENAME = os.path.join(sys.prefix,'pystxmcontrol_cfg/xeryon_default.txt')
+from pystxmcontrol.config_paths import config_file
+
+SETTINGS_FILENAME = config_file("xeryon_default.txt")
 LIBRARY_VERSION = "v1.5"
 
 # DEBUG MODE

@@ -7,10 +7,11 @@ from pystxmcontrol.gui.motor_panel import MotorPanelWindow
 from pystxmcontrol.gui.analysis_widget import Analysis2Widget
 from pystxmcontrol.gui.beamline_panel import BeamlinePanelWindow
 from pystxmcontrol.controller.beamline_database import BeamlineDatabaseClient
+from pystxmcontrol.controller import staff_auth
+from pystxmcontrol import connection
 from PySide6 import QtWidgets, QtCore, QtGui
 import shiboken6
 import os
-import sys
 import pyqtgraph as pg
 import numpy as np
 import qdarktheme
@@ -214,9 +215,8 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         # Track the scan type of the image currently displayed (used to detect mismatches)
         self._displayed_scan_type: str | None = None
         
-        # Load main.json from local disk as a fallback (independent of server
-        # connection, e.g. when the server is unreachable).
-        self._local_main_config = self._read_main_config_from_disk()
+        # What is known before connecting: this machine's own config if it is the server.
+        self._local_main_config = connection.main_config()
 
         # Initialize the controller
         if self.controller.initialize_client():
@@ -2863,14 +2863,7 @@ class MainWindowMVC(QtWidgets.QMainWindow):
     """
 
     def _load_gui_theme(self):
-        try:
-            import json
-            cfg_path = os.path.join(sys.prefix, 'pystxmcontrol_cfg/main.json')
-            with open(cfg_path) as f:
-                cfg = json.load(f)
-            return cfg.get("gui", {}).get("theme", "light")
-        except Exception:
-            return "light"
+        return connection.main_config().get("gui", {}).get("theme", "light")
 
     def set_light_theme(self):
         """Set light theme."""
@@ -3062,16 +3055,6 @@ class MainWindowMVC(QtWidgets.QMainWindow):
             widget.widget.deleteLater()
             current_count -= 1
             
-    def _read_main_config_from_disk(self) -> dict:
-        """Read main.json from disk without requiring a server connection."""
-        try:
-            import sys, json, os
-            path = os.path.join(sys.prefix, 'pystxmcontrol_cfg', 'main.json')
-            with open(path) as f:
-                return json.load(f)
-        except Exception:
-            return {}
-
     def _motors_for_scan_type(self, scan_type: str):
         """Return (x_motor, y_motor) for *scan_type* from scan.json (scanConfig).
 
@@ -4177,89 +4160,56 @@ class MainWindowMVC(QtWidgets.QMainWindow):
     # Staff password helpers
     # ------------------------------------------------------------------
 
-    def _staff_config_path(self):
-        import sys, os
-        return os.path.join(sys.prefix, 'pystxmcontrol_cfg', 'main.json')
+    def _staff_server(self):
+        client = self.controller.client
+        return connection.ServerAddress(client.server_address, client.command_port)
 
-    def _read_main_json(self):
-        import json
-        try:
-            with open(self._staff_config_path()) as f:
-                return json.load(f)
-        except Exception:
-            return {}
-
-    def _write_main_json(self, data: dict):
-        import json
-        try:
-            with open(self._staff_config_path(), 'w') as f:
-                json.dump(data, f, indent=4)
-        except Exception as e:
-            self.show_error_message(f"Could not save config: {e}")
-
-    def _hash_password(self, password: str, salt: bytes) -> str:
-        import hashlib
-        return hashlib.pbkdf2_hmac('sha256', password.encode(), salt, 260000).hex()
+    def _prompt_password(self, title, text):
+        value, ok = QtWidgets.QInputDialog.getText(
+            self, title, text, QtWidgets.QLineEdit.Password)
+        return value if ok else None
 
     def _check_staff_password(self) -> bool:
-        """Prompt for the staff password. Returns True if authenticated."""
-        import os, hashlib
-        cfg = self._read_main_json()
-        stored_hash = cfg.get('staff_password_hash')
-        stored_salt = cfg.get('staff_password_salt')
-
-        if not stored_hash:
-            # No password set yet — prompt to create one
-            reply = QtWidgets.QMessageBox.question(
-                self, "Staff Password",
-                "No staff password is set. Set one now?",
-                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No
-            )
-            if reply == QtWidgets.QMessageBox.Yes:
+        """Prompt for the staff password, which the server checks. True if it is right."""
+        server = self._staff_server()
+        try:
+            if not staff_auth.password_is_set(server):
+                reply = QtWidgets.QMessageBox.question(
+                    self, "Staff Password",
+                    "No staff password is set. Set one now?",
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No
+                )
+                if reply != QtWidgets.QMessageBox.Yes:
+                    return False
                 self.set_staff_password()
-                # Re-read after setting
-                cfg = self._read_main_json()
-                stored_hash = cfg.get('staff_password_hash')
-                stored_salt = cfg.get('staff_password_salt')
-                if not stored_hash:
-                    return False  # User cancelled set
-            else:
-                return False
-
-        password, ok = QtWidgets.QInputDialog.getText(
-            self, "Staff Access", "Enter staff password:",
-            QtWidgets.QLineEdit.Password
-        )
-        if not ok or not password:
+                if not staff_auth.password_is_set(server):
+                    return False
+            password = self._prompt_password("Staff Access", "Enter staff password:")
+            return staff_auth.verify(server, password)
+        except staff_auth.AuthError as e:
+            self.show_error_message(str(e))
             return False
 
-        salt = bytes.fromhex(stored_salt)
-        return self._hash_password(password, salt) == stored_hash
-
     def set_staff_password(self):
-        """Prompt to set a new staff password and save the hash to main.json."""
-        import os
-        password, ok = QtWidgets.QInputDialog.getText(
-            self, "Set Staff Password", "Enter new staff password:",
-            QtWidgets.QLineEdit.Password
-        )
-        if not ok or not password:
+        """Prompt for a new staff password and store it on the server."""
+        server = self._staff_server()
+        title = "Set Staff Password"
+        try:
+            current = None
+            if staff_auth.password_is_set(server):
+                current = self._prompt_password(title, "Enter the current staff password:")
+                if not current:
+                    return
+            password = self._prompt_password(title, "Enter new staff password:")
+            if not password:
+                return
+            if self._prompt_password(title, "Confirm new staff password:") != password:
+                QtWidgets.QMessageBox.warning(self, "Staff Password", "Passwords do not match.")
+                return
+            staff_auth.change(server, password, current)
+        except staff_auth.AuthError as e:
+            self.show_error_message(str(e))
             return
-
-        confirm, ok = QtWidgets.QInputDialog.getText(
-            self, "Set Staff Password", "Confirm new staff password:",
-            QtWidgets.QLineEdit.Password
-        )
-        if not ok or confirm != password:
-            QtWidgets.QMessageBox.warning(self, "Staff Password", "Passwords do not match.")
-            return
-
-        salt = os.urandom(32)
-        hashed = self._hash_password(password, salt)
-        cfg = self._read_main_json()
-        cfg['staff_password_hash'] = hashed
-        cfg['staff_password_salt'] = salt.hex()
-        self._write_main_json(cfg)
         QtWidgets.QMessageBox.information(self, "Staff Password", "Staff password updated.")
 
     def _activate_staff(self):

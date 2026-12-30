@@ -1,6 +1,7 @@
 """The rules behind the Scripts tab, with no Qt import (unit-tested in tests/).
 
-* where scripts live: the folder named by ``gui.scripts_dir`` in main.json, plus the
+* where scripts live: the folder chosen on this computer, else the one named by
+  ``gui.scripts_dir`` in the server's main.json, plus the
   example templates shipped in ``script_templates/``;
 * what the Functions drawer offers: the user's own snippets (``.py`` files in
   ``<scripts_dir>/snippets``), every public ``scripter`` method, a handful of
@@ -21,6 +22,7 @@ import re
 import sys
 from dataclasses import dataclass
 
+from pystxmcontrol import connection
 from pystxmcontrol.controller import scripter as scripter_module
 from pystxmcontrol.controller.scan_model import ScanModel
 from pystxmcontrol.controller.script_runner import EXIT_INTERRUPTED
@@ -31,12 +33,13 @@ RUNNER_MODULE = "pystxmcontrol.controller.script_runner"
 
 # ── where scripts live ──────────────────────────────────────────────────────
 def scripts_dir(cfg):
-    """The scripts folder named by ``gui.scripts_dir`` in main.json, or None if unset.
+    """The scripts folder: the one chosen on this computer ("Choose folder…"), else
+    ``gui.scripts_dir`` in the server's main.json.  None if neither is set.
 
     ``~`` and environment variables are expanded.  The folder need not exist yet; it
     is created on the first save into it.
     """
-    path = ((cfg or {}).get("gui") or {}).get("scripts_dir")
+    path = connection.saved_scripts_dir() or ((cfg or {}).get("gui") or {}).get("scripts_dir")
     if not path or not str(path).strip():
         return None
     return os.path.abspath(os.path.expandvars(os.path.expanduser(str(path).strip())))
@@ -209,23 +212,6 @@ def folder_signature(directory):
 
 
 # ── launching ───────────────────────────────────────────────────────────────
-def server_endpoint(cfg):
-    """``(host, port)`` of the command server from main.json's ``server`` section.
-
-    Wildcard bind addresses map to loopback, as in the dashboard's own connection.
-    Falls back to the scripter's defaults when unset.
-    """
-    srv = (cfg or {}).get("server") or {}
-    host = srv.get("stxm_address") or scripter_module.DEFAULT_HOST
-    if host in ("*", "0.0.0.0", "::"):
-        host = "127.0.0.1"
-    try:
-        port = int(srv.get("command_port"))
-    except (TypeError, ValueError):
-        port = scripter_module.DEFAULT_PORT
-    return host, port
-
-
 def runner_command(script_path, python=None):
     """``(program, args)`` that run *script_path* under ``script_runner``, unbuffered."""
     return (python or sys.executable,

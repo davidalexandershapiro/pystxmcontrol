@@ -217,7 +217,9 @@ unlocks staff controls elsewhere in the dashboard.
 
 ## Where scripts live
 
-Set `scripts_dir` in the `gui` section of `main.json`:
+Click **Choose folder…** in the Scripts drawer. The choice applies to you on this
+computer only, and is remembered. **Use server's** goes back to the instrument's default,
+which is `scripts_dir` in the `gui` section of the server's `main.json`:
 
 ```json
 "gui": {
@@ -225,14 +227,14 @@ Set `scripts_dir` in the `gui` section of `main.json`:
 }
 ```
 
-`~` and environment variables are expanded. The folder is created on the first save
+`~` and environment variables are expanded, on the computer running the dashboard. The folder is created on the first save
 into it. The **Folder** section of the drawer shows the folder as a tree: sub-folders
 first, then its `.py` files. Click a sub-folder's arrow (or double-click it) to open it,
 and double-click a script to open it in the editor. Open sub-folders stay open and update
 as files are added. The `snippets/` and `agent/` folders aren't shown in the tree, since
 they appear in the Functions drawer and under **Agent drafts**. **Save As…** and
 **Open…** start in the folder selected in the drawer, or beside the script you are
-editing. With `scripts_dir` unset, the drawer says so and you can still use
+editing. With no folder set, the drawer says so and you can still use
 **Save As…** to save anywhere.
 
 The **Examples** section holds scripts shipped with pystxmcontrol (an image scan, a
@@ -249,8 +251,8 @@ in the Scripts drawer under **Agent drafts** and opens in the editor. If you hav
 changes or a script is running, the draft is listed but not opened.
 
 The agent never runs scripts. Read the draft, change it if needed, and run it yourself.
-To keep a draft with your own scripts, use **Save As…**. Without `scripts_dir`
-configured, the agent gives you the script in its reply instead.
+To keep a draft with your own scripts, use **Save As…**. Without a scripts
+folder, the agent gives you the script in its reply instead.
 
 Claude Code, or any other client of the pystxmcontrol MCP server, follows the same
 steps with the same guide and checker (`get_scripting_guide`, `check_script`). It writes
@@ -271,6 +273,13 @@ indent step.
 | Ctrl+S | Save |
 | Ctrl+R | Save and run |
 | Ctrl+/ | Comment or uncomment the selected lines |
+| Ctrl+F | Find in the script, starting with the selected text if there is any |
+| Enter or F3 | Next match (Enter while typing in the find bar) |
+| Shift+Enter or Shift+F3 | Previous match |
+| Esc | Close the find bar |
+
+The find bar highlights every match and wraps around at the ends of the script. It
+ignores case unless **Match case** is ticked. It also works in User mode.
 
 ## Running
 

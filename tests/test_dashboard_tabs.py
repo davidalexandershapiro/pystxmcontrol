@@ -1,6 +1,9 @@
 """Configurable top-level tabs (main.json ``gui.tabs``; see ``dashboard.tabs``)."""
 
+from types import SimpleNamespace
+
 import pytest
+from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QWidget
 
 from pystxmcontrol.gui.dashboard import mainwindow as mwd
@@ -105,8 +108,27 @@ def test_script_run_state_finds_the_scripts_tab(window):
     assert window.nav_grp.button(4).text() == "Scripts"
 
 
-def test_going_live_hands_custom_tabs_the_controller(window, monkeypatch):
-    sentinel = object()
+def test_the_agent_tab_goes_live(qapp):
+    """Built without a server it is disabled; it must not stay so until a restart."""
+    from pystxmcontrol.gui.dashboard.agent_app import AgentApp
+    from pystxmcontrol.gui.models.logbook_model import LogbookModel
+
+    class Live(QObject):
+        task_agent_status = Signal(str)
+        task_agent_done = Signal(str)
+        task_agent_running = Signal(bool)
+
+    app = AgentApp()
+    assert not app._input.isEnabled()
+    controller, logbook = Live(), LogbookModel()
+    app.set_controller(controller, logbook)
+    assert app._input.isEnabled() and app.logbook._model is logbook
+    controller.task_agent_running.emit(True)
+    assert app._task_running
+
+
+def test_going_live_hands_the_other_tabs_the_controller(window, monkeypatch, tmp_path):
+    sentinel = SimpleNamespace()
     monkeypatch.setattr(mwd.MainWindowDashboard, "_maybe_connect_controller",
                         lambda self, live: sentinel)
     for name in ("_adopt_server_config", "_rebuild_acquisition_view",
@@ -114,6 +136,12 @@ def test_going_live_hands_custom_tabs_the_controller(window, monkeypatch):
                  "_prefill_from_last_scan", "_on_scan_type"):
         monkeypatch.setattr(mwd.MainWindowDashboard, name, lambda self, *a: None)
     monkeypatch.setattr(window.script_app, "refresh_functions", lambda: None)
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setattr("pystxmcontrol.connection._server_config",
+                        {"server": {"data_dir": str(data)}})
     window._go_live()
     assert window.custom_apps["dummy"].live_controller is sentinel
+    assert window.browser_app.controller is sentinel
+    assert window.browser_app._root_dir == str(data)       # the server's folder
     window.controller = None

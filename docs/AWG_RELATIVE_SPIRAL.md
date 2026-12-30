@@ -48,7 +48,7 @@ For simple moves the driver behaves exactly like `derivedPiezo`. Only
 
 ## Required config
 
-The repo's `config/motor.json` is the live MCL beamline config and is **not** modified. To
+The repo's `pystxmcontrol/config_templates/motor.json` is the live MCL beamline config and is **not** modified. To
 enable the AWG relative spiral, wire the following (leaf `units=1.0`/`offset=0.0` is required
 so the nPoint centre and the trajectory arrays share one micron frame).
 

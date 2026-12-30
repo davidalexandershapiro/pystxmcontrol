@@ -6,7 +6,6 @@ This demonstrates how to use the refactored MVC components.
 
 import sys
 import os
-import json
 import logging
 import faulthandler
 faulthandler.enable()   # print Python traceback to stderr on SIGSEGV/SIGFPE
@@ -22,6 +21,7 @@ logging.basicConfig(
 import qdarktheme
 from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QIcon, QFont
+from pystxmcontrol import connection
 from pystxmcontrol.gui.mainwindow_mvc import MainWindowMVC
 from pystxmcontrol.gui.splash import show_splash, finish_splash
 
@@ -61,14 +61,8 @@ def _apply_sans_font(app, scale=_DEFAULT_FONT_SCALE):
 
 
 def _load_gui_cfg():
-    """Return the ``gui`` section of the runtime main.json (empty on failure)."""
-    try:
-        cfg_path = os.path.join(sys.prefix, 'pystxmcontrol_cfg/main.json')
-        with open(cfg_path) as f:
-            cfg = json.load(f)
-        return cfg.get("gui", {})
-    except Exception:
-        return {}
+    """This machine's ``gui`` settings, if it is the server (nothing is connected yet)."""
+    return connection.main_config().get("gui", {})
 
 
 def main():

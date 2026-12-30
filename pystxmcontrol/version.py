@@ -26,7 +26,6 @@ import functools
 import json
 import os
 import subprocess
-import sys
 
 PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 STAMP_NAME = "_build_info.json"
@@ -110,33 +109,16 @@ def same_version(a, b):
     return a.get("version") == b.get("version")
 
 
-def _ask_server(timeout_ms=2000):
+def _ask_server():
     """The running server's version, as one line of text."""
-    import zmq
-    path = os.path.join(sys.prefix, "pystxmcontrol_cfg", "main.json")
+    from pystxmcontrol import connection
+    address = connection.server_address()
     try:
-        with open(path) as f:
-            server = json.load(f)["server"]
-        endpoint = "tcp://%s:%s" % (server.get("stxm_address", "127.0.0.1"),
-                                    server["command_port"])
-    except (OSError, ValueError, KeyError) as e:
-        return f"unknown (could not read {path}: {e})"
-    context = zmq.Context()
-    sock = context.socket(zmq.REQ)
-    sock.setsockopt(zmq.LINGER, 0)
-    try:
-        sock.connect(endpoint)
-        sock.send_pyobj({"command": "getStatus"})
-        if not sock.poll(timeout_ms):
-            return f"no answer from {endpoint}"
-        info = sock.recv_pyobj().get("version")
-        return (f"{info['version']} at {endpoint}" if info else
-                f"not reported by {endpoint} (older than version reporting)")
-    except zmq.ZMQError as e:
-        return f"unknown ({endpoint}: {e})"
-    finally:
-        sock.close()
-        context.term()
+        info = connection.ask(address, {"command": "getStatus"}).get("version")
+    except (TimeoutError, ConnectionError) as e:
+        return str(e)
+    return (f"{info['version']} at {address}" if info else
+            f"not reported by {address} (older than version reporting)")
 
 
 def main():

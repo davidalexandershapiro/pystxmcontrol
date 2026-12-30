@@ -8,24 +8,17 @@ in the Browser tab automatically loads it in the Analysis tab.
 """
 
 import sys
-import os
-import json
 
 import qdarktheme
 from PySide6 import QtWidgets, QtCore
 
+from pystxmcontrol import connection
 from pystxmcontrol.gui.data_browser_widget import DataBrowserWidget
 from pystxmcontrol.gui.analysis_widget import Analysis2Widget
 
 
 def _load_gui_theme() -> str:
-    try:
-        cfg_path = os.path.join(sys.prefix, 'pystxmcontrol_cfg/main.json')
-        with open(cfg_path) as f:
-            cfg = json.load(f)
-        return cfg.get("gui", {}).get("theme", "light")
-    except Exception:
-        return "light"
+    return connection.main_config().get("gui", {}).get("theme", "light")
 
 
 class BrowserAnalysisWindow(QtWidgets.QMainWindow):

@@ -11,7 +11,7 @@ the tracked positions are offered for approval into the orbit database.
 series.json::
 
     {
-      "server": {"host": "131.243.73.81", "port": 9999},     # default: main.json
+      "server": {"host": "131.243.73.81", "port": 9999},     # default: see pystxmcontrol.connection
       "sample": {"label": "Al2O3-NiFe"},                     # or {"sample_id": 7}
       "anchors": [                                           # recorded into the database
         {"angle": 0.0,  "coarse_y": 209.0, "sample_x": -85.0, "zone_plate_z": -9730.0,
@@ -36,10 +36,10 @@ well as any listed here.
 
 import argparse
 import json
-import os
 import sys
 import threading
 
+from pystxmcontrol.connection import server_address
 from pystxmcontrol.controller.orbit_anchor import AnchorSession
 from pystxmcontrol.controller.orbit_database import OrbitDatabaseClient
 from pystxmcontrol.controller.tilt_series import (
@@ -51,10 +51,8 @@ def _server_address(spec: dict):
     server = spec.get("server") or {}
     if server.get("host"):
         return server["host"], int(server.get("port", 9999))
-    cfg_path = os.path.join(sys.prefix, "pystxmcontrol_cfg", "main.json")
-    with open(cfg_path) as f:
-        main = json.load(f)["server"]
-    return main["stxm_address"], int(main.get("command_port", 9999))
+    address = server_address()
+    return address.host, address.port
 
 
 def _connect(spec):

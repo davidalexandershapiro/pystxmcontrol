@@ -1725,8 +1725,8 @@ class MainController(QObject):
 class _ScriptsTabSink:
     """Hands the scripts the task agent writes to the Scripts tab (see agent_ports).
 
-    Drafts go in ``<scripts_dir>/agent``, read from main.json on every save so a folder
-    configured after startup is picked up.  ``saved`` runs on the agent's thread; the
+    Drafts go in ``<scripts_dir>/agent``, looked up on every save so a folder
+    chosen after startup is picked up.  ``saved`` runs on the agent's thread; the
     signal is queued across to the GUI thread.
     """
 

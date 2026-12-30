@@ -12,7 +12,8 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QCoreApplication  # noqa: E402
+from PySide6.QtCore import QCoreApplication, Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from pystxmcontrol.gui.dashboard import script_app as sa  # noqa: E402
@@ -149,6 +150,84 @@ class TestDrawers:
         app.insert_entry("snippet.scan_definition")
         text = app.editor.toPlainText()
         assert "x_range=7.5" in text and "from the Acquisition tab" in text
+
+
+class TestEditorShortcuts:
+    """Real key presses, so the shortcuts' wiring is covered too."""
+
+    TEXT = "scan = 1\nx = 2\nScan = 3\nprint(scan)\n"
+
+    def _shown(self, qapp, staff=True, text=TEXT):
+        app = _app(qapp, staff=staff)
+        app.show()
+        app.activateWindow()
+        assert QTest.qWaitForWindowActive(app)
+        app.editor.setPlainText(text)
+        app.editor.setFocus()
+        return app
+
+    def _find(self, app, text):
+        QTest.keyClick(app.editor, Qt.Key_F, Qt.ControlModifier)
+        assert app.find_bar.isVisible()
+        app.find_bar.field.setText(text)
+
+    def _at(self, app):
+        c = app.editor.textCursor()
+        return c.blockNumber() + 1, c.selectedText(), app.find_bar.count_label.text()
+
+    def test_comment_toggles_the_selected_lines(self, qapp, folder):
+        text = "def f():\n    a = 1\n\n    b = 2\n"
+        app = self._shown(qapp, text=text)
+        app.editor.selectAll()
+        QTest.keyClick(app.editor, Qt.Key_Slash, Qt.ControlModifier)
+        assert app.editor.toPlainText() == "# def f():\n    # a = 1\n\n    # b = 2\n"
+        QTest.keyClick(app.editor, Qt.Key_Slash, Qt.ControlModifier)
+        assert app.editor.toPlainText() == text
+
+    def test_find_steps_through_matches_and_wraps(self, qapp, folder):
+        app = self._shown(qapp)
+        self._find(app, "scan")
+        field = app.find_bar.field
+        assert self._at(app) == (1, "scan", "1 of 3")
+        QTest.keyClick(field, Qt.Key_Return)
+        assert self._at(app) == (3, "Scan", "2 of 3")
+        QTest.keyClick(field, Qt.Key_F3)
+        assert self._at(app) == (4, "scan", "3 of 3")
+        QTest.keyClick(field, Qt.Key_Return)
+        assert self._at(app) == (1, "scan", "1 of 3")
+        QTest.keyClick(field, Qt.Key_Return, Qt.ShiftModifier)
+        assert self._at(app) == (4, "scan", "3 of 3")
+        assert app.editor.toPlainText() == self.TEXT
+
+    def test_match_case_and_no_matches(self, qapp, folder):
+        app = self._shown(qapp)
+        self._find(app, "Scan")
+        app.find_bar.case_box.setChecked(True)
+        assert self._at(app) == (3, "Scan", "1 of 1")
+        app.find_bar.field.setText("nothing")
+        assert app.find_bar.count_label.text() == "No matches"
+
+    def test_find_starts_with_the_selection(self, qapp, folder):
+        app = self._shown(qapp)
+        app.editor.setTextCursor(app.editor.document().find("print"))
+        QTest.keyClick(app.editor, Qt.Key_F, Qt.ControlModifier)
+        assert app.find_bar.field.text() == "print"
+        assert self._at(app) == (4, "print", "1 of 1")
+
+    def test_matches_follow_edits_until_the_bar_closes(self, qapp, folder):
+        app = self._shown(qapp)
+        self._find(app, "scan")
+        app.editor.appendPlainText("scan")
+        assert len(app.editor.extraSelections()) == 5      # current line + 4 matches
+        QTest.keyClick(app.find_bar.field, Qt.Key_Escape)
+        assert app.find_bar.isHidden()
+        assert app.editor.hasFocus()
+        assert len(app.editor.extraSelections()) == 1
+
+    def test_find_works_in_user_mode(self, qapp, folder):
+        app = self._shown(qapp, staff=False)
+        self._find(app, "print")
+        assert self._at(app) == (4, "print", "1 of 1")
 
 
 class TestRunning:
@@ -377,7 +456,56 @@ class TestUserSnippets:
         monkeypatch.setattr(sa, "runtime_main_config", lambda: {})
         app = _app(qapp)
         assert not app.new_snippet_btn.isEnabled()
-        assert self._group(app, "My snippets") == ["(set gui.scripts_dir in main.json)"]
+        assert self._group(app, "My snippets") == ["(choose a scripts folder first)"]
+
+
+class TestChoosingTheFolder:
+    @pytest.fixture(autouse=True)
+    def own_settings(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "settings"))
+        monkeypatch.setenv("APPDATA", str(tmp_path / "settings"))
+
+    def _names(self, app):
+        return [i.text(0) for i in _tree_items(app)]
+
+    def test_the_choice_replaces_the_servers_folder_and_is_remembered(
+            self, qapp, folder, tmp_path, monkeypatch):
+        (folder / "servers.py").write_text("")
+        mine = tmp_path / "mine"
+        (mine / "snippets").mkdir(parents=True)
+        (mine / "local.py").write_text("")
+        (mine / "snippets" / "my_bit.py").write_text("a = 1")
+        app = _app(qapp)
+        assert "servers.py" in self._names(app) and app.server_folder_btn.isHidden()
+        monkeypatch.setattr(sa.QFileDialog, "getExistingDirectory", lambda *a: str(mine))
+        assert app.choose_scripts_folder()
+        for each in (app, _app(qapp)):                          # now, and after a restart
+            assert "local.py" in self._names(each) and "servers.py" not in self._names(each)
+            assert each.snippets_folder() == str(mine / "snippets")
+            assert each.agent_drafts_folder() == str(mine / "agent")
+            assert not each.server_folder_btn.isHidden()
+        assert app.set_scripts_folder(None)
+        assert "servers.py" in self._names(app) and app.server_folder_btn.isHidden()
+
+    def test_works_when_the_server_names_no_folder(self, qapp, tmp_path, monkeypatch):
+        monkeypatch.setattr(sa, "runtime_main_config", lambda: {})
+        app = _app(qapp)
+        assert not app.new_snippet_btn.isEnabled()
+        app.set_scripts_folder(str(tmp_path))
+        assert app.new_snippet_btn.isEnabled()
+
+    def test_cancelling_changes_nothing(self, qapp, folder, monkeypatch):
+        app = _app(qapp)
+        monkeypatch.setattr(sa.QFileDialog, "getExistingDirectory", lambda *a: "")
+        assert app.choose_scripts_folder() is False
+        assert app.scripts_folder() == str(folder)
+
+    def test_a_folder_that_is_not_on_this_computer_is_explained(self, qapp, monkeypatch):
+        monkeypatch.setattr(sa, "runtime_main_config",
+                            lambda: {"gui": {"scripts_dir": "/home/someone/scripts"}})
+        app = _app(qapp)
+        assert "not on this computer" in app.folder_label.text()
+        assert not app.choose_folder_btn.isHidden()
 
 
 class TestAgentDrafts:

@@ -34,6 +34,8 @@ import os
 import threading
 from typing import Callable, Optional
 
+from pystxmcontrol.connection import HOST_ENV, PORT_ENV, server_address
+
 log = logging.getLogger(__name__)
 
 # Tools that run without an Approve/Decline prompt: read-only STXM MCP tools and
@@ -101,10 +103,9 @@ class SDKAgent:
 
         self._mcp_config = os.path.join(project_dir, ".mcp.json")
         self._settings = os.path.join(project_dir, ".claude", "settings.json")
-        # main.json path for the MCP server to resolve the control-server address
-        # (mirrors the env in .mcp.json; harmless if that already sets it).
-        self._main_json = os.path.join(
-            (main_config or {}).get("_prefix", os.sys.prefix), "pystxmcontrol_cfg", "main.json")
+        # The MCP server this agent starts must reach the server this GUI is on.
+        address = server_address()
+        self._server_env = {HOST_ENV: address.host, PORT_ENV: str(address.port)}
 
         self._cancel_event = threading.Event()
         self._started = False          # drives continue_conversation for multi-turn
@@ -184,7 +185,7 @@ class SDKAgent:
             system_prompt=_SYSTEM_PROMPT,
             can_use_tool=can_use_tool,
             continue_conversation=self._started,   # multi-turn continuity across run() calls
-            env={"PYSTXM_MAIN_JSON": self._main_json} if os.path.isfile(self._main_json) else {},
+            env=self._server_env,
             model=self.model,
         )
 

@@ -28,24 +28,24 @@ class derivedEnergy(motor):
         return self.calibratedPosition
 
     def moveBy(self, energy_step):
-        self.moving = True
         self.getPos()
         self.moveTo(self.position + energy_step)
-        self.moving = False
 
     def moveTo(self, energy):
         # No direct hardware access here: everything delegates to the underlying axes,
         # which honour their own (per-axis) simulation mode.
         self.moving = True
-        if abs(energy - self.position) > 50. or energy<self.position:
-            self.axes["axis1"].moveTo(energy - 1.)
-            self.axes["axis1"].moveTo(energy)
-        else:
-            self.axes["axis1"].moveTo(energy)
-        self.getPos()
-        self.axes["axis2"].moveTo(self.getZonePlateCalibration(energy))
-        self.axes["axis2"].calibratedPosition = self.calibratedPosition
-        self.moving = False
+        try:
+            if abs(energy - self.position) > 50. or energy<self.position:
+                self.axes["axis1"].moveTo(energy - 1.)
+                self.axes["axis1"].moveTo(energy)
+            else:
+                self.axes["axis1"].moveTo(energy)
+            self.getPos()
+            self.axes["axis2"].moveTo(self.getZonePlateCalibration(energy))
+            self.axes["axis2"].calibratedPosition = self.calibratedPosition
+        finally:
+            self.moving = False     # also when an axis failed, or it would seem to move forever
         self.getPos()
 
     def getPos(self):

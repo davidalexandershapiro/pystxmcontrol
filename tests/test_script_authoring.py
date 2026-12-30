@@ -287,7 +287,7 @@ class TestSaveScriptTool:
 
     def test_no_scripts_folder(self):
         out = self.toolset(_Sink(None)).save_script("s", HEADER)
-        assert out.startswith("Error: no scripts folder") and "scripts_dir" in out
+        assert out.startswith("Error: no scripts folder") and "Choose folder" in out
 
 
 class TestOtherSurfaces:

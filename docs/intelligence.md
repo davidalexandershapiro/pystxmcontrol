@@ -2,7 +2,7 @@
 
 The intelligence module adds passive anomaly monitoring and AI-assisted diagnosis to
 a running STXM session.  It lives entirely on the server side and is opt-in: nothing
-runs unless `intelligence.enabled = true` in `config/main.json`.
+runs unless `intelligence.enabled = true` in `/etc/stxm/main.json`.
 
 ---
 
@@ -140,7 +140,7 @@ turns red with a short label ("Beam Lost", "Signal Drifting", etc.).  Clicking
 
 ## Configuration
 
-All settings live under `intelligence` in `config/main.json`.
+All settings live under `intelligence` in `/etc/stxm/main.json`.
 
 ```json
 "intelligence": {
