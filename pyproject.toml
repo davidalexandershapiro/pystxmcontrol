@@ -89,7 +89,13 @@ default-groups = ["hardware"]
 environments = ["python_version < '3.15'"]
 # 0.1.7 is what pip installs on 3.12 and later. 2.x says it does not support them, which
 # uv, unlike pip, does not take into account.
-constraint-dependencies = ["pyqtdarktheme==0.1.7"]
+#
+# PySide6 6.9.3 is the last that runs on Ubuntu 20.04 (glibc 2.31), and does not support
+# Python 3.14.  Computers that old have to use Python 3.12 or 3.13.
+constraint-dependencies = [
+    "pyqtdarktheme==0.1.7",
+    "PySide6==6.9.3; python_version < '3.14'",
+]
 
 [project.urls]
 Homepage = "https://github.com/davidalexandershapiro/pystxmcontrol"

@@ -44,7 +44,7 @@ git clone https://[username]@bitbucket.org/dashapiro/pystxmcontrol.git
 cd pystxmcontrol
 uv sync --locked --inexact --python 3.12
 ```
-This creates a Python environment in the folder `.venv`, with pystxmcontrol running from the clone. `--python 3.12` chooses its Python version: 3.12 to 3.14 work, and uv downloads it if needed.
+This creates a Python environment in the folder `.venv`, with pystxmcontrol running from the clone. `--python 3.12` chooses its Python version: 3.12 to 3.14 work, and uv downloads it if needed. On Ubuntu 20.04, use 3.12 or 3.13: PySide6 for Python 3.14 needs a newer system.
 
 ### Dashboard only
 A computer that only runs the dashboard (or `stxmbrowser`, `stxmanalysis`, `stxmscripts`) does not need the hardware packages or the vendor packages below. Leave them out with
