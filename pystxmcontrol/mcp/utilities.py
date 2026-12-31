@@ -4,11 +4,12 @@ import time
 import json
 import os
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 from stxmkit_core.io.stxm_reader import read_stxm_stack
+from pystxmcontrol.controller.operation_logger import files_for_range
 from pystxmcontrol.controller.scan_conversion import convert_scan as _convert_scan
 
 def _file_fields(stxm_file: str, entry_name: str | None) -> tuple:
@@ -108,38 +109,8 @@ def _get_db_files_for_range(start_time, end_time, db_base_dir):
     :param end_time: End timestamp
     :return: List of (db_path, start_ts, end_ts) tuples
     """
-
-    start_date = datetime.fromtimestamp(start_time)
-    end_date = datetime.fromtimestamp(end_time)
-
-    db_files = []
-    current_date = start_date.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
-    while current_date <= end_date:
-        # Get month boundaries
-        month_start = current_date
-        if current_date.month == 12:
-            month_end = current_date.replace(year=current_date.year + 1, month=1, day=1) - timedelta(seconds=1)
-        else:
-            month_end = current_date.replace(month=current_date.month + 1, day=1) - timedelta(seconds=1)
-
-        # Calculate effective range for this DB
-        effective_start = max(start_time, month_start.timestamp())
-        effective_end = min(end_time, month_end.timestamp())
-
-        db_path = _get_monthly_db_path(current_date,db_base_dir)
-
-        # Only include if file exists
-        if os.path.exists(db_path):
-            db_files.append((db_path, effective_start, effective_end))
-
-        # Move to next month
-        if current_date.month == 12:
-            current_date = current_date.replace(year=current_date.year + 1, month=1)
-        else:
-            current_date = current_date.replace(month=current_date.month + 1)
-
-    return db_files
+    return [(path, start_time, end_time) for path in
+            files_for_range(_get_db_directory(db_base_dir), start_time, end_time)]
 
 def query_motor_positions(motor_name=None, start_time=None, end_time=None, limit=100, db_base_dir=None):
     """

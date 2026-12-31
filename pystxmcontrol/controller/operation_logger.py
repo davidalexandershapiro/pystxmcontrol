@@ -5,16 +5,30 @@ Logs motor moves and scan operations to SQLite database with minimal overhead.
 Uses async queue pattern to avoid blocking motor operations.
 """
 
+import glob
 import sqlite3
 import asyncio
 import time
 import json
 import os
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
+
+
+def files_for_range(folder, start_time, end_time):
+    """The operations databases in *folder* that can have entries between two timestamps,
+    oldest first.
+
+    A server writes to the file of the month in which it started, for as long as it runs.
+    So the entries of a month can also be in the last file from before that month."""
+    first, last = (f"operations_{datetime.fromtimestamp(t):%Y-%m}.db" for t in (start_time, end_time))
+    files = sorted(os.path.basename(p) for p in
+                   glob.glob(os.path.join(folder, "operations_[0-9][0-9][0-9][0-9]-[0-9][0-9].db")))
+    before = [f for f in files if f < first]
+    return [os.path.join(folder, f) for f in before[-1:] + [f for f in files if first <= f <= last]]
 
 
 class OperationLogger:
@@ -201,41 +215,8 @@ class OperationLogger:
         :param end_time: End timestamp
         :return: List of (db_path, start_ts, end_ts) tuples
         """
-        if not self.use_monthly_rotation:
-            # Single database covers everything
-            return [(self.db_path, start_time, end_time)]
-
-        start_date = datetime.fromtimestamp(start_time)
-        end_date = datetime.fromtimestamp(end_time)
-
-        db_files = []
-        current_date = start_date.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
-        while current_date <= end_date:
-            # Get month boundaries
-            month_start = current_date
-            if current_date.month == 12:
-                month_end = current_date.replace(year=current_date.year + 1, month=1, day=1) - timedelta(seconds=1)
-            else:
-                month_end = current_date.replace(month=current_date.month + 1, day=1) - timedelta(seconds=1)
-
-            # Calculate effective range for this DB
-            effective_start = max(start_time, month_start.timestamp())
-            effective_end = min(end_time, month_end.timestamp())
-
-            db_path = self._get_monthly_db_path(current_date)
-
-            # Only include if file exists
-            if os.path.exists(db_path):
-                db_files.append((db_path, effective_start, effective_end))
-
-            # Move to next month
-            if current_date.month == 12:
-                current_date = current_date.replace(year=current_date.year + 1, month=1)
-            else:
-                current_date = current_date.replace(month=current_date.month + 1)
-
-        return db_files
+        return [(path, start_time, end_time) for path in
+                files_for_range(self._get_db_directory(), start_time, end_time)]
 
     def start(self):
         """Start the async logging writer task"""
@@ -647,7 +628,8 @@ class OperationLogger:
                 params.append(db_start)
                 params.append(db_end)
 
-                query += " ORDER BY timestamp DESC"
+                query += " ORDER BY timestamp DESC LIMIT ?"
+                params.append(-1 if limit is None else limit)
 
                 cursor.execute(query, params)
                 all_results.extend([dict(row) for row in cursor.fetchall()])
