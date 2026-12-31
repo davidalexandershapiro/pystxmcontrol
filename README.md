@@ -40,7 +40,7 @@ The Python packages are listed in `pyproject.toml`. `uv.lock` records the exact 
 # Installation
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then:
 ```
-git clone https://[username]@bitbucket.org/dashapiro/pystxmcontrol.git
+git clone https://github.com/davidalexandershapiro/pystxmcontrol.git
 cd pystxmcontrol
 uv sync --locked --inexact --python 3.12
 ```
