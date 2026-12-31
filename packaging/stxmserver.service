@@ -1,0 +1,25 @@
+# The instrument's server as a system service.  See "Running as a service" in the README.
+[Unit]
+Description=pystxmcontrol server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# The account that owns /etc/stxm and /var/log/stxm.  It also needs access to the devices,
+# e.g. SupplementaryGroups=dialout for serial ports.
+User=CHANGE_ME
+#SupplementaryGroups=dialout
+ExecStart=/path/to/pystxmcontrol/.venv/bin/stxmserver
+
+# A service does not read ~/.bashrc: put what the vendors' libraries need here.
+#Environment=LD_LIBRARY_PATH=/opt/vendor/lib
+#Environment=PYSTXM_CFG_DIR=/etc/stxm
+
+# It ends the scan and closes the shutter first, for which it takes up to 30 s.
+TimeoutStopSec=90
+# Not started again after a crash: some stages home when the server starts, which nobody
+# would be expecting.  on-failure starts it again.
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

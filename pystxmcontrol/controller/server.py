@@ -20,6 +20,7 @@ from pystxmcontrol.version import version_info
 import time, datetime, logging
 import asyncio
 import atexit
+import signal
 from optparse import OptionParser
 import zmq.asyncio
 
@@ -70,7 +71,7 @@ class stxmServer:
         # Stop the controller monitor and cleanup
         if hasattr(self, 'controller') and self.controller is not None:
             try:
-                self.controller.stopMonitor()
+                self.controller.shutdown()
                 if self._logger:
                     self._logger.log("Controller monitor stopped", level="info")
             except Exception as e:
@@ -740,11 +741,28 @@ class stxmServer:
             message["time"] = str(datetime.datetime.now())
             self.command_sock.send_pyobj(message)
 
+def _stop_requested(number, frame):
+    log.info("told to stop (%s)", signal.Signals(number).name)
+    if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:       # started in the background
+        raise KeyboardInterrupt
+    signal.raise_signal(signal.SIGINT)
+
+
+def stop_like_ctrl_c():
+    """What systemd, ``kill`` or a closed terminal send ends the server as Ctrl-C does.
+    Otherwise they end it at once, with the scan's file unfinished and the shutter open."""
+    for name in ("SIGTERM", "SIGHUP"):
+        number = getattr(signal, name, None)                    # no SIGHUP on Windows
+        if number is not None and signal.getsignal(number) is signal.SIG_DFL:   # nohup: no
+            signal.signal(number, _stop_requested)
+
+
 def main():
     try:
         if options['init_config']:
             init_config()
             return
+        stop_like_ctrl_c()
         info = version_info()
         folder = logs.start("simulation" if options['simulation'] else "server",
                             "pystxmcontrol %s (commit %s)" % (info["version"], info["commit"] or "unknown"))
@@ -753,10 +771,13 @@ def main():
     except ConfigError as e:
         log.critical("not started: %s", e)
         sys.exit(1)
+    except KeyboardInterrupt:
+        log.warning("stopped while it was starting")
+        sys.exit(1)
     try:
         asyncio.run(a.run())
     except KeyboardInterrupt:
-        log.info("shutting down (Ctrl-C)")
+        log.info("shutting down")
         a.cleanup()
         log.info("server stopped")
         sys.exit(0)

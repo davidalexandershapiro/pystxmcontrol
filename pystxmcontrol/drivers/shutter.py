@@ -88,6 +88,19 @@ class shutter(gate):
             self.ser.write(statusStr.encode())
 
 
+    def close(self):
+        """Close the shutter for good, also when it was set to stay open: the server is
+        stopping, and the Arduino keeps doing what it was last told."""
+        # It takes a command only when exactly one is waiting, and none during an exposure,
+        # so this one must not catch up with the one before.
+        time.sleep(0.05 + min(self.dwell1 + self.dwell2, 2000) / 1000.)
+        self.mode = "close"
+        self.dwell1 = self.dwell2 = 0
+        self.setStatus(softGATE = 0)
+        if self._sock is None and not self.simulation:
+            self.ser.flush()                # or it could be lost when the server exits
+        time.sleep(0.05)
+
     def getStatus(self):
         if not(self.simulation):
             return True #self.ser.readline().decode()

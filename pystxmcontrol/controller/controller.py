@@ -53,6 +53,7 @@ class controller:
         # How the last scan ended, reported by getStatus (see move_outcomes).
         self.scan_outcome = ScanOutcome()
         self.pause = False
+        self.closing = False            # the server is stopping: don't start the monitor again
         self._pause_start_time: float | None = None
         self.pause_timeout_seconds: float = 120
         self.autoZonePlate = True
@@ -365,6 +366,8 @@ class controller:
         return self.motors[motor]["motor"].config
 
     def startMonitor(self):
+        if self.closing:
+            return
         #the monitor is now a coroutine so that the queues can be asyncio.Queues.  Need a helper function to 
         #run that in a thread
         self._ensure_scan_queue()
@@ -381,7 +384,7 @@ class controller:
         def run_monitor():
             asyncio.run(self.dataHandler.monitor(self.scanQueue))
         if not self.monitorThread.is_alive():
-            self.monitorThread = threading.Thread(target=run_monitor, args=())
+            self.monitorThread = threading.Thread(target=run_monitor, args=(), daemon=True)
             self.monitorThread.start()
         if self.scanQueue is not None:
             while not self.scanQueue.empty():
@@ -564,13 +567,57 @@ class controller:
             asyncio.run(self.scan_helper(scan))
         if not self.scanThread.is_alive():
             self.scan_outcome.begin(scan.get("scan_type"))
-            self.scanThread = threading.Thread(target=run_scan, args=())
+            # A daemon, or one that hangs would keep the server from exiting; shutdown()
+            # gives it time to finish.
+            self.scanThread = threading.Thread(target=run_scan, args=(), daemon=True)
             self.scanThread.start()
 
     def end_scan(self):
         if self.scanQueue is not None:
             self.scanQueue.put_nowait('end')
         self.scanning = False
+
+    SCAN_END_S = 30.0               # how long shutdown() waits for a scan
+
+    def shutdown(self):
+        """The server is stopping: end the scan as the cancel command does, so that its file
+        is complete, then stop the monitor and close the shutter.  Ctrl-C again while it
+        waits for the scan makes it go on at once."""
+        self.closing = True
+        try:
+            if self.scanThread.is_alive():
+                diag.info("cancelling the scan; waiting up to %g s for it to end", self.SCAN_END_S)
+                deadline = time.monotonic() + self.SCAN_END_S
+                while self.scanThread.is_alive() and time.monotonic() < deadline:
+                    # Again if it was taken by the monitor, for a scan that was just starting.
+                    queue = self.scanQueue
+                    if queue is not None and queue.empty():
+                        queue.put_nowait('end')
+                    self.scanning = False
+                    self.scanThread.join(timeout=0.5)
+                if self.scanThread.is_alive():
+                    diag.warning("the scan did not end; its data file may be incomplete")
+        except KeyboardInterrupt:
+            diag.warning("not waiting for the scan any longer; its data file may be incomplete")
+        finally:
+            try:
+                self.stopMonitor()
+            except Exception as e:
+                diag.error("stopping the monitor failed: %s: %s", type(e).__name__, e)
+            finally:
+                self.close_shutter()
+
+    def close_shutter(self):
+        for name, daq in self.daq.items():
+            gate = getattr(daq, "gate", None)
+            if not hasattr(gate, "close"):
+                continue
+            try:
+                gate.close()
+                diag.info("shutter closed (%s)", name)
+            except Exception as e:
+                diag.error("THE SHUTTER MAY BE OPEN: closing it failed (%s): %s: %s",
+                           name, type(e).__name__, e)
 
     def config_daqs(self, dwell = 1, count = 1, samples = 1, trigger = 'EXT',daq_list = ['default']):
         for daq in daq_list:

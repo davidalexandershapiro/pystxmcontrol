@@ -112,6 +112,21 @@ stxmserver --init-config
 
 The staff password is held by the server, so it is the same on every dashboard.
 
+# Stopping the server
+Press Ctrl-C once. A running scan is cancelled and its file completed, which can take up to 30 seconds, and then the shutter is closed, also if it was set to stay open. Pressing Ctrl-C again skips waiting for the scan. `kill` and closing the terminal do the same, but `kill -9` ends the server at once and can leave the shutter open. `errors.log` says so if closing the shutter failed.
+
+# Running as a service
+As a service, `stxmserver` starts with the computer and doesn't need a terminal. First make sure that it runs normally from a terminal. Then copy the service file, and set the account, the path to `stxmserver`, and anything the vendors' libraries need:
+```
+sudo cp packaging/stxmserver.service /etc/systemd/system/
+sudo nano /etc/systemd/system/stxmserver.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now stxmserver
+```
+- `sudo systemctl stop stxmserver` and `restart` end a scan and close the shutter as Ctrl-C does. `systemctl status stxmserver` shows whether it runs; the log files are the same as always.
+- **Some stages home when the server starts**, which now also happens when the computer is switched on. For the same reason the service is not started again by itself after a crash.
+- Don't start another `stxmserver` in a terminal while the service runs.
+
 # Log files
 Create the folder on the server computer once, using the account that runs the server:
 ```
