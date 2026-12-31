@@ -6,7 +6,7 @@
     "moved by -A1 * (run - anchor), replacing the script's hand-applied -1890.5 offset.",
     "Set tracker.debug true for a first dry run (motors only, no scans, no database)."
   ],
-  "server": {"host": "131.243.73.81", "port": 9999},
+  "server": {"host": "192.0.2.30", "port": 9999},
   "sample": {"label": "Al2O3-NiFe"},
   "anchors": [
     {"angle":   0.0, "coarse_y": 209.0, "sample_x": -85.0, "zone_plate_z":  -9730.0, "energy": 708.0},

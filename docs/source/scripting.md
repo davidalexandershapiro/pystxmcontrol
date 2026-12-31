@@ -45,7 +45,7 @@ command port.
 A script started from the Scripts tab has `PYSTXM_HOST`/`PYSTXM_PORT` set to the
 server the dashboard is connected to, so a plain `scripter()` reaches it. From a
 terminal on another machine, pass the address yourself:
-`scripter(host="131.243.191.90", port=9999)`.
+`scripter(host="192.0.2.30", port=9999)`.
 
 The server's configuration (motors, scan types, detectors) is fetched on first use. Call
 `S.help()` to print the working scan definition and what is available.

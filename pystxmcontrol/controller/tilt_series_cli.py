@@ -11,7 +11,7 @@ the tracked positions are offered for approval into the orbit database.
 series.json::
 
     {
-      "server": {"host": "131.243.73.81", "port": 9999},     # default: see pystxmcontrol.connection
+      "server": {"host": "192.0.2.30", "port": 9999},     # default: see pystxmcontrol.connection
       "sample": {"label": "Al2O3-NiFe"},                     # or {"sample_id": 7}
       "anchors": [                                           # recorded into the database
         {"angle": 0.0,  "coarse_y": 209.0, "sample_x": -85.0, "zone_plate_z": -9730.0,

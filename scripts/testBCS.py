@@ -33,7 +33,7 @@ print(f"[bcsMotor] getPos took {1000*(time.time()-t0)} ms")
 
 #import socket
 #sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-#sock.connect(("131.243.73.68",50000))
+#sock.connect(("192.0.2.20",50000))
 
 #get initial value
 #message = "getdoublevar %s\r\n" %var

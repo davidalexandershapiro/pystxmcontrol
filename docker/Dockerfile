@@ -40,7 +40,7 @@
 # Run — FULL access (default; Claude can move motors / run scans via MCP):
 #   docker run -it --rm --network host \
 #     -e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" \
-#     -e PYSTXM_SERVER_HOST=131.243.191.90 -e PYSTXM_SERVER_PORT=9999 \
+#     -e PYSTXM_SERVER_HOST=192.0.2.30 -e PYSTXM_SERVER_PORT=9999 \
 #     -v /srv/stxm/scripts:/work \
 #     -v /etc/stxm:/etc/stxm:ro \
 #     stxm-mcp:latest

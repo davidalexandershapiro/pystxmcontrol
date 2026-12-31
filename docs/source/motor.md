@@ -111,7 +111,7 @@ without further setup.
         "type": "primary",
         "axis": "Beamline Energy",
         "driver": "bcsMotor",
-        "controllerID": "131.243.73.68",
+        "controllerID": "192.0.2.20",
         "port": 50000,
         "controller": "bcsController",
         "max velocity": 1000.0,

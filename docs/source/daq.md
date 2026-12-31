@@ -73,7 +73,7 @@ own daq driver definitioin.
     "index": 2,
     "name": "CCD",
     "driver": "fccd_control",
-    "address": "131.243.73.179",
+    "address": "192.0.2.10",
     "port": 49206,
     "simulation": true
   }

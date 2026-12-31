@@ -348,7 +348,7 @@ from pystxmcontrol.controller.orbit_database import OrbitDatabaseClient
 from pystxmcontrol.controller.tilt_series import (
     ClientInstrument, TiltSeriesConfig, TiltSeriesTracker, plan_series)
 
-client = ScripterClient(scripter("131.243.73.81", 9999)); client.get_config()
+client = ScripterClient(scripter("192.0.2.30", 9999)); client.get_config()
 inst, db = ClientInstrument(client), OrbitDatabaseClient(client)
 config = TiltSeriesConfig.from_dict({...})            # as in the series file
 plan = plan_series(anchors, {"start": -80, "stop": 72, "step": 2},

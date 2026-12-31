@@ -9,7 +9,7 @@ import asyncio
 import zmq.asyncio as zmq_asyncio
 
 class fccd_control(daq):
-    def __init__(self, address = "131.243.73.85", port = 49206, simulation = False, shape = (1040,1152)):
+    def __init__(self, address = "127.0.0.1", port = 49206, simulation = False, shape = (1040,1152)):
         self.address = address
         self.port = port
         self.addr = 'tcp://%s' % (self.address + ':' + str(self.port))

@@ -1,6 +1,6 @@
 from pystxmcontrol.controller.client import stxmClient
 import time
-bind_ip = '131.243.163.138'
+bind_ip = '192.0.2.30'
 a = stxmClient()
 a.connect(bind_ip = bind_ip, bind_port = 9999)
 a.connectMonitor()

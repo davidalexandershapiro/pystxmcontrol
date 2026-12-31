@@ -24,7 +24,7 @@ flyscan = True #doing this requires a special trigger cable connection.  doesn't
 baseDir = '/cosmic-dtn/groups/cosmic/Data'  # base directory for saving
 #baseDir = '/home/david/scratch/pystxmcontrolData'
 filePrefix = 'NS'  # beamline name prefix for data files
-cameraAddress = '131.243.73.179'  # hostname for the computer running the camera server, ptycho1
+cameraAddress = '192.0.2.10'  # hostname for the computer running the camera server, ptycho1
 cameraPort = 8880  # port for the camera server connection
 
 if ptychoscan:
