@@ -24,9 +24,11 @@ log = logging.getLogger(__name__)
 _SILENT_TOOLS: frozenset[str] = frozenset({"get_safety_instructions", "get_config"})
 
 # Tools that need the operator's Approve when they follow from a question: everything that
-# commands the instrument, and the one that writes to the shared beamline database.
+# commands the instrument, and the one that writes to the shared beamline database.  Not
+# read_daq: it uses the detector but moves nothing, and the server refuses it during a scan, so
+# "what is the signal now?" can simply be answered.
 _ACTS: frozenset[str] = frozenset(
-    {s.name for s in TOOL_SPECS if s.mutates_hardware} | {"save_beamline_entry"})
+    {s.name for s in TOOL_SPECS if s.mutates_hardware} - {"read_daq"} | {"save_beamline_entry"})
 
 _SYSTEM_PROMPT = """\
 You are an AI assistant controlling a scanning transmission X-ray microscope (STXM).
@@ -510,16 +512,20 @@ class TaskAgent:
         """
         if name == "read_user_guide":
             self._needs_approval = True
-        elif name in _ACTS and self._needs_approval:
+        elif self._needs_approval and (name in _ACTS or name == "request_confirmation"):
+            # Without an operator request_confirmation approves by itself, so it must not
+            # reach the toolset here: that would free the rest of the turn.
             if not self._toolset._confirm_fn.interactive:
                 return ("NOT DONE. The user asked a question, and nobody can approve actions in "
                         "this session. Explain instead, and act only if their next message asks.")
-            answer = self._toolset.request_confirmation(
-                f"You asked a question. Should the agent run {name}?",
-                ", ".join(f"{k}={v!r}" for k, v in args.items()))
-            if not answer.startswith("APPROVED"):
-                return ("NOT DONE — the user asked a question and did not approve this action. "
-                        "Answer the question instead, and do not try the action again.")
+            if name in _ACTS:
+                answer = self._toolset.request_confirmation(
+                    f"You asked a question. Should the agent run {name}?",
+                    ", ".join(f"{k}={v!r}" for k, v in args.items()))
+                if not answer.startswith("APPROVED"):
+                    return ("NOT DONE — the user asked a question and did not approve this "
+                            "action. Answer the question instead, and do not try the action "
+                            "again.")
         result = self._toolset.dispatch(name, args)
         if name == "request_confirmation" and result.startswith("APPROVED"):
             self._needs_approval = False

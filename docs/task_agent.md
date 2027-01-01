@@ -219,7 +219,8 @@ server's `main.json`, one sentence or short paragraph each, and need no code cha
 
 **A question does not operate the instrument.**  The prompt says so, and the code makes sure
 of it (`TaskAgent._dispatch`).  When `is_question()` takes the message for a question, or once
-the agent has read the guide in that turn, every tool marked `mutates_hardware` waits for the
+the agent has read the guide in that turn, every tool marked `mutates_hardware` except
+`read_daq` (it moves nothing, and the server refuses it during a scan) waits for the
 operator's **Approve & proceed**.  Where nobody can approve, the tool is refused.  A message
 that gives a task ("move SampleX to 5", "could you take an image?") works as before.
 

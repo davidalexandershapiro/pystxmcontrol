@@ -208,6 +208,22 @@ def test_without_anyone_to_approve_it_is_refused(make_agent):
     assert moves(agent) == []
 
 
+def test_a_confirmation_nobody_saw_does_not_free_the_turn(make_agent):
+    agent, _ = make_agent(
+        [("request_confirmation", {"summary": "Move SampleX to 5"})], MOVE, "explained")
+    agent.run("How do I move SampleX?")
+    assert moves(agent) == []
+    assert all(m["content"].startswith("NOT DONE") for m in agent._messages
+               if isinstance(m, dict) and m.get("role") == "tool")
+
+
+def test_a_question_may_read_the_detector(make_agent):
+    agent, cards = make_agent([("read_daq", {})], "about 1000", approve=False)
+    assert agent.run("What is the signal right now?") == "about 1000"
+    assert cards == []
+    assert [m["command"] for m in agent._toolset._client.sent].count("get_data") == 1
+
+
 def test_a_task_runs_as_before(make_agent):
     agent, cards = make_agent(MOVE, "moved", MOVE, "moved", approve=False)
     agent.run("Move SampleX to 5")
@@ -219,7 +235,7 @@ def test_a_task_runs_as_before(make_agent):
 
 def test_everything_that_commands_the_instrument_is_held():
     from pystxmcontrol.controller.task_agent.agent import _ACTS
-    assert {s.name for s in TOOL_SPECS if s.mutates_hardware} <= _ACTS
+    assert {s.name for s in TOOL_SPECS if s.mutates_hardware} - _ACTS == {"read_daq"}
     assert "read_user_guide" not in _ACTS and "get_motor_position" not in _ACTS
 
 
