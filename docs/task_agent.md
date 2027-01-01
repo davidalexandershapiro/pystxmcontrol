@@ -81,7 +81,8 @@ Key methods:
 |--------|---------|
 | `run(goal, publish_fn)` | Blocking tool-use loop.  Call in a worker thread. |
 | `cancel()` | Sets a threading event; loop exits between LLM calls. |
-| `reset_history()` | Clears `_messages`; next `run()` starts a fresh session. |
+| `answer_question(question, why)` | Explains the software without being able to act.  Blocking; safe beside a running `run()`.  See "Questions about the software". |
+| `reset_history()` | Clears the history; next `run()` starts a fresh session. |
 
 **Silent tools** — `get_safety_instructions` and `get_config` are called at session
 start but suppressed from the GUI trace to reduce noise.  All other tool calls and
@@ -120,7 +121,8 @@ changes based on whether a task is running:
 | State | Send button | Input |
 |-------|------------|-------|
 | Idle | Blue "Send" | Active — type a goal |
-| Running | Red "Stop" | Disabled — shows "Agent is running…" |
+| Running | Red "Stop" | Dashboard: active, Enter asks a question beside the task.  Classic window: disabled |
+| No proposal selected, User mode (dashboard) | "Ask" | Active for questions only |
 
 **New Topic** button calls `reset_history()` and clears the display, starting a
 fresh session without restarting the application.
@@ -187,6 +189,51 @@ is rendered in a green box.
 | Tool | Description |
 |------|-------------|
 | `get_toolset_debug()` | Dumps ToolSet internal state (cached scan types, current scan parameters).  Use when scan parameters look wrong. |
+
+### Help
+
+| Tool | Key parameters | Description |
+|------|---------------|-------------|
+| `read_user_guide(topic)` | `topic` | Returns the sections of the user guide that fit the topic, or its list of headings when the topic is empty.  Reads nothing from the instrument. |
+
+---
+
+## Questions about the software
+
+Users can ask the agent how to use the dashboard ("how do I focus?") as well as give it
+tasks.  It looks the answer up in the user guide and explains; it does not do it.
+
+**The guide** is every Markdown file in `pystxmcontrol/user_guide/`.  Each heading is one
+entry, and `read_user_guide` returns the best few for a topic.  To change what the agent
+knows, edit those files.  `tests/test_software_help.py` fails if the guide names a control in
+bold that is no longer in the dashboard's source.
+
+**Notes for one microscope** (who to ask, which scan types are in use, local rules) go in the
+server's `main.json`, one sentence or short paragraph each, and need no code change:
+
+```json
+"task_agent": {
+    "help_notes": ["Ask the scientist on shift first; the number is on the hutch door."]
+}
+```
+
+**A question does not operate the instrument.**  The prompt says so, and the code makes sure
+of it (`TaskAgent._dispatch`).  When `is_question()` takes the message for a question, or once
+the agent has read the guide in that turn, every tool marked `mutates_hardware` except
+`read_daq` (it moves nothing, and the server refuses it during a scan) waits for the
+operator's **Approve & proceed**.  Where nobody can approve, the tool is refused.  A message
+that gives a task ("move SampleX to 5", "could you take an image?") works as before.
+
+| Situation | What a question gets |
+|-----------|----------------------|
+| Agent idle, proposal selected | The agent explains, and can read live values |
+| A task is running, or no proposal is selected | `answer_question()`: a separate conversation in which the model has `read_user_guide` and no other tool |
+| The model can't be reached | The best-fitting section of the guide, word for word |
+| `task_agent.enabled` is false, or the agent failed to start | The same, unless the Intelligence Module's own agent is on, which then gets the message as before |
+
+The Claude Code backend (`sdk_agent.py`) has `read_user_guide` too.  It does not have
+`answer_question()` or the Approve rule above: while it works, or without a proposal,
+questions are answered with the section of the guide.
 
 ---
 

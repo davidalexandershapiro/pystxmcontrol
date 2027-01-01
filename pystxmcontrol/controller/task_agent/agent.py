@@ -12,7 +12,10 @@ import threading
 from typing import Callable, Optional
 
 from pystxmcontrol.controller.tool_registry import openai_schemas
+from pystxmcontrol.controller.user_guide import guide_reply
 from pystxmcontrol.agent_tools import TOOL_SPECS, ToolSet
+
+from .software_help import HELP_ONLY_PROMPT, HELP_RULES, is_question
 
 log = logging.getLogger(__name__)
 
@@ -20,12 +23,19 @@ log = logging.getLogger(__name__)
 # they are setup/plumbing that adds noise without informing the user.
 _SILENT_TOOLS: frozenset[str] = frozenset({"get_safety_instructions", "get_config"})
 
+# Tools that need the operator's Approve when they follow from a question: everything that
+# commands the instrument, and the one that writes to the shared beamline database.  Not
+# read_daq: it uses the detector but moves nothing, and the server refuses it during a scan, so
+# "what is the signal now?" can simply be answered.
+_ACTS: frozenset[str] = frozenset(
+    {s.name for s in TOOL_SPECS if s.mutates_hardware} - {"read_daq"} | {"save_beamline_entry"})
+
 _SYSTEM_PROMPT = """\
 You are an AI assistant controlling a scanning transmission X-ray microscope (STXM).
 You have access to tools for reading instrument state, moving motors, configuring scans,
-and starting acquisitions.
+and starting acquisitions. You also explain the software to the people using it.
 
-SESSION STARTUP (first user message only):
+SESSION STARTUP (before the first task that reads or operates the instrument):
 Call get_safety_instructions() then get_config() once at the start of the session.
 Do NOT repeat these calls if you can already see safety rules and config in your history.
 
@@ -41,7 +51,7 @@ Working principles:
 - If a tool returns an error, report it and ask how to proceed — do not retry blindly.
 - When a scan completes, summarize what was done and any anomalies observed.
 - Be concise — the user is a scientist, not a general audience.
-
+""" + HELP_RULES + """
 LOGBOOK:
 You can record entries in the experiment logbook with add_to_logbook(text, attach=...).
 Use it when the user asks you to log something, or to document a scan you just ran together with
@@ -289,6 +299,8 @@ class TaskAgent:
                                 script_sink=script_sink)
         self._cancel_event = threading.Event()
         self._messages: list[dict] = []  # persists across run() calls
+        self._help_messages: list = []   # answer_question()'s own thread of conversation
+        self._needs_approval = False     # this turn answers a question: see _dispatch
 
         # Logbook-as-context (phase 5). An advanced, opt-in feature configured under
         # task_agent.logbook_context in main.json; default OFF. Accepts a bool or a dict:
@@ -343,6 +355,7 @@ class TaskAgent:
     def reset_history(self) -> None:
         """Clear conversation history so the next run() starts a fresh session."""
         self._messages = []
+        self._help_messages = []
 
     def set_last_gui_scan(self, scan_config: dict) -> None:
         """Push the most recent GUI-launched scan in as the agent's working baseline.
@@ -366,6 +379,7 @@ class TaskAgent:
                 publish_fn(msg)
 
         self._cancel_event.clear()
+        self._needs_approval = is_question(goal)
 
         # Seed history with the system prompt on the very first turn
         if not self._messages:
@@ -463,7 +477,7 @@ class TaskAgent:
                     # Dispatch the tool. The result is still appended to history (the LLM
                     # needs it) but is NOT published to the GUI — only the tool call and its
                     # arguments are shown, to keep the trace readable.
-                    result = self._toolset.dispatch(name, args)
+                    result = self._dispatch(name, args)
 
                     self._messages.append({
                         "role": "tool",
@@ -486,3 +500,75 @@ class TaskAgent:
                 final = assistant_message.content or ""
                 _publish(f"[Done in {total} step(s)]")
                 return final
+
+    def _dispatch(self, name: str, args: dict) -> str:
+        """Run one tool call, holding back the instrument when the turn is a question.
+
+        The prompt tells the model to explain rather than act on "how do I ...?".  This makes
+        sure of it: in such a turn, and once the user guide has been consulted, nothing that
+        commands the instrument runs until the operator has pressed Approve.  A card the model
+        asked for describes a whole action, so approving it frees the rest of the turn; the one
+        shown here names a single tool call and covers only that.
+        """
+        if name == "read_user_guide":
+            self._needs_approval = True
+        elif self._needs_approval and (name in _ACTS or name == "request_confirmation"):
+            # Without an operator request_confirmation approves by itself, so it must not
+            # reach the toolset here: that would free the rest of the turn.
+            if not self._toolset._confirm_fn.interactive:
+                return ("NOT DONE. The user asked a question, and nobody can approve actions in "
+                        "this session. Explain instead, and act only if their next message asks.")
+            if name in _ACTS:
+                answer = self._toolset.request_confirmation(
+                    f"You asked a question. Should the agent run {name}?",
+                    ", ".join(f"{k}={v!r}" for k, v in args.items()))
+                if not answer.startswith("APPROVED"):
+                    return ("NOT DONE — the user asked a question and did not approve this "
+                            "action. Answer the question instead, and do not try the action "
+                            "again.")
+        result = self._toolset.dispatch(name, args)
+        if name == "request_confirmation" and result.startswith("APPROVED"):
+            self._needs_approval = False
+        return result
+
+    def answer_question(self, question: str, why: str) -> str:
+        """Explain something about the software without being able to act.  Blocks until done.
+
+        For the times the agent may not take a task: one is running in another thread, or no
+        proposal is selected.  *why* says which, for the model to pass on.  It shares nothing
+        with run() but the client: its conversation is its own, and the model is offered
+        read_user_guide and nothing else.
+
+        If the model cannot be reached, the best-fitting section of the guide is the answer.
+        """
+        tools = openai_schemas([s for s in TOOL_SPECS if s.name == "read_user_guide"])
+        history = self._help_messages[-12:]
+        new: list = [{"role": "user", "content": question}]
+        system = {"role": "system", "content": HELP_ONLY_PROMPT.format(why=why)}
+        try:
+            for _ in range(5):
+                message = self._llm.chat.completions.create(
+                    model=self.model, tools=tools,
+                    messages=[system] + history + new).choices[0].message
+                if not message.tool_calls:
+                    answer = message.content or ""
+                    # Only the words are kept: a tool result cut off from its call by the
+                    # limit above would make the next request invalid.
+                    self._help_messages += [new[0], {"role": "assistant", "content": answer}]
+                    return answer
+                new.append(message)
+                for call in message.tool_calls:
+                    if call.function.name == "read_user_guide":
+                        try:
+                            result = self._toolset.dispatch("read_user_guide",
+                                                            json.loads(call.function.arguments))
+                        except (json.JSONDecodeError, TypeError) as e:
+                            result = f"Bad arguments: {e}"
+                    else:
+                        result = "Not available: you can only read the user guide."
+                    new.append({"role": "tool", "tool_call_id": call.id, "content": result})
+            reason = "I couldn't put an answer together."
+        except Exception as e:
+            log.warning("[TaskAgent] help question failed: %s", e)
+            reason = "The AI agent can't be reached right now."
+        return guide_reply(question, self._toolset.user_guide, reason)
