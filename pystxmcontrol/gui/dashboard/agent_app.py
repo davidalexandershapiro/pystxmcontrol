@@ -45,6 +45,8 @@ from PySide6.QtGui import QFont, QImage, QTextDocument
 from pystxmcontrol.gui.dashboard.theme import C, build_stylesheet, mono_font, sans_font
 from pystxmcontrol.gui.logbook_snaps import snap_display_width, snap_resource
 from pystxmcontrol.gui.markdown_render import md_to_html, TABLE_STYLESHEET
+from pystxmcontrol.controller.task_agent.software_help import (
+    WHY_NO_PROPOSAL, WHY_TASK_RUNNING)
 
 
 # ── author → (accent colour, friendly label) on the dashboard palette ────────
@@ -61,6 +63,10 @@ _AUTHOR = {
 _LOG_FILTERS = [("All", None), ("You", "human"),
                 ("Agent", "agent"), ("Intelligence", "intelligence"),
                 ("Script", "script")]
+
+# Typed while a task runs, these stop it, like the Stop button.
+_STOP_WORDS = {"stop", "cancel", "abort", "halt", "stop it", "stop now", "please stop",
+               "stop the agent", "stop the task"}
 
 # Image file extensions accepted when dragging external files onto the logbook.
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff",
@@ -582,6 +588,7 @@ class AgentApp(QWidget):
         self._gate_allowed = True
         self._show_traces = True
         self._trace_blocks = []       # every trace container, for the toggle
+        self._question_pending = False  # a question is being answered (ask_agent_question)
         self._active_trace = None     # the turn's in-progress trace container
 
         self._build_ui(model, default_dir_provider)
@@ -648,7 +655,7 @@ class AgentApp(QWidget):
         self._send = QPushButton("Send")
         self._send.setObjectName("beginScan")
         self._send.setCursor(Qt.PointingHandCursor)
-        self._send.clicked.connect(self._submit)
+        self._send.clicked.connect(self._on_send)
         row.addWidget(self._send)
         return footer
 
@@ -682,6 +689,8 @@ class AgentApp(QWidget):
         c.task_agent_status.connect(self.add_task_status)
         c.task_agent_done.connect(self.add_task_result)
         c.task_agent_running.connect(self.set_task_running)
+        if hasattr(c, "agent_question_answered"):
+            c.agent_question_answered.connect(self.add_question_answer)
         if hasattr(c, "intelligence_suggestion_received"):
             c.intelligence_suggestion_received.connect(self.add_suggestion)
         if hasattr(c, "agent_confirmation_requested"):
@@ -694,21 +703,30 @@ class AgentApp(QWidget):
         self._refresh_composer()
 
     def _refresh_composer(self):
-        """Composer is live only with a controller (placeholder mode disables it)
-        and when the Staff/proposal gate is open; while a task runs the Send
-        button becomes Stop and stays enabled so the task can be stopped."""
+        """Composer is live only with a controller (placeholder mode disables it).
+
+        Questions about the software are always welcome.  Giving the agent a task also
+        needs the Staff/proposal gate open and no task running; while one runs the Send
+        button is Stop, and Enter asks a question beside it (see _submit)."""
         connected = self.controller is not None
-        allowed = connected and (self._task_running or self._gate_allowed)
-        self._input.setEnabled(connected and not self._task_running and self._gate_allowed)
-        self._send.setEnabled(allowed)
+        self._input.setEnabled(connected and not self._question_pending)
+        self._send.setEnabled(connected and (self._task_running
+                                             or not self._question_pending))
+        if not self._task_running:
+            self._send.setText("Send" if self._gate_allowed else "Ask")
         if not connected:
             self._input.setPlaceholderText("Task agent unavailable (no server connection)")
+        elif self._question_pending:
+            self._input.setPlaceholderText("Looking that up…")
         elif self._task_running:
-            self._input.setPlaceholderText("Agent is running…")
+            self._input.setPlaceholderText(
+                "Agent is running. Ask a question and press Enter, or press Stop…")
         elif not self._gate_allowed:
-            self._input.setPlaceholderText("Select a proposal to use the task agent")
+            self._input.setPlaceholderText(
+                "Ask how to use the software (select a proposal to give the agent tasks)…")
         else:
-            self._input.setPlaceholderText("Describe a goal for the task agent…")
+            self._input.setPlaceholderText(
+                "Describe a goal for the task agent, or ask how to do something…")
 
     # ── conversation append helpers ───────────────────────────────────────────
     def _add_widget(self, w):
@@ -726,6 +744,13 @@ class AgentApp(QWidget):
 
     def add_task_result(self, text: str):
         self._active_trace = None      # the turn's tool trace is complete
+        self._add_widget(self._bubble("TA", md_to_html(text),
+                                       datetime.now().strftime("%H:%M:%S")))
+
+    def add_question_answer(self, text: str):
+        """Reply to a question asked beside a task: the task's tool trace stays open."""
+        self._question_pending = False
+        self._refresh_composer()
         self._add_widget(self._bubble("TA", md_to_html(text),
                                        datetime.now().strftime("%H:%M:%S")))
 
@@ -1150,19 +1175,30 @@ class AgentApp(QWidget):
                 c.reject_agent_plan(plan)
 
     # ── composer / topic actions ──────────────────────────────────────────────
-    def _submit(self):
+    def _on_send(self):
+        """The button: Stop while a task runs, otherwise the same as Enter."""
         if self._task_running:
             if self.controller is not None:
                 self.controller.cancel_task()
             return
-        if self.controller is None:
-            return
+        self._submit()
+
+    def _submit(self):
+        """Send the message as a task or, when the agent may not act, as a question."""
         text = self._input.text().strip()
-        if not text:
+        if self.controller is None or not text:
             return
         self._input.clear()
         self.add_user_message(text)
-        self.controller.send_agent_query(text)
+        if self._task_running and text.lower().strip(" .!") in _STOP_WORDS:
+            self.controller.cancel_task()
+        elif self._task_running or not self._gate_allowed:
+            self._question_pending = True
+            self._refresh_composer()
+            self.controller.ask_agent_question(
+                text, WHY_TASK_RUNNING if self._task_running else WHY_NO_PROPOSAL)
+        else:
+            self.controller.send_agent_query(text)
 
     def _on_new_topic(self):
         # Clear the transcript widgets (keep the trailing stretch) and reset agent

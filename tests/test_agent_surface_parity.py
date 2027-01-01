@@ -64,7 +64,7 @@ EXPECTED_TOOLS = {
     'check_script', 'get_motor_position', 'get_osa_beam_center',
     'get_safety_instructions', 'get_scan_status', 'get_scripting_guide', 'get_toolset_debug', 'list_buffered_scans',
     'list_energy_presets', 'move_motor', 'plot_motor_positions',
-    'read_beam_quality', 'read_daq', 'reanchor_tuning_limit',
+    'read_beam_quality', 'read_daq', 'read_user_guide', 'reanchor_tuning_limit',
     'request_confirmation', 'save_beamline_entry', 'save_script', 'search_logbook',
     'set_beamline_from_database', 'start_multiregion_scan', 'start_scan',
     'start_tuning_session', 'step_tuning_parameter', 'update_scan',

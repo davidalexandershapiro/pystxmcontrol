@@ -700,6 +700,7 @@ class MainWindowMVC(QtWidgets.QMainWindow):
         )
         self.controller.task_agent_status.connect(self._intelligence_tab.add_task_status)
         self.controller.task_agent_done.connect(self._intelligence_tab.add_task_result)
+        self.controller.agent_question_answered.connect(self._intelligence_tab.add_task_result)
         self.controller.task_agent_running.connect(self._intelligence_tab.set_task_running)
         self._intelligence_tab.query_submitted.connect(self._on_agent_query)
         self._intelligence_tab.action_requested.connect(self._on_agent_action)

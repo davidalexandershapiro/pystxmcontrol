@@ -34,11 +34,12 @@ from .focus import FocusTools
 from .rendering import RenderTools
 from .logbook import LogbookTools
 from .scripts import ScriptTools
+from .help import HelpTools
 
 log = logging.getLogger(__name__)
 
 
-class ToolSet(ConfigTools, MotorTools, ScanTools, AnalysisTools, TuningTools, BeamlineTools, OsaTools, FocusTools, RenderTools, LogbookTools, ScriptTools):
+class ToolSet(ConfigTools, MotorTools, ScanTools, AnalysisTools, TuningTools, BeamlineTools, OsaTools, FocusTools, RenderTools, LogbookTools, ScriptTools, HelpTools):
     """Wraps all agent tools with shared client and session state.
 
     One ToolSet instance is created per agent run.  ``dispatch`` maps tool names to

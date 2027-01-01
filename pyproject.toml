@@ -118,7 +118,7 @@ include = ["pystxmcontrol*"]
 [tool.setuptools.package-data]
 # Templates only. The live configuration is never installed or replaced by pip: see
 # pystxmcontrol/config_paths.py.
-"pystxmcontrol" = ["config_templates/*"]
+"pystxmcontrol" = ["config_templates/*", "user_guide/*.md"]
 "pystxmcontrol.utils" = ["data/*.csv"]
 "pystxmcontrol.gui" = ["icons/*"]
 "pystxmcontrol.gui.dashboard" = ["script_templates/*.py"]

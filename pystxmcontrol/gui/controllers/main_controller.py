@@ -16,6 +16,7 @@ from ..models.motor_model import MotorModel
 from ..models.image_model import ImageModel
 from ..models.logbook_model import LogbookModel
 from ...controller.client import stxm_client
+from ...controller.user_guide import guide_reply, help_notes, load_user_guide
 from ...utils.writeNX import stxm
 
 
@@ -36,6 +37,21 @@ class TaskAgentThread(QThread):
     def run(self):
         result = self._agent.run(self._goal, publish_fn=lambda msg: self.message.emit(msg))
         self.finished_text.emit(result)
+
+
+class AgentQuestionThread(QThread):
+    """Answers one question about the software; see TaskAgent.answer_question."""
+
+    answered = Signal(str)
+
+    def __init__(self, agent, question: str, why: str):
+        QThread.__init__(self)
+        self._agent = agent
+        self._question = question
+        self._why = why
+
+    def run(self):
+        self.answered.emit(self._agent.answer_question(self._question, self._why))
 
 
 def command_failure_text(response):
@@ -100,6 +116,7 @@ class MainController(QObject):
     scan_pause_changed = Signal(bool)               # pause toggled: True=paused, False=resumed
     task_agent_status = Signal(str)                 # streaming trace from TaskAgent
     task_agent_done = Signal(str)                   # final TaskAgent response
+    agent_question_answered = Signal(str)           # reply to ask_agent_question()
     agent_confirmation_requested = Signal(dict)     # {id, summary, details} — agent awaits Approve/Decline
     agent_script_saved = Signal(str, str)           # (path, description) — agent saved a script draft
     scan_region_geometry_updated = Signal(dict, str)  # (scan config dict, scan_type) for external scans
@@ -133,6 +150,9 @@ class MainController(QObject):
         self._cancel_pending_since = None
         self._task_agent = None
         self._agent_thread = None
+        self._question_thread = None        # answers a question beside the agent's task
+        self._question_busy = False
+        self._user_guide = None             # loaded when there is no agent to ask
 
         # Display throttle — limit image redraws to this interval (seconds).
         # Scan data is always stored in the model; only the display is rate-limited.
@@ -1343,6 +1363,38 @@ class MainController(QObject):
 
     task_agent_running = Signal(bool)   # True when thread starts, False when done
 
+    def ask_agent_question(self, text: str, why: str):
+        """Have a question about the software explained, without the agent being able to act.
+
+        Works beside a running task, and before a proposal is selected; *why* tells the
+        model which.  The reply arrives on ``agent_question_answered``.
+        """
+        if not hasattr(self._task_agent, "answer_question"):   # none, or the SDK backend
+            self._answer_from_guide(text)
+            return
+        if self._question_busy:
+            self.status_updated.emit("Still answering the last question — please wait")
+            return
+        if self._question_thread is not None:
+            self._question_thread.wait()    # it has answered, and is only ending
+        self._question_busy = True
+        self._question_thread = AgentQuestionThread(self._task_agent, text, why)
+        self._question_thread.answered.connect(self._on_question_answered)
+        self._question_thread.start()
+
+    def _on_question_answered(self, answer: str):
+        self._question_busy = False
+        self.agent_question_answered.emit(answer)
+
+    def _answer_from_guide(self, text: str):
+        """Reply with the section of the user guide that fits, when no model can answer."""
+        if self._user_guide is None:
+            self._user_guide = load_user_guide(help_notes(self.client.main_config))
+        reason = ("This agent can't take questions right now."
+                  if self._task_agent is not None else
+                  "The AI agent isn't turned on here, so it can't do tasks or answer in its own words.")
+        self.agent_question_answered.emit(guide_reply(text, self._user_guide, reason))
+
     def cancel_task(self):
         """Request cancellation of the running TaskAgent task."""
         if self._agent_thread and self._agent_thread.isRunning():
@@ -1366,13 +1418,26 @@ class MainController(QObject):
         elif (self.client.main_config or {}).get("task_agent", {}).get("enabled", False):
             # Enabled in config but never initialized — do NOT silently fall through to the
             # intelligence module (it can't drive the instrument and its 'no session events'
-            # reply masks the real problem). Surface the failure instead.
+            # reply masks the real problem). Surface the failure instead. A question about
+            # the software can still be answered, from the user guide.
+            from ...controller.task_agent.software_help import is_question
+            if is_question(text):
+                self._answer_from_guide(text)
+                return
             msg = ("Task agent is enabled but failed to initialize — see the log for "
                    "'TaskAgent init failed'. Query not sent.")
             log.warning(msg)
             self.error_occurred.emit(msg)
-        else:
+        elif self._monitoring_agent_enabled():
             self.message_queue.put({"command": "agent_query", "query": text})
+        else:
+            # No agent at all: the server would drop the query without a reply.
+            self._answer_from_guide(text)
+
+    def _monitoring_agent_enabled(self) -> bool:
+        """Whether the server's intelligence module answers queries (docs/intelligence.md)."""
+        cfg = (self.client.main_config or {}).get("intelligence") or {}
+        return bool(cfg.get("enabled")) and bool((cfg.get("agent") or {}).get("enabled"))
 
     def move_motor(self, motor_name: str, position: float) -> bool:
         """Move a motor to the specified position."""

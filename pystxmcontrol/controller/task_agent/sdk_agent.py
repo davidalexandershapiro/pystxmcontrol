@@ -48,7 +48,7 @@ AUTO_ALLOW: frozenset[str] = frozenset({
     "mcp__pystxm__get_safety_instructions", "mcp__pystxm__get_config",
     "mcp__pystxm__get_motor_position", "mcp__pystxm__plot_motor_positions",
     "mcp__pystxm__connect_to_server", "mcp__pystxm__update_scan",
-    "mcp__pystxm__define_scan_from_file",
+    "mcp__pystxm__define_scan_from_file", "mcp__pystxm__read_user_guide",
 })
 
 _SYSTEM_PROMPT = """\
